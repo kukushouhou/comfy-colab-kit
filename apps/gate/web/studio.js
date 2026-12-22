@@ -301,21 +301,56 @@
         trying: "申请中",
         full: "无空闲",
         timeout: "请求超时",
+        rate_limited: "限流退避",
         loop: "冷却后回队首",
         skipped: "已跳过",
         allocated: "已分配",
-        error: "认证或配置错误",
+        error: "认证或风控中止",
       }[state] || state;
     }
     return {
       trying: "Requesting",
       full: "No capacity",
       timeout: "Timeout",
+      rate_limited: "Rate limited",
       loop: "Looping to head",
       skipped: "Skipped",
       allocated: "Allocated",
       error: "Fatal error",
     }[state] || state;
+  }
+
+  let _serverClockOffset = 0;
+
+  function formatHuntLiveTitle(s, nowSec) {
+    const hunt = s?.hunt || {};
+    const roundNo = hunt.round || 1;
+    if (!isActivelyHunting()) {
+      return isZh() ? "抢卡已中止" : "Hunt stopped";
+    }
+    const remSec = hunt.cooldown_until ? Math.max(0, Math.ceil(hunt.cooldown_until - nowSec)) : 0;
+    if (hunt.phase === "cooldown") {
+      return isZh()
+        ? (remSec > 0 ? `本轮无空闲 · 安全冷却 ${remSec}s 后回到队首 (第 ${roundNo} 轮)` : `本轮无空闲 · 即将回到队首 (第 ${roundNo} 轮)`)
+        : (remSec > 0 ? `Round ${roundNo} full · cooling down ${remSec}s` : `Round ${roundNo} full · restarting`);
+    }
+    if (hunt.phase === "switching") {
+      const nextGpu = hunt.current_gpu || "";
+      return isZh()
+        ? `正在切换至 ${nextGpu}${remSec > 0 ? ` (${remSec}s)` : ""} · 第 ${roundNo} 轮`
+        : `Switching to ${nextGpu}${remSec > 0 ? ` (${remSec}s)` : ""} · Round ${roundNo}`;
+    }
+    if (hunt.phase === "retry_wait") {
+      const curGpu = hunt.current_gpu || "";
+      return isZh()
+        ? `${curGpu} 重试等待${remSec > 0 ? ` ${remSec}s` : ""} · 第 ${roundNo} 轮`
+        : `Retrying ${curGpu}${remSec > 0 ? ` in ${remSec}s` : ""} · Round ${roundNo}`;
+    }
+    const curGpu = hunt.current_gpu || "";
+    const attSec = hunt.attempt_started_at ? Math.max(0, Math.floor(nowSec - hunt.attempt_started_at)) : 0;
+    return isZh()
+      ? (curGpu ? `正在抢卡 · 第 ${roundNo} 轮（请求 ${curGpu} · ${attSec}s）` : `正在抢卡 · 第 ${roundNo} 轮`)
+      : (curGpu ? `Hunting GPU · Round ${roundNo} (${curGpu} · ${attSec}s)` : `Hunting GPU · Round ${roundNo}`);
   }
 
   function renderHuntPanel(serverNow) {
@@ -340,15 +375,15 @@
       : getEnabledAccelerators(pid);
     const curGpu = hunt.current_gpu || "";
     const curIdx = cands.indexOf(curGpu);
-    const roundNo = hunt.round || 1;
-    const nowSec = serverNow || (Date.now() / 1000);
+    if (serverNow) {
+      _serverClockOffset = serverNow - (Date.now() / 1000);
+    } else if (s?.server_time) {
+      _serverClockOffset = s.server_time - (Date.now() / 1000);
+    }
+    const nowSec = (Date.now() / 1000) + _serverClockOffset;
     const waitSec = hunt.started_at ? Math.max(0, nowSec - hunt.started_at) : 0;
 
-    const statusTitle = isActivelyHunting()
-      ? (hunt.phase === "cooldown"
-          ? (isZh() ? `本轮已满 · 冷却后回到队首 (第 ${roundNo} 轮)` : `Round ${roundNo} full · cooling down`)
-          : (isZh() ? `正在抢卡 · 第 ${roundNo} 轮` : `Hunting GPU · Round ${roundNo}`))
-      : (isZh() ? "抢卡已中止" : "Hunt stopped");
+    const statusTitle = formatHuntLiveTitle(s, nowSec);
 
     const pillsHtml = cands.map((g, idx) => {
       let cls = "hunt-step-pill";
@@ -362,7 +397,9 @@
           sub = isZh() ? "无空闲" : "Full";
         } else if (g === curGpu) {
           cls += " active";
-          sub = isZh() ? "申请中" : "Trying";
+          sub = hunt.phase === "switching"
+            ? (isZh() ? "待切换" : "Next")
+            : (isZh() ? "申请中" : "Trying");
         }
       }
       const arrow = idx < cands.length - 1 ? "→" : "↻";
@@ -398,7 +435,7 @@
         <div class="hunt-status-top">
           <div class="hunt-status-title">
             ${isActivelyHunting() ? '<span class="hunt-pulse"></span>' : ""}
-            <span>${esc(statusTitle)}</span>
+            <span id="hunt-status-title-txt">${esc(statusTitle)}</span>
           </div>
           <span class="hunt-wait-txt" id="hunt-wait-clock">${isZh() ? `已等 ${fmtWaitClock(waitSec)}` : `Waited ${fmtWaitClock(waitSec)}`}</span>
         </div>
@@ -1689,13 +1726,19 @@
 
     window.addEventListener("resize", () => syncHeaderAndViewport());
 
-    // Live 1s clock updater for hunt timer without re-rendering checkboxes
+    // Live 1s clock updater for hunt timer and cooldown countdown without re-rendering checkboxes
     setInterval(() => {
       const s = currentStatus();
+      if (!isActivelyHunting() || !s?.hunt) return;
+      const nowSec = (Date.now() / 1000) + _serverClockOffset;
       const clk = $("hunt-wait-clock");
-      if (clk && isActivelyHunting() && s?.hunt?.started_at) {
-        const waitSec = Math.max(0, (Date.now() / 1000) - s.hunt.started_at);
+      if (clk && s.hunt.started_at) {
+        const waitSec = Math.max(0, nowSec - s.hunt.started_at);
         clk.textContent = isZh() ? `已等 ${fmtWaitClock(waitSec)}` : `Waited ${fmtWaitClock(waitSec)}`;
+      }
+      const titleEl = $("hunt-status-title-txt");
+      if (titleEl) {
+        titleEl.textContent = formatHuntLiveTitle(s, nowSec);
       }
     }, 1000);
 

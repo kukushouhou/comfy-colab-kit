@@ -25,7 +25,14 @@ from typing import Any, Callable
 
 from . import stopper
 from .budget import Ledger
-from .colab import ColabError, ColabRunner, is_retryable_alloc_error, parse_nvidia_smi_vram
+from .colab import (
+    ColabError,
+    ColabRunner,
+    is_ambiguous_timeout_error,
+    is_rate_limit_alloc_error,
+    is_retryable_alloc_error,
+    parse_nvidia_smi_vram,
+)
 from .config import DEFAULT_GPU_VRAM, Settings, read_secret_file
 from .plan import build_fetch_plan, build_plan
 from .profiles import VALID_ACCELERATORS, Profile, is_valid_gpu_tier
@@ -179,6 +186,8 @@ class Session:
             "retries": 0,
             "phase": "idle",
             "started_at": None,
+            "attempt_started_at": None,
+            "cooldown_until": None,
             "attempts_total": 0,
         }
 
@@ -579,7 +588,7 @@ class Session:
                 phase = self.hunt.get("phase") or ""
                 should_abort_subtask = (
                     (cur_gpu and cur_gpu not in req_list)
-                    or phase in ("cooldown", "retry_wait")
+                    or phase in ("cooldown", "retry_wait", "switching")
                 )
                 if should_abort_subtask and self._alloc_subtask and not self._alloc_subtask.done():
                     self._subtask_aborted_by_user = True
@@ -1001,6 +1010,7 @@ class Session:
         last_err: Exception | None = None
         round_no = 1
         cursor = 0
+        saw_rate_limit = False
 
         while True:
             cands = list(self._hunt_candidates)
@@ -1013,6 +1023,7 @@ class Session:
             cur_prof = self.profiles.get(self.machine.profile or profile.id, profile)
             use_high_mem = bool(cur_prof.high_mem and gpu in ("A100", "T4", "CPU"))
             aborted_gpu = False
+            gpu_rate_limited = False
 
             for attempt in range(1, retries + 1):
                 if gpu not in self._hunt_candidates:
@@ -1027,6 +1038,8 @@ class Session:
                     "attempt": attempt,
                     "retries": retries,
                     "phase": "trying",
+                    "attempt_started_at": self.clock(),
+                    "cooldown_until": None,
                     "attempts_total": int(self.hunt.get("attempts_total", 0)) + 1,
                 })
                 entry = self._push_hunt_history(round_no, gpu, f"{attempt}/{retries}", "trying", "trying")
@@ -1038,12 +1051,17 @@ class Session:
                     )
                     entry["state"] = "allocated"
                     entry["detail"] = "allocated"
-                    self.hunt.update({"active": False, "phase": "allocated", "current_gpu": gpu})
+                    self.hunt.update({
+                        "active": False,
+                        "phase": "allocated",
+                        "current_gpu": gpu,
+                        "cooldown_until": None,
+                    })
                     self.bus.publish("state", self.status())
                     return gpu, use_high_mem
                 except asyncio.CancelledError:
                     if not self._subtask_aborted_by_user:
-                        self.hunt.update({"active": False, "phase": "idle"})
+                        self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                         raise
                     self._subtask_aborted_by_user = False
                     entry["state"] = "skipped"
@@ -1061,7 +1079,12 @@ class Session:
                             actual_hm = detected_hm or (cur_prof.high_mem and actual in ("A100", "T4", "CPU"))
                             entry["state"] = "allocated"
                             entry["detail"] = "allocated"
-                            self.hunt.update({"active": False, "phase": "allocated", "current_gpu": actual})
+                            self.hunt.update({
+                                "active": False,
+                                "phase": "allocated",
+                                "current_gpu": actual,
+                                "cooldown_until": None,
+                            })
                             self.bus.publish("state", self.status())
                             return actual, actual_hm
                         try:
@@ -1072,37 +1095,55 @@ class Session:
                     break
                 except Exception as exc:  # noqa: BLE001
                     last_err = exc
-                    try:
-                        after_names = await self.colab.sessions()
-                    except Exception:  # noqa: BLE001
-                        after_names = []
-                    if name in after_names:
-                        detected, detected_hm = await self._detect_session_specs(name)
-                        actual = detected or gpu
-                        cur_prof = self.profiles.get(self.machine.profile or profile.id, profile)
-                        actual_hm = detected_hm or (cur_prof.high_mem and actual in ("A100", "T4", "CPU"))
-                        entry["state"] = "allocated"
-                        entry["detail"] = "allocated"
-                        self.hunt.update({"active": False, "phase": "allocated", "current_gpu": actual})
-                        self.bus.publish("log", f"Colab {actual} VM '{name}' confirmed active after error; adopting it")
-                        self.bus.publish("state", self.status())
-                        return actual, actual_hm
+                    is_to = is_ambiguous_timeout_error(exc)
+                    # Only probe remote sessions when a timeout left assignment ambiguous;
+                    # explicit 503/429/auth rejections never spawn a VM and skip the extra CLI round-trip.
+                    if is_to:
+                        try:
+                            after_names = await self.colab.sessions()
+                        except Exception:  # noqa: BLE001
+                            after_names = []
+                        if name in after_names:
+                            detected, detected_hm = await self._detect_session_specs(name)
+                            actual = detected or gpu
+                            cur_prof = self.profiles.get(self.machine.profile or profile.id, profile)
+                            actual_hm = detected_hm or (cur_prof.high_mem and actual in ("A100", "T4", "CPU"))
+                            entry["state"] = "allocated"
+                            entry["detail"] = "allocated"
+                            self.hunt.update({
+                                "active": False,
+                                "phase": "allocated",
+                                "current_gpu": actual,
+                                "cooldown_until": None,
+                            })
+                            self.bus.publish("log", f"Colab {actual} VM '{name}' confirmed active after timeout; adopting it")
+                            self.bus.publish("state", self.status())
+                            return actual, actual_hm
                     if not is_retryable_alloc_error(exc):
                         entry["state"] = "error"
                         entry["detail"] = "fatal"
-                        self.hunt.update({"active": False, "phase": "idle"})
+                        self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                         self.bus.publish("state", self.status())
                         raise
-                    is_to = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "time" in str(exc).lower()
-                    entry["state"] = "timeout" if is_to else "full"
-                    entry["detail"] = "timeout" if is_to else "no_capacity"
+                    is_rl = is_rate_limit_alloc_error(exc)
+                    if is_rl:
+                        saw_rate_limit = True
+                        gpu_rate_limited = True
+                        entry["state"] = "rate_limited"
+                        entry["detail"] = "rate_limited"
+                    else:
+                        entry["state"] = "timeout" if is_to else "full"
+                        entry["detail"] = "timeout" if is_to else "no_capacity"
                     self.bus.publish("state", self.status())
                     if gpu not in self._hunt_candidates:
                         aborted_gpu = True
                         break
                     if attempt < retries:
                         delay = backoff_base * attempt * random.uniform(0.75, 1.25)
-                        self.hunt["phase"] = "retry_wait"
+                        self.hunt.update({
+                            "phase": "retry_wait",
+                            "cooldown_until": self.clock() + delay if delay > 0 else None,
+                        })
                         self.bus.publish("state", self.status())
                         self.bus.publish("log", f"{gpu} allocation failed ({exc}); retrying in {delay:.1f}s …")
                         if delay > 0:
@@ -1110,7 +1151,7 @@ class Session:
                                 await self._run_subtask(asyncio.sleep(delay))
                             except asyncio.CancelledError:
                                 if not self._subtask_aborted_by_user:
-                                    self.hunt.update({"active": False, "phase": "idle"})
+                                    self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                                     raise
                                 self._subtask_aborted_by_user = False
                                 if gpu not in self._hunt_candidates:
@@ -1128,18 +1169,51 @@ class Session:
                 next_gpu = cands_after[cursor]
                 if not aborted_gpu:
                     self.bus.publish("log", f"{gpu} unavailable (503/capacity); falling back to {next_gpu} …")
+                    switch_delay = (
+                        (max(15.0, backoff_base * 5.0) if backoff_base >= 1.0 else backoff_base * 5.0)
+                        if gpu_rate_limited
+                        else backoff_base
+                    )
+                    if switch_delay > 0:
+                        self.hunt.update({
+                            "phase": "switching",
+                            "current_gpu": next_gpu,
+                            "cooldown_until": self.clock() + switch_delay,
+                        })
+                        self.bus.publish("state", self.status())
+                        try:
+                            await self._run_subtask(asyncio.sleep(switch_delay))
+                        except asyncio.CancelledError:
+                            if not self._subtask_aborted_by_user:
+                                self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
+                                raise
+                            self._subtask_aborted_by_user = False
                 continue
 
             if not self._hunt_loop:
-                self.hunt.update({"active": False, "phase": "idle"})
+                self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                 self.bus.publish("state", self.status())
                 assert last_err is not None
                 raise last_err
 
-            cooldown = max(0.0, self.settings.colab_loop_cooldown_s)
+            base_cd = max(0.0, self.settings.colab_loop_cooldown_s)
+            if saw_rate_limit:
+                cooldown = max(90.0, base_cd * 6.0) if base_cd >= 1.0 else base_cd * 6.0
+            elif round_no == 1:
+                cooldown = base_cd * random.uniform(0.95, 1.15)
+            elif round_no == 2:
+                cooldown = base_cd * 2.0 * random.uniform(0.95, 1.15)
+            else:
+                cooldown = base_cd * 3.0 * random.uniform(1.0, 1.33)
+            saw_rate_limit = False
+
             head_gpu = cands_after[0] if cands_after else candidates[0]
             self._push_hunt_history(round_no, "LOOP", f"{int(round(cooldown))}s", "loop", "cooldown_loop")
-            self.hunt.update({"phase": "cooldown", "current_gpu": ""})
+            self.hunt.update({
+                "phase": "cooldown",
+                "current_gpu": "",
+                "cooldown_until": self.clock() + cooldown if cooldown > 0 else None,
+            })
             self.bus.publish("state", self.status())
             self.bus.publish("log", f"round {round_no} exhausted; cooling down {cooldown:.0f}s before restarting from {head_gpu} …")
             if cooldown > 0:
@@ -1147,7 +1221,7 @@ class Session:
                     await self._run_subtask(asyncio.sleep(cooldown))
                 except asyncio.CancelledError:
                     if not self._subtask_aborted_by_user:
-                        self.hunt.update({"active": False, "phase": "idle"})
+                        self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                         raise
                     self._subtask_aborted_by_user = False
             round_no += 1

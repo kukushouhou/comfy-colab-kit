@@ -74,8 +74,13 @@ class ColabCLI:
         # the CLI is Python: without this its stdout is block-buffered on a pipe and `exec` output
         # (setup progress) would only arrive in 4-8 KB chunks or at the very end
         self.env["PYTHONUNBUFFERED"] = "1"
-        # Mitigate google-colab-cli #285 / #279: default 10s HTTP/WS timeout causes false failures on cold kernels
+        # Mitigate google-colab-cli #285 / #279: default 10s HTTP/WS timeout causes false failures on cold kernels.
+        # Also disable the CLI's hidden internal 4-attempt exponential backoff loop (COLAB_CLI_ASSIGN_RETRIES=3,
+        # 10s -> 20s -> 40s) so HTTP 503 capacity errors return in seconds instead of hanging to outer timeout.
         self.env.setdefault("REQUEST_TIMEOUT", "60")
+        self.env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", self.env["REQUEST_TIMEOUT"])
+        self.env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
+        self.env.setdefault("COLAB_CLI_RETRY_BACKOFF", "0")
 
     async def _run(self, *args: str, stdin: str | None = None, timeout: float = 600) -> str:
         proc = await asyncio.create_subprocess_exec(
@@ -226,17 +231,39 @@ _FATAL_AUTH_MARKERS = (
     "oauth",
     "unauthorized",
     "invalid_grant",
+    "suspected abusive activity",
+    "blocked from accessing",
 )
 _RETRYABLE_ALLOC_MARKERS = (
+    "502",
     "503",
+    "504",
+    "429",
+    "too many requests",
+    "rate limit",
+    "rate-limit",
     "service unavailable",
     "no gpu",
     "capacity",
     "unavailable",
     "timed out",
     "timeout",
+    "readtimeout",
     "assignment",
     "quota",
+)
+_RATE_LIMIT_MARKERS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "rate-limit",
+)
+_AMBIGUOUS_TIMEOUT_MARKERS = (
+    "timed out",
+    "timeout",
+    "readtimeout",
+    "504",
+    "gateway time-out",
 )
 
 
@@ -248,6 +275,22 @@ def is_retryable_alloc_error(err: Exception | str) -> bool:
     if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
         return True
     return any(m in msg for m in _RETRYABLE_ALLOC_MARKERS)
+
+
+def is_rate_limit_alloc_error(err: Exception | str) -> bool:
+    """Return True when Colab rejects rapid requests with HTTP 429 / rate-limit errors."""
+    msg = str(err).lower()
+    if any(m in msg for m in _FATAL_AUTH_MARKERS):
+        return False
+    return any(m in msg for m in _RATE_LIMIT_MARKERS)
+
+
+def is_ambiguous_timeout_error(err: Exception | str) -> bool:
+    """Return True when an allocation request timed out and could have provisioned a VM server-side."""
+    if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    msg = str(err).lower()
+    return any(m in msg for m in _AMBIGUOUS_TIMEOUT_MARKERS)
 
 
 _DYNAMIC_GPU_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_-]*[0-9][A-Z0-9_-]*$")

@@ -39,12 +39,19 @@ async def wait_for(pred, timeout=2.0):
 
 def test_colab_cli_env_defaults_and_high_mem(monkeypatch):
     monkeypatch.delenv("REQUEST_TIMEOUT", raising=False)
+    monkeypatch.delenv("COLAB_CLI_REQUEST_TIMEOUT", raising=False)
+    monkeypatch.delenv("COLAB_CLI_ASSIGN_RETRIES", raising=False)
+    monkeypatch.delenv("COLAB_CLI_RETRY_BACKOFF", raising=False)
     cli = ColabCLI()
     assert cli.env["REQUEST_TIMEOUT"] == "60"
+    assert cli.env["COLAB_CLI_REQUEST_TIMEOUT"] == "60"
+    assert cli.env["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+    assert cli.env["COLAB_CLI_RETRY_BACKOFF"] == "0"
 
     monkeypatch.setenv("REQUEST_TIMEOUT", "90")
     cli2 = ColabCLI()
     assert cli2.env["REQUEST_TIMEOUT"] == "90"
+    assert cli2.env["COLAB_CLI_REQUEST_TIMEOUT"] == "90"
 
 
 async def test_colab_cli_new_passes_high_mem_only_when_supported(monkeypatch):
@@ -119,9 +126,9 @@ def test_config_resilience_defaults_and_cu_rates():
     s = Settings.from_env({"AUTH_DISABLED": "true"})
     assert "profiles/examples/minimax-h3-video" in s.profiles
     assert s.colab_fallback_accelerators == ()
-    assert s.colab_alloc_retries == 2
-    assert s.colab_alloc_timeout_s == 150
-    assert s.colab_alloc_backoff_s == 15.0
+    assert s.colab_alloc_retries == 1
+    assert s.colab_alloc_timeout_s == 75
+    assert s.colab_alloc_backoff_s == 3.0
     assert s.cu_rates_by_gpu == DEFAULT_CU_RATES
     assert s.cu_rate_for("T4") == 1.15
     assert s.cu_rate_for("L4") == 1.71

@@ -335,3 +335,67 @@ async def test_all_10_notification_providers_redaction_and_event_triggers(tmp_pa
             await c.close()
     finally:
         await recv_srv.close()
+
+
+async def test_fast_503_skips_redundant_sessions_probe_and_progressive_cooldown(tmp_path):
+    """503 capacity errors must skip `colab sessions`, try each GPU once per round,
+    scale progressive cooldown across rounds, and stop immediately on anti-abuse blocks."""
+    class ProgressiveColab(FakeColab):
+        def __init__(self):
+            super().__init__()
+            self.new_count = 0
+
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}:to={timeout}")
+            self.new_count += 1
+            # Fail 3 rounds of [L4, G4] (6 attempts) with fast 503, succeed on Round 4 L4
+            if self.new_count <= 6:
+                raise ColabError("colab new failed (1): HTTP 503 Service Unavailable")
+            self.live.add(name)
+            self.live_details[name] = {"hardware": accelerator, "accelerator": accelerator}
+
+    s = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path),
+        "DEFAULT_PROFILE": "tiny",
+        "COLAB_ALLOC_BACKOFF_S": "0",
+        "COLAB_LOOP_COOLDOWN_S": "0.02",
+    })
+    assert s.colab_alloc_retries == 1
+    assert s.colab_alloc_timeout_s == 75
+
+    colab = ProgressiveColab()
+    app = build_app(s, colab, _make_profiles(), run_background=False)
+    sess = app[SESSION]
+    await sess.wake("tiny", accelerators=["L4", "G4"], loop_until_allocated=True)
+    await wait_for(lambda: sess.machine.state == State.READY)
+
+    # Initial sessions() check ran once at start of _allocate_vm; NO extra sessions() ran on any of the six 503 failures!
+    assert colab.calls.count("sessions") == 1
+    new_calls = [x for x in colab.calls if x.startswith("new:")]
+    assert new_calls == [
+        "new:comfy:L4:to=75",
+        "new:comfy:G4:to=75",
+        "new:comfy:L4:to=75",
+        "new:comfy:G4:to=75",
+        "new:comfy:L4:to=75",
+        "new:comfy:G4:to=75",
+        "new:comfy:L4:to=75",
+    ]
+    hist = sess.status()["hunt"]["history"]
+    loop_entries = [h for h in hist if h["gpu"] == "LOOP"]
+    assert len(loop_entries) == 3
+
+    # Also verify anti-abuse block message halts immediately as a fatal error instead of looping!
+    class AbuseBlockColab(FakeColab):
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            raise ColabError("This account has been blocked from accessing Colab runtimes due to suspected abusive activity.")
+
+    s2 = Settings.from_env({"AUTH_DISABLED": "true", "STATE_DIR": str(tmp_path / "abuse"), "DEFAULT_PROFILE": "tiny"})
+    colab_abuse = AbuseBlockColab()
+    app2 = build_app(s2, colab_abuse, _make_profiles(), run_background=False)
+    sess2 = app2[SESSION]
+    await sess2.wake("tiny", accelerators=["L4", "G4"], loop_until_allocated=True)
+    await wait_for(lambda: sess2.machine.state == State.FAILED)
+    assert [x for x in colab_abuse.calls if x.startswith("new:")] == ["new:comfy:L4"]
