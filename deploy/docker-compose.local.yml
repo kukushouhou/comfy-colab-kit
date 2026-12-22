@@ -19,7 +19,8 @@ services:
     environment:
       HOME: /data/home
       PYTHONPATH: /app/apps
-      AUTH_DISABLED: "true"
+      # local = built-in admin username & password (first visit prompts initial setup); cloudflare = Cloudflare Access
+      AUTH_MODE: "${AUTH_MODE:-local}"
       PUBLIC_HOST: "localhost:${PORT:-8080}"
     volumes:
       - ../data:/data

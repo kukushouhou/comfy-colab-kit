@@ -126,6 +126,7 @@ class Settings:
     owner_emails: tuple[str, ...] = ()
     owner_only_actions: tuple[str, ...] = ("wake", "stop", "switch", "extend")
     owner_only_control: bool = True
+    auth_mode: str = ""
     auth_disabled: bool = False
     cf_service_token_file: str = ""
     cf_tunnel_token_file: str = ""
@@ -176,6 +177,18 @@ class Settings:
     queue_max_retries: int = 2
     db_backup_debounce_s: float = 15.0
     auto_stop: AutoStop = field(default_factory=AutoStop)
+
+    def __post_init__(self) -> None:
+        mode = (self.auth_mode or "").strip().lower()
+        if self.auth_disabled or mode == "disabled":
+            object.__setattr__(self, "auth_mode", "disabled")
+            object.__setattr__(self, "auth_disabled", True)
+        elif mode in ("local", "cloudflare"):
+            object.__setattr__(self, "auth_mode", mode)
+        elif self.cf_access_team_domain or self.cf_access_aud:
+            object.__setattr__(self, "auth_mode", "cloudflare")
+        else:
+            object.__setattr__(self, "auth_mode", "local")
 
     @property
     def backend_url(self) -> str:
@@ -235,16 +248,33 @@ class Settings:
         state_dir = (env.get("STATE_DIR") or ("/data/state" if os.path.isdir("/data") and os.access("/data", os.W_OK) else "./data/state")).strip()
         archive_dir = (env.get("ARCHIVE_DIR") or str(Path(state_dir).parent / "archive")).strip()
         thumbs_dir = (env.get("THUMBS_DIR") or str(Path(state_dir).parent / "thumbs")).strip()
+        cf_team = (env.get("CF_ACCESS_TEAM_DOMAIN") or "").strip()
+        cf_aud = (env.get("CF_ACCESS_AUD") or "").strip()
+        auth_disabled = _bool(env, "AUTH_DISABLED", False)
+        raw_auth_mode = (env.get("AUTH_MODE") or "").strip().lower()
+        if raw_auth_mode and raw_auth_mode not in ("local", "cloudflare", "disabled"):
+            raise ConfigError(f"AUTH_MODE must be 'local', 'cloudflare', or 'disabled', got {raw_auth_mode!r}")
+        if auth_disabled or raw_auth_mode == "disabled":
+            auth_mode = "disabled"
+            auth_disabled = True
+        elif raw_auth_mode:
+            auth_mode = raw_auth_mode
+        elif cf_team or cf_aud:
+            auth_mode = "cloudflare"
+        else:
+            auth_mode = "local"
+
         s = Settings(
             public_host=(env.get("PUBLIC_HOST") or "comfy.example.com").strip(),
             colab_tunnel_host=tunnel_host,
-            cf_access_team_domain=(env.get("CF_ACCESS_TEAM_DOMAIN") or "").strip(),
-            cf_access_aud=(env.get("CF_ACCESS_AUD") or "").strip(),
+            cf_access_team_domain=cf_team,
+            cf_access_aud=cf_aud,
             allowed_emails=tuple(e.lower() for e in _csv(env.get("ALLOWED_EMAILS"))),
             owner_emails=tuple(e.lower() for e in _csv(env.get("OWNER_EMAILS"))),
             owner_only_actions=owner_only,
             owner_only_control=owner_only_control,
-            auth_disabled=_bool(env, "AUTH_DISABLED", False),
+            auth_mode=auth_mode,
+            auth_disabled=auth_disabled,
             cf_service_token_file=(env.get("CF_SERVICE_TOKEN_FILE") or "").strip(),
             cf_tunnel_token_file=(env.get("CF_TUNNEL_TOKEN_FILE") or "").strip(),
             hf_token_file=(env.get("HF_TOKEN_FILE") or "").strip(),
@@ -285,8 +315,8 @@ class Settings:
             db_backup_debounce_s=_float(env, "DB_BACKUP_DEBOUNCE_S", 15.0, 0.0),
             auto_stop=auto,
         )
-        if not s.auth_disabled and not (s.cf_access_team_domain and s.cf_access_aud):
-            raise ConfigError("CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD are required (or AUTH_DISABLED=true for local dev only)")
+        if s.auth_mode == "cloudflare" and not (s.cf_access_team_domain and s.cf_access_aud):
+            raise ConfigError("CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD are required when AUTH_MODE=cloudflare (set AUTH_MODE=local for built-in password login)")
         return s
 
 

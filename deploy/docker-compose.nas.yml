@@ -14,7 +14,8 @@ services:
       HOME: /data/home
       STATE_DIR: /data/state
       COLAB_TOKEN_DIR: /data/colab-cli
-      AUTH_DISABLED: "true"
+      # 部署鉴权模式二选一：local = 内网/单机内置管理员账号密码（首次访问引导初始化）；cloudflare = 公网 Cloudflare Access
+      AUTH_MODE: "${AUTH_MODE:-local}"
       PUBLIC_HOST: "${PUBLIC_HOST:-192.168.31.8:28188}"
       LISTEN_ADDR: "0.0.0.0:8080"
       COLAB_TUNNEL_HOST: "${COLAB_TUNNEL_HOST:-comfy-colab.example.com}"

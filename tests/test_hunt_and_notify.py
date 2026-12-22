@@ -106,7 +106,7 @@ async def test_ordered_queue_strictly_skips_disabled_t4_and_loops_back_to_head(t
         assert new_calls == ["new:comfy:L4", "new:comfy:G4", "new:comfy:L4"]
         assert sess.status()["accelerator"] == "L4"
         hist = sess.status()["hunt"]["history"]
-        assert any(h["state"] == "loop" and h["gpu"] == "LOOP" for h in hist)
+        assert not any(h["gpu"] == "LOOP" for h in hist)
         assert hist[0]["state"] == "allocated" and hist[0]["gpu"] == "L4" and hist[0]["round"] == 2
     finally:
         await c.close()
@@ -384,7 +384,34 @@ async def test_fast_503_skips_redundant_sessions_probe_and_progressive_cooldown(
     ]
     hist = sess.status()["hunt"]["history"]
     loop_entries = [h for h in hist if h["gpu"] == "LOOP"]
-    assert len(loop_entries) == 3
+    # Multi-GPU queues (>= 2 GPUs) skip the redundant end-of-round 30s loop cooldown row
+    assert len(loop_entries) == 0
+
+    # Single-GPU queues (1 GPU) retain the inter-round LOOP cooldown entry
+    class SingleGpuColab(FakeColab):
+        def __init__(self):
+            super().__init__()
+            self.n = 0
+
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.n += 1
+            if self.n == 1:
+                raise ColabError("colab new failed (1): HTTP 503 Service Unavailable")
+            self.live.add(name)
+            self.live_details[name] = {"hardware": accelerator, "accelerator": accelerator}
+
+    s1 = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path / "single"),
+        "DEFAULT_PROFILE": "tiny",
+        "COLAB_ALLOC_BACKOFF_S": "0",
+        "COLAB_LOOP_COOLDOWN_S": "0.02",
+    })
+    app1 = build_app(s1, SingleGpuColab(), _make_profiles(), run_background=False)
+    sess1 = app1[SESSION]
+    await sess1.wake("tiny", accelerators=["A100"], loop_until_allocated=True)
+    await wait_for(lambda: sess1.machine.state == State.READY)
+    assert any(h["gpu"] == "LOOP" and h["state"] == "loop" for h in sess1.status()["hunt"]["history"])
 
     # Also verify anti-abuse block message halts immediately as a fatal error instead of looping!
     class AbuseBlockColab(FakeColab):

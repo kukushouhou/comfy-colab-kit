@@ -1233,14 +1233,49 @@ class Session:
                 assert last_err is not None
                 raise last_err
 
+            head_gpu = cands_after[0] if cands_after else candidates[0]
             base_cd = max(0.0, self.settings.colab_loop_cooldown_s)
+
+            # Multi-GPU queues (>= 2 GPUs) already waited progressively on each intra-round GPU switch:
+            # reset back to the short initial switch delay without an extra 30s stall or a noisy LOOP row!
+            if len(cands_after) >= 2 and not saw_rate_limit:
+                if aborted_gpu:
+                    head_delay = 0.0
+                elif gpu_network_err:
+                    net_floor = 8.0 if backoff_base >= 1.0 else backoff_base * 2.0
+                    head_delay = max(net_floor, backoff_base) * random.uniform(0.9, 1.1)
+                elif backoff_base > 0:
+                    head_delay = backoff_base * random.uniform(0.9, 1.1)
+                else:
+                    head_delay = min(0.02, base_cd) if base_cd > 0 else 0.0
+                saw_rate_limit = False
+                self.bus.publish("log", f"round {round_no} complete; restarting from {head_gpu} in {head_delay:.1f}s …")
+                if head_delay > 0:
+                    self.hunt.update({
+                        "phase": "switching",
+                        "current_gpu": head_gpu,
+                        "cooldown_until": self.clock() + head_delay,
+                    })
+                    self.bus.publish("state", self.status())
+                    try:
+                        await self._run_subtask(asyncio.sleep(head_delay))
+                    except asyncio.CancelledError:
+                        if not self._subtask_aborted_by_user:
+                            self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
+                            raise
+                        self._subtask_aborted_by_user = False
+                round_no += 1
+                cursor = 0
+                step_in_round = 0
+                continue
+
             if saw_rate_limit:
                 cooldown = max(60.0, base_cd * 2.0) if base_cd >= 1.0 else base_cd * 2.0
             else:
-                cooldown = base_cd * random.uniform(0.9, 1.1)
+                single_base = min(15.0, base_cd) if base_cd >= 1.0 else base_cd
+                cooldown = single_base * random.uniform(0.9, 1.1)
             saw_rate_limit = False
 
-            head_gpu = cands_after[0] if cands_after else candidates[0]
             self._push_hunt_history(round_no, "LOOP", f"{int(round(cooldown))}s", "loop", "cooldown_loop")
             self.hunt.update({
                 "phase": "cooldown",

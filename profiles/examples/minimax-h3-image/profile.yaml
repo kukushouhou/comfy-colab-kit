@@ -87,12 +87,15 @@ workflows:
     - - 23
       - switch
       - "提示词增强"
+    - - 14
+      - aspect_ratio
+      - "画幅比例"
+    - - 14
+      - megapixels
+      - "画面清晰度 (百万像素 MP)"
     - - 23
-      - width
-      - "图像宽度"
-    - - 23
-      - height
-      - "图像高度"
+      - seed
+      - "随机种子 (Seed)"
     outputs:
     - 9
 - id: h3-edit
@@ -118,6 +121,9 @@ workflows:
     - - 61
       - value
       - "提示词增强"
+    - - 56
+      - resize_type.megapixels
+      - "画面清晰度 (百万像素 MP)"
     - - 38
       - seed
       - "随机种子 (Seed)"

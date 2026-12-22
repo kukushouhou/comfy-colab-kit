@@ -5,6 +5,7 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import re
 import time
 import urllib.parse
@@ -27,6 +28,18 @@ from .device_auth import (
     device_token_endpoint,
     list_agent_tokens_endpoint,
     revoke_agent_token_endpoint,
+)
+from .local_auth import (
+    LoginAttemptLimiter,
+    SESSION_COOKIE_NAME,
+    clear_session_cookie,
+    hash_password,
+    render_local_auth_html,
+    sanitize_next_path,
+    set_session_cookie,
+    validate_new_password,
+    validate_username,
+    verify_password,
 )
 from .notify import (
     DEFAULT_PREFS,
@@ -58,7 +71,17 @@ def _find_web_dir() -> Path:
 
 
 WEB = _find_web_dir()
-PUBLIC_PATHS = ("/_gate/healthz", "/robots.txt", "/api/auth/device/code", "/api/auth/device/token")
+PUBLIC_PATHS = (
+    "/_gate/healthz",
+    "/robots.txt",
+    "/login",
+    "/_gate/auth/status",
+    "/_gate/auth/setup",
+    "/_gate/auth/login",
+    "/_gate/auth/logout",
+    "/api/auth/device/code",
+    "/api/auth/device/token",
+)
 BOT_UA_RE = re.compile(
     r"(bot|crawler|spider|crawling|slurp|archiver|scraper|yandex|bingbot|googlebot|baiduspider|bytespider|twitterbot|facebookexternalhit|rogerbot|linkedinbot|embedly|quora link preview|showyoubot|outbrain|pinterest|slackbot|vkShare|W3C_Validator)",
     re.IGNORECASE,
@@ -74,6 +97,7 @@ BG = web.AppKey("bg", object)
 JOBS = web.AppKey("jobs", JobManager)
 STORE = web.AppKey("store", object)
 DISPATCHER = web.AppKey("dispatcher", object)
+LOGIN_LIMITER = web.AppKey("login_limiter", LoginAttemptLimiter)
 
 
 def _fetch_json(url: str) -> dict:
@@ -110,11 +134,34 @@ async def auth_mw(request: web.Request, handler):
     query_token = request.query.get("token", "")
     cookie_token = request.cookies.get("agent_token", "")
     cf_cookie = request.cookies.get("CF_Authorization", "")
+    local_sess_cookie = request.cookies.get(SESSION_COOKIE_NAME, "")
     try:
         ident = await asyncio.get_running_loop().run_in_executor(
-            None, identify, request.headers, app[SETTINGS], app[JWKS], app[AGENT_TOKEN], query_token, cookie_token, app.get(DB_KEY), cf_cookie)
+            None,
+            identify,
+            request.headers,
+            app[SETTINGS],
+            app[JWKS],
+            app[AGENT_TOKEN],
+            query_token,
+            cookie_token,
+            app.get(DB_KEY),
+            cf_cookie,
+            local_sess_cookie,
+        )
     except AuthError as e:
         accept = request.headers.get("Accept", "")
+        if (
+            app[SETTINGS].auth_mode == "local"
+            and e.code in ("setup_required", "login_required")
+            and request.method in ("GET", "HEAD")
+            and not request.path.startswith("/_gate/")
+            and not request.path.startswith("/api/")
+            and ("text/html" in accept or request.path in ("/", "/auth/device"))
+        ):
+            next_p = sanitize_next_path(request.rel_url.path_qs)
+            loc = "/login" if next_p == "/" else f"/login?next={urllib.parse.quote(next_p, safe='')}"
+            raise web.HTTPFound(location=loc)
         if "text/html" in accept and not request.path.startswith("/_gate/") and not request.path.startswith("/api/"):
             html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -216,7 +263,14 @@ async def status(request: web.Request) -> web.Response:
         "queue": request.app[JOBS].active_queue_summary(),
         "can_stop": can_stop,
         "can_wake": can_wake,
-        "you": {"email": ident.email, "owner": ident.is_owner, "ip": client_ip, "can_stop": can_stop, "can_wake": can_wake},
+        "you": {
+            "email": ident.email,
+            "owner": ident.is_owner,
+            "ip": client_ip,
+            "can_stop": can_stop,
+            "can_wake": can_wake,
+            "auth_mode": request.app[SETTINGS].auth_mode,
+        },
         "owner_only": list(request.app[SETTINGS].owner_only_actions),
         "version": __version__,
     })
@@ -910,7 +964,14 @@ async def wake_page(request: web.Request) -> web.Response:
         "queue": request.app[JOBS].active_queue_summary(),
         "can_stop": can_stop,
         "can_wake": can_wake,
-        "you": {"email": ident.email, "owner": ident.is_owner, "ip": client_ip, "can_stop": can_stop, "can_wake": can_wake},
+        "you": {
+            "email": ident.email,
+            "owner": ident.is_owner,
+            "ip": client_ip,
+            "can_stop": can_stop,
+            "can_wake": can_wake,
+            "auth_mode": settings.auth_mode,
+        },
         "owner_only": list(settings.owner_only_actions),
     }
     profiles_data = {
@@ -1145,6 +1206,156 @@ async def archive_thumb_route(request: web.Request) -> web.StreamResponse:
     if not thumb_path.is_relative_to(thumbs_root) or not thumb_path.is_file():
         return err(404, "not_found", f"thumbnail file for {asset_id!r} missing")
     return web.FileResponse(thumb_path, headers={"Cache-Control": "public, max-age=86400"})
+
+
+async def archive_library_route(request: web.Request) -> web.Response:
+    try:
+        limit = max(1, min(200, int(request.query.get("limit", "80"))))
+    except ValueError:
+        limit = 80
+    assets = request.app[DB_KEY].list_library_assets(limit=limit)
+    return web.json_response({"assets": assets})
+
+
+async def archive_stage_input_route(request: web.Request) -> web.Response:
+    asset_id = request.match_info["asset_id"]
+    try:
+        res = await request.app[JOBS].stage_archive_asset_as_input(asset_id)
+    except KeyError:
+        return err(404, "not_found", f"asset {asset_id!r} not found")
+    return web.json_response(res)
+
+
+# ── Local Administrator Password Auth Routes (`AUTH_MODE=local`) ──────────────
+_DUMMY_HASH = hash_password("comfy_colab_kit_dummy_timing_guard")
+
+
+async def login_page_route(request: web.Request) -> web.StreamResponse:
+    settings: Settings = request.app[SETTINGS]
+    if settings.auth_mode != "local":
+        raise web.HTTPFound(location="/")
+    db: GateDB = request.app[DB_KEY]
+    next_path = sanitize_next_path(request.query.get("next"))
+    raw_tok = request.cookies.get(SESSION_COOKIE_NAME, "")
+    if raw_tok and db.verify_local_session(raw_tok):
+        raise web.HTTPFound(location=next_path)
+    page_html = render_local_auth_html(installed=db.is_local_admin_installed(), next_path=next_path)
+    return web.Response(text=page_html, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+async def local_auth_status_route(request: web.Request) -> web.Response:
+    settings: Settings = request.app[SETTINGS]
+    db: GateDB = request.app[DB_KEY]
+    return web.json_response({
+        "auth_mode": settings.auth_mode,
+        "installed": db.is_local_admin_installed() if settings.auth_mode == "local" else True,
+    })
+
+
+async def local_auth_setup_route(request: web.Request) -> web.Response:
+    settings: Settings = request.app[SETTINGS]
+    if settings.auth_mode != "local":
+        return err(400, "unsupported_auth_mode", "当前网关未启用本地账号密码模式")
+    db: GateDB = request.app[DB_KEY]
+    if db.is_local_admin_installed():
+        return err(403, "already_installed", "管理员账户已完成初始化，禁止重复设置")
+    body = await _body(request)
+    try:
+        username = validate_username(body.get("username"))
+        password = validate_new_password(body.get("password"))
+    except ValueError as exc:
+        return err(400, "bad_request", str(exc))
+    pw_hash = await asyncio.get_running_loop().run_in_executor(None, hash_password, password)
+    admin = db.setup_local_admin(username, pw_hash)
+    if not admin:
+        return err(403, "already_installed", "管理员账户已完成初始化，禁止重复设置")
+    raw_tok = db.create_local_session(
+        admin["username"],
+        int(admin["session_version"]),
+        ip=get_client_ip(request),
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+    request.app[JOBS].mark_db_dirty()
+    resp = web.json_response({"ok": True, "username": admin["username"]})
+    set_session_cookie(request, resp, raw_tok)
+    return resp
+
+
+async def local_auth_login_route(request: web.Request) -> web.Response:
+    settings: Settings = request.app[SETTINGS]
+    if settings.auth_mode != "local":
+        return err(400, "unsupported_auth_mode", "当前网关未启用本地账号密码模式")
+    db: GateDB = request.app[DB_KEY]
+    admin = db.get_local_admin()
+    if not admin:
+        return err(409, "setup_required", "尚未初始化管理员账户，请刷新页面完成首次设置")
+    limiter: LoginAttemptLimiter = request.app[LOGIN_LIMITER]
+    ip_key = get_client_ip(request) or "local"
+    locked_s = limiter.check_locked(ip_key)
+    if locked_s > 0:
+        mins = max(1, int(math.ceil(locked_s / 60)))
+        return err(429, "too_many_attempts", f"密码连续错误次数过多，请 {mins} 分钟后再试")
+    body = await _body(request)
+    username = str(body.get("username") or "").strip()
+    password = str(body.get("password") or "")
+    target_hash = admin["password_hash"] if username == admin["username"] else _DUMMY_HASH
+    pw_ok = await asyncio.get_running_loop().run_in_executor(None, verify_password, password, target_hash)
+    if username != admin["username"] or not pw_ok:
+        rem, new_lock_s = limiter.record_failure(ip_key)
+        if new_lock_s > 0:
+            mins = max(1, int(math.ceil(new_lock_s / 60)))
+            return err(429, "too_many_attempts", f"密码连续错误已达上限，请 {mins} 分钟后再试")
+        return err(401, "invalid_credentials", f"用户名或密码错误（还可尝试 {rem} 次）")
+    limiter.reset(ip_key)
+    raw_tok = db.create_local_session(
+        admin["username"],
+        int(admin["session_version"]),
+        ip=ip_key,
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+    resp = web.json_response({"ok": True, "username": admin["username"]})
+    set_session_cookie(request, resp, raw_tok)
+    return resp
+
+
+async def local_auth_logout_route(request: web.Request) -> web.Response:
+    raw_tok = request.cookies.get(SESSION_COOKIE_NAME, "")
+    if raw_tok:
+        request.app[DB_KEY].revoke_local_session(raw_tok)
+    resp = web.json_response({"ok": True})
+    clear_session_cookie(resp)
+    return resp
+
+
+async def local_auth_change_password_route(request: web.Request) -> web.Response:
+    settings: Settings = request.app[SETTINGS]
+    if settings.auth_mode != "local":
+        return err(400, "unsupported_auth_mode", "当前网关未启用本地账号密码模式")
+    ident = _ident(request)
+    if not ident.is_owner or ident.kind != "user":
+        return err(403, "forbidden", "仅当前登录的管理员可修改登录密码")
+    db: GateDB = request.app[DB_KEY]
+    admin = db.get_local_admin()
+    if not admin:
+        return err(409, "setup_required", "管理员账户尚未初始化")
+    body = await _body(request)
+    old_pw = str(body.get("old_password") or "")
+    if not old_pw:
+        return err(400, "bad_request", "请输入原密码")
+    old_ok = await asyncio.get_running_loop().run_in_executor(None, verify_password, old_pw, admin["password_hash"])
+    if not old_ok:
+        return err(401, "invalid_old_password", "原密码不正确")
+    try:
+        new_pw = validate_new_password(body.get("new_password"))
+    except ValueError as exc:
+        return err(400, "bad_request", str(exc))
+    if new_pw == old_pw:
+        return err(400, "bad_request", "新密码不能与原密码相同")
+    new_hash = await asyncio.get_running_loop().run_in_executor(None, hash_password, new_pw)
+    keep_tok = request.cookies.get(SESSION_COOKIE_NAME, "")
+    db.change_local_admin_password(new_hash, keep_raw_token=keep_tok)
+    request.app[JOBS].mark_db_dirty()
+    return web.json_response({"ok": True})
 
 
 def _require_owner(request: web.Request) -> web.Response | None:
@@ -1412,6 +1623,7 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     app[DB_KEY] = db
     app[STORE] = resolved_store
     app[JOBS] = job_manager
+    app[LOGIN_LIMITER] = LoginAttemptLimiter()
 
     async def _on_notify_event(event_name: str, payload: dict) -> None:
         try:
@@ -1459,6 +1671,12 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
 
     r = app.router
     r.add_get("/robots.txt", robots_txt)
+    r.add_get("/login", login_page_route)
+    r.add_get("/_gate/auth/status", local_auth_status_route)
+    r.add_post("/_gate/auth/setup", local_auth_setup_route)
+    r.add_post("/_gate/auth/login", local_auth_login_route)
+    r.add_post("/_gate/auth/logout", local_auth_logout_route)
+    r.add_post("/_gate/auth/password", local_auth_change_password_route)
     r.add_get("/_gate/healthz", healthz)
     r.add_get("/_gate/status", status)
     r.add_get("/_gate/events", events)
@@ -1473,7 +1691,9 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/storage/status", storage_status_route)
     r.add_post("/_gate/storage/backup", storage_backup_route)
     r.add_get("/_gate/archive/profiles", archive_profiles_route)
+    r.add_get("/_gate/archive/library", archive_library_route)
     r.add_get("/_gate/archive/assets/{asset_id}", archive_asset_route)
+    r.add_post("/_gate/archive/assets/{asset_id}/stage_input", archive_stage_input_route)
     r.add_get("/_gate/archive/thumbs/{asset_id}", archive_thumb_route)
     r.add_get("/_gate/jobs", list_jobs_route)
     r.add_post("/_gate/jobs", create_job_route)

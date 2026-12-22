@@ -85,8 +85,16 @@ workflows:
     inputs:
     - - 16
       - text
+      - "提示词"
     - - 40
       - text
+      - "反向提示词"
+    - - 53
+      - width
+      - "图像宽度"
+    - - 53
+      - height
+      - "图像高度"
     outputs:
     - 9
 - id: sd35l-turbox

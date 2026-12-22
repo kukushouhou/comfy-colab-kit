@@ -232,6 +232,7 @@ class JobManager:
 
         self._vm_uploaded_files: set[str] = set()
         self._filename_aliases: dict[str, str] = {}
+        self._staging_tasks: dict[str, asyncio.Task] = {}
         self._active_job_id: str | None = None
         self._canceled_jobs: set[str] = set()
         self._wake_event = asyncio.Event()
@@ -253,7 +254,7 @@ class JobManager:
         self._last_state = ev.state
         if prev == State.READY and ev.state != State.READY:
             self._vm_uploaded_files.clear()
-            self._filename_aliases.clear()
+            self._staging_tasks.clear()
             cnt = self.db.mark_all_running_interrupted(
                 f"VM transitioned from ready to {ev.state.value}: {ev.note}"
             )
@@ -262,7 +263,7 @@ class JobManager:
                 self.session.bus.publish("job", {"event": "interrupted", "count": cnt})
         elif ev.state == State.READY:
             self._vm_uploaded_files.clear()
-            self._filename_aliases.clear()
+            self._staging_tasks.clear()
             self._wake_event.set()
 
     def _backend_headers(self) -> dict[str, str]:
@@ -512,12 +513,105 @@ class JobManager:
             return web.Response(status=resp.status, body=raw, content_type="application/json")
 
     # ── Enqueue & Proxy Interception ──────────────────────────────────────────
+    async def read_asset_bytes(self, asset: dict[str, Any]) -> bytes | None:
+        """Read raw bytes for either an `input` or `output` archived asset from `self.store`."""
+        if asset.get("kind") == "input":
+            ext = Path(asset["filename"]).suffix.lower() or _ext_from_mime(asset["mime"])
+            return await self.store.get_input(asset["sha256"], ext, asset.get("remote_id", ""))
+        try:
+            _, _, byte_iter = await self.store.open_output_stream(
+                asset["storage_key"], asset.get("remote_id", "")
+            )
+            chunks: list[bytes] = []
+            async for ch in byte_iter:
+                chunks.append(ch)
+            return b"".join(chunks)
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def staged_input_name_for_asset(asset: dict[str, Any]) -> str:
+        clean_base = Path(asset.get("filename") or "reference.png").name or "reference.png"
+        if asset.get("kind") == "input":
+            return clean_base
+        sha10 = str(asset.get("sha256") or "")[:10]
+        return f"ref_{sha10}_{clean_base}" if sha10 else f"ref_{clean_base}"
+
+    async def _upload_bytes_to_vm_input(self, fname: str, data: bytes, mime: str) -> str:
+        client = await self.proxy.client()
+        form = aiohttp.FormData(quote_fields=False)
+        form.add_field("image", data, filename=fname, content_type=mime or "application/octet-stream")
+        form.add_field("overwrite", "true")
+        async with client.post(
+            f"{self.proxy.backend}/upload/image",
+            data=form,
+            headers=self._backend_headers(),
+            timeout=aiohttp.ClientTimeout(total=180),
+        ) as resp:
+            if resp.status >= 400:
+                txt = await resp.text()
+                raise RuntimeError(f"VM input upload failed ({resp.status}): {txt[:240]}")
+            try:
+                out = await resp.json()
+            except ValueError:
+                out = {}
+            uploaded_name = str((out or {}).get("name") or fname)
+            self._vm_uploaded_files.add(fname)
+            self._vm_uploaded_files.add(uploaded_name)
+            return uploaded_name
+
+    async def _stage_asset_bg(self, asset: dict[str, Any], staged_name: str) -> str:
+        try:
+            if staged_name in self._vm_uploaded_files:
+                return staged_name
+            data = await self.read_asset_bytes(asset)
+            if data is None:
+                raise FileNotFoundError(f"asset {asset['id']} missing bytes")
+            uploaded = await self._upload_bytes_to_vm_input(staged_name, data, asset.get("mime", ""))
+            self._filename_aliases[uploaded] = asset["id"]
+            return uploaded
+        finally:
+            self._staging_tasks.pop(staged_name, None)
+
+    async def stage_archive_asset_as_input(self, asset_id: str) -> dict[str, Any]:
+        """Stage an archived input/output asset onto the ComfyUI VM without client image round-trip."""
+        self.session.touch()
+        asset = self.db.get_asset(asset_id)
+        if not asset:
+            raise KeyError(asset_id)
+        staged_name = self.staged_input_name_for_asset(asset)
+        self._filename_aliases[staged_name] = asset["id"]
+        cached = staged_name in self._vm_uploaded_files
+        if not cached and self.session.machine.state == State.READY:
+            existing = self._staging_tasks.get(staged_name)
+            if existing is None or existing.done():
+                task = asyncio.create_task(self._stage_asset_bg(asset, staged_name))
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                self._staging_tasks[staged_name] = task
+        return {
+            "ok": True,
+            "asset_id": asset["id"],
+            "name": staged_name,
+            "cached": cached,
+            "url": asset["url"],
+            "thumb_url": asset.get("thumb_url") or asset["url"],
+            "mime": asset.get("mime", ""),
+        }
+
     def _match_input_asset(self, filename: str) -> dict[str, Any] | None:
         aid = self._filename_aliases.get(filename)
         if aid:
             a = self.db.get_asset(aid)
             if a:
                 return a
+        base = Path(filename).name if filename else ""
+        if base.startswith("ref_"):
+            parts = base.split("_", 2)
+            if len(parts) >= 3 and len(parts[1]) >= 6:
+                by_sha = self.db.find_asset_by_sha_prefix(parts[1])
+                if by_sha:
+                    self._filename_aliases[filename] = by_sha["id"]
+                    return by_sha
         return self.db.find_input_asset_by_filename_or_sha(filename=filename)
 
     async def enqueue_prompt(
@@ -805,11 +899,27 @@ class JobManager:
         """
         client = await self.proxy.client()
         for inp in job.get("inputs") or []:
-            fname = inp["filename"]
+            prompt_fname = ""
+            nid = str(inp.get("node_id") or "")
+            fld = str(inp.get("field_name") or "")
+            if nid and fld and isinstance(prompt_to_send.get(nid), dict):
+                raw_v = (prompt_to_send[nid].get("inputs") or {}).get(fld)
+                if isinstance(raw_v, str) and raw_v.strip():
+                    prompt_fname = raw_v.strip()
+            fname = prompt_fname or self.staged_input_name_for_asset(inp)
+
+            inflight = self._staging_tasks.get(fname)
+            if inflight is not None and not inflight.done():
+                try:
+                    uploaded_bg = await inflight
+                    if uploaded_bg != fname:
+                        _replace_filename_in_prompt(prompt_to_send, fname, uploaded_bg)
+                except Exception:  # noqa: BLE001
+                    pass
+
             if fname in self._vm_uploaded_files:
                 continue
-            ext = Path(fname).suffix.lower() or _ext_from_mime(inp["mime"])
-            data = await self.store.get_input(inp["sha256"], ext, inp.get("remote_id", ""))
+            data = await self.read_asset_bytes(inp)
             if data is None:
                 return False, False, f"input asset '{fname}' missing from archive store"
 

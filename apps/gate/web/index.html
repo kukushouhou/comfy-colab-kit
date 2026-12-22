@@ -603,6 +603,11 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
               <span id="copy-ai-prompt-txt">复制 AI Agent 接入指令</span>
             </button>
           </div>
+
+          <div class="user-popover-section" id="local-auth-actions" style="display:none;flex-direction:row;gap:8px;padding-top:10px;border-top:1px solid var(--line)">
+            <button type="button" class="token-btn-secondary" id="open-passwd-btn" style="flex:1;height:34px;font-size:12.5px">修改密码</button>
+            <button type="button" class="token-btn-secondary" id="logout-btn" style="flex:1;height:34px;font-size:12.5px;color:var(--bad);border-color:rgba(255,107,74,.35)">退出登录</button>
+          </div>
         </div>
       </div>
 
@@ -808,6 +813,39 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
         <button type="button" class="token-btn-primary" id="token-done-btn" style="width:100%">完成</button>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- Local Admin Change Password Modal -->
+<div id="passwd-modal" class="token-modal-backdrop" style="display:none">
+  <div class="token-modal-box" style="max-width:460px">
+    <div class="token-modal-head">
+      <span class="token-modal-title" id="passwd-modal-title">修改管理员密码</span>
+      <button type="button" class="token-modal-close" id="passwd-modal-close" aria-label="关闭">&times;</button>
+    </div>
+    <form id="passwd-form" autocomplete="off">
+      <p class="token-modal-desc" id="passwd-modal-desc">修改成功后，当前设备保持登录，其他已登录浏览器的会话将立即失效。</p>
+      <div id="passwd-err-box" class="token-alert-warn" style="display:none;margin-top:10px;border-color:rgba(255,107,74,.45);color:var(--bad)"></div>
+      <label class="token-input-lbl" for="pw-old-inp" style="margin-top:10px">原密码</label>
+      <input type="password" id="pw-old-inp" class="token-text-input" required maxlength="72" autocomplete="current-password" />
+      <div class="pw-change-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-top:10px">
+        <div>
+          <label class="token-input-lbl" for="pw-new1-inp">新密码（至少 8 位）</label>
+          <input type="password" id="pw-new1-inp" class="token-text-input" required minlength="8" maxlength="72" autocomplete="new-password" />
+        </div>
+        <div>
+          <label class="token-input-lbl" for="pw-new2-inp">确认新密码</label>
+          <input type="password" id="pw-new2-inp" class="token-text-input" required minlength="8" maxlength="72" autocomplete="new-password" />
+        </div>
+      </div>
+      <div style="margin-top:8px;display:flex;justify-content:flex-end">
+        <button type="button" id="pw-toggle-vis" style="background:none;border:0;color:var(--muted);font-size:12px;cursor:pointer">显示密码</button>
+      </div>
+      <div class="token-modal-actions" style="margin-top:12px">
+        <button type="button" class="token-btn-secondary" id="passwd-cancel-btn">取消</button>
+        <button type="submit" class="token-btn-primary" id="passwd-submit-btn">保存新密码</button>
+      </div>
+    </form>
   </div>
 </div>
 
@@ -1131,6 +1169,12 @@ function updateUserUI(you){
  roleBadge.className="badge-role "+(isOwner?"badge-owner":"badge-member");
  $("user-role-tag").textContent=isOwner?(lang==="zh"?"系统管理员 (具备全部权限)":"Admin (Full Access)"):(lang==="zh"?"协作者 (查询与绘图)":"Member (Query & Generate)");
  if($("cli-auth-cmd"))$("cli-auth-cmd").textContent=`ckit auth ${window.location.origin}`;
+ const localActs=$("local-auth-actions");
+ if(localActs){
+  localActs.style.display=(you.auth_mode==="local")?"flex":"none";
+  if($("open-passwd-btn"))$("open-passwd-btn").textContent=lang==="zh"?"修改密码":"Change Password";
+  if($("logout-btn"))$("logout-btn").textContent=lang==="zh"?"退出登录":"Sign Out";
+ }
 }
 userBtn.onclick=(e)=>{e.stopPropagation();toggleUserMenu()};
 $("refresh-tokens-btn").onclick=(e)=>{e.stopPropagation();loadAgentTokens()};
@@ -1162,6 +1206,68 @@ $("create-token-btn").onclick=(e)=>{
 tokenModalClose.onclick=closeTokenModal;
 tokenCancelBtn.onclick=closeTokenModal;
 tokenModal.onclick=(e)=>{if(e.target===tokenModal)closeTokenModal()};
+
+// Local Admin Password Change & Logout Handlers
+const passwdModal=$("passwd-modal"),passwdForm=$("passwd-form"),passwdErrBox=$("passwd-err-box");
+let pwVis=false;
+function closePasswdModal(){
+ if(passwdModal)passwdModal.style.display="none";
+}
+function openPasswdModal(){
+ toggleUserMenu(false);
+ if(!passwdModal)return;
+ pwVis=false;
+ ["pw-old-inp","pw-new1-inp","pw-new2-inp"].forEach(id=>{const el=$(id);if(el){el.value="";el.type="password";}});
+ if($("pw-toggle-vis"))$("pw-toggle-vis").textContent=lang==="zh"?"显示密码":"Show password";
+ if(passwdErrBox){passwdErrBox.style.display="none";passwdErrBox.textContent="";}
+ passwdModal.style.display="flex";
+ $("pw-old-inp")?.focus();
+}
+if($("open-passwd-btn"))$("open-passwd-btn").onclick=(e)=>{e.stopPropagation();openPasswdModal();};
+if($("passwd-modal-close"))$("passwd-modal-close").onclick=closePasswdModal;
+if($("passwd-cancel-btn"))$("passwd-cancel-btn").onclick=closePasswdModal;
+if(passwdModal)passwdModal.onclick=(e)=>{if(e.target===passwdModal)closePasswdModal();};
+if($("pw-toggle-vis"))$("pw-toggle-vis").onclick=()=>{
+ pwVis=!pwVis;
+ ["pw-old-inp","pw-new1-inp","pw-new2-inp"].forEach(id=>{const el=$(id);if(el)el.type=pwVis?"text":"password";});
+ $("pw-toggle-vis").textContent=pwVis?(lang==="zh"?"隐藏密码":"Hide password"):(lang==="zh"?"显示密码":"Show password");
+};
+if(passwdForm){
+ passwdForm.onsubmit=async(e)=>{
+  e.preventDefault();
+  if(passwdErrBox){passwdErrBox.style.display="none";passwdErrBox.textContent="";}
+  const old_password=$("pw-old-inp").value;
+  const p1=$("pw-new1-inp").value;
+  const p2=$("pw-new2-inp").value;
+  if(p1.length<8){
+   passwdErrBox.textContent=lang==="zh"?"新密码长度至少 8 位":"New password must be at least 8 characters";
+   passwdErrBox.style.display="block";return;
+  }
+  if(p1!==p2){
+   passwdErrBox.textContent=lang==="zh"?"两次输入的新密码不一致":"New passwords do not match";
+   passwdErrBox.style.display="block";return;
+  }
+  const subBtn=$("passwd-submit-btn");
+  subBtn.disabled=true;
+  try{
+   await api("/_gate/auth/password",{method:"POST",body:JSON.stringify({old_password,new_password:p1})});
+   closePasswdModal();
+   showToast(lang==="zh"?"管理员密码已更新，其他设备会话已注销":"Password updated; other sessions signed out.");
+  }catch(err){
+   passwdErrBox.textContent=err.message;
+   passwdErrBox.style.display="block";
+  }finally{
+   subBtn.disabled=false;
+  }
+ };
+}
+if($("logout-btn")){
+ $("logout-btn").onclick=async(e)=>{
+  e.stopPropagation();
+  try{await fetch("/_gate/auth/logout",{method:"POST"});}catch(_){}
+  window.location.replace("/login");
+ };
+}
 
 let latestAgentToken=null;
 
@@ -1588,7 +1694,16 @@ if($("copy-cmd-btn")){$("copy-cmd-btn").onclick=async(e)=>{
 };}
 
 const card=$("card");card.addEventListener("pointermove",e=>{const r=card.getBoundingClientRect();card.style.setProperty("--mx",e.clientX-r.left+"px");card.style.setProperty("--my",e.clientY-r.top+"px")});
-async function api(p,o){const r=await fetch(p,Object.assign({headers:{"Content-Type":"application/json"}},o));const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.message||r.status);return j}
+async function api(p,o){
+ const r=await fetch(p,Object.assign({headers:{"Content-Type":"application/json"}},o));
+ const j=await r.json().catch(()=>({}));
+ if(r.status===401&&(j.error==="login_required"||j.error==="setup_required")){
+  window.location.replace("/login?next="+encodeURIComponent(window.location.pathname+window.location.search));
+  throw new Error(j.message||"请先登录");
+ }
+ if(!r.ok)throw new Error(j.message||r.status);
+ return j;
+}
 function fmt(s){s=Math.max(0,Math.round(s));return s>=3600?`${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`:s>=60?`${Math.floor(s/60)}m ${s%60}s`:`${s}s`}
 function dlp(d){if(!d)return null;const G=1e9;
  if(d.core_bytes_total!=null||d.bytes_total!=null){const core=d.core_bytes_total>0;
@@ -2584,6 +2699,18 @@ function renderLightbox(){
  retryBtn.textContent=t("archive_retry");
  retryBtn.onclick=()=>jobAction(job.id,"retry");
  foot.appendChild(retryBtn);
+ if(out&&!isVideoOutput(out)&&!isAudioOutput(out)&&S&&S.state==="ready"&&window.kitStudio&&typeof window.kitStudio.useAssetAsReference==="function"){
+  const refBtn=document.createElement("button");
+  refBtn.type="button";
+  refBtn.className="arch-act";
+  refBtn.textContent=lang==="zh"?"用作参考图":"Use as Ref";
+  refBtn.onclick=()=>{
+   lightboxModal?.close();
+   archiveModal?.close();
+   window.kitStudio.useAssetAsReference(out);
+  };
+  foot.appendChild(refBtn);
+ }
 }
 
 if(lightboxModal){

@@ -168,6 +168,27 @@ class GateDB:
                         key TEXT PRIMARY KEY,
                         value_json TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS local_admin (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        username TEXT NOT NULL,
+                        password_hash TEXT NOT NULL,
+                        session_version INTEGER NOT NULL DEFAULT 1,
+                        installed_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS local_sessions (
+                        token_hash TEXT PRIMARY KEY,
+                        username TEXT NOT NULL,
+                        session_version INTEGER NOT NULL,
+                        ip TEXT NOT NULL DEFAULT '',
+                        user_agent TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        expires_at REAL NOT NULL,
+                        last_seen_at REAL NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_local_sessions_exp ON local_sessions(expires_at);
                 """)
                 try:
                     conn.execute("ALTER TABLE agent_tokens ADD COLUMN token_plain TEXT;")
@@ -436,6 +457,7 @@ class GateDB:
             "remote_id": row["remote_id"] or "",
             "thumb_relpath": thumb_rel,
             "created_at": float(row["created_at"]),
+            "has_thumb": bool(thumb_rel),
             "url": f"/_gate/archive/assets/{aid}",
             "thumb_url": f"/_gate/archive/thumbs/{aid}" if thumb_rel else "",
         }
@@ -573,6 +595,40 @@ class GateDB:
                 if row:
                     return self._asset_dict(row)
             return None
+
+    def find_asset_by_sha_prefix(self, sha_prefix: str) -> dict[str, Any] | None:
+        pref = (sha_prefix or "").strip().lower()
+        if len(pref) < 6:
+            return None
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM assets WHERE sha256 LIKE ? ORDER BY created_at DESC LIMIT 1",
+                (f"{pref}%",),
+            ).fetchone()
+            return self._asset_dict(row) if row else None
+
+    def list_library_assets(self, limit: int = 80) -> list[dict[str, Any]]:
+        """List recent unique image/video assets (inputs & outputs, deduplicated by sha256)."""
+        cap = max(1, min(200, int(limit)))
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                """SELECT * FROM assets
+                   WHERE mime LIKE 'image/%' OR mime LIKE 'video/%'
+                   ORDER BY created_at DESC
+                   LIMIT ?""",
+                (cap * 3,),
+            ).fetchall()
+        seen_sha: set[str] = set()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            sha = str(r["sha256"] or "")
+            if sha in seen_sha:
+                continue
+            seen_sha.add(sha)
+            items.append(self._asset_dict(r))
+            if len(items) >= cap:
+                break
+        return items
 
     def add_output_asset(
         self,
@@ -1034,3 +1090,105 @@ class GateDB:
         with self._get_conn() as conn:
             cur = conn.execute("DELETE FROM notification_channels WHERE id = ?", (channel_id,))
             return cur.rowcount > 0
+
+    # ── Local Administrator Auth & Sessions (`AUTH_MODE=local`) ───────────────
+    @staticmethod
+    def _hash_token(raw_token: str) -> str:
+        return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    def get_local_admin(self) -> dict[str, Any] | None:
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM local_admin WHERE id = 1").fetchone()
+            return dict(row) if row else None
+
+    def is_local_admin_installed(self) -> bool:
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT 1 FROM local_admin WHERE id = 1").fetchone()
+            return row is not None
+
+    def setup_local_admin(self, username: str, password_hash: str) -> dict[str, Any] | None:
+        now = time.time()
+        with self._get_conn() as conn:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO local_admin
+                   (id, username, password_hash, session_version, installed_at, updated_at)
+                   VALUES (1, ?, ?, 1, ?, ?)""",
+                (username, password_hash, now, now),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM local_admin WHERE id = 1").fetchone()
+            return dict(row) if row else None
+
+    def change_local_admin_password(self, new_password_hash: str, keep_raw_token: str = "") -> int:
+        now = time.time()
+        keep_hash = self._hash_token(keep_raw_token) if keep_raw_token else ""
+        with self._get_conn() as conn:
+            conn.execute(
+                """UPDATE local_admin
+                   SET password_hash = ?, session_version = session_version + 1, updated_at = ?
+                   WHERE id = 1""",
+                (new_password_hash, now),
+            )
+            row = conn.execute("SELECT session_version FROM local_admin WHERE id = 1").fetchone()
+            new_ver = int(row["session_version"]) if row else 1
+            if keep_hash:
+                conn.execute("DELETE FROM local_sessions WHERE token_hash != ?", (keep_hash,))
+                conn.execute(
+                    "UPDATE local_sessions SET session_version = ?, last_seen_at = ? WHERE token_hash = ?",
+                    (new_ver, now, keep_hash),
+                )
+            else:
+                conn.execute("DELETE FROM local_sessions")
+            return new_ver
+
+    def create_local_session(
+        self,
+        username: str,
+        session_version: int,
+        *,
+        ttl_s: int = 30 * 86400,
+        ip: str = "",
+        user_agent: str = "",
+    ) -> str:
+        raw_token = f"cks_{secrets.token_urlsafe(32)}"
+        th = self._hash_token(raw_token)
+        now = time.time()
+        exp = now + max(60, ttl_s)
+        with self._get_conn() as conn:
+            conn.execute("DELETE FROM local_sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                """INSERT INTO local_sessions
+                   (token_hash, username, session_version, ip, user_agent, created_at, expires_at, last_seen_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (th, username, int(session_version), ip[:128], user_agent[:256], now, exp, now),
+            )
+        return raw_token
+
+    def verify_local_session(self, raw_token: str) -> dict[str, Any] | None:
+        if not raw_token:
+            return None
+        th = self._hash_token(raw_token)
+        now = time.time()
+        with self._get_conn() as conn:
+            row = conn.execute(
+                """SELECT s.token_hash, s.last_seen_at, a.username, a.session_version
+                   FROM local_sessions s
+                   JOIN local_admin a ON a.id = 1
+                   WHERE s.token_hash = ?
+                     AND s.expires_at > ?
+                     AND s.session_version = a.session_version""",
+                (th, now),
+            ).fetchone()
+            if not row:
+                return None
+            if now - float(row["last_seen_at"] or 0) > 60:
+                conn.execute("UPDATE local_sessions SET last_seen_at = ? WHERE token_hash = ?", (now, th))
+            return {"username": str(row["username"]), "token_hash": str(row["token_hash"])}
+
+    def revoke_local_session(self, raw_token: str) -> None:
+        if not raw_token:
+            return
+        th = self._hash_token(raw_token)
+        with self._get_conn() as conn:
+            conn.execute("DELETE FROM local_sessions WHERE token_hash = ?", (th,))

@@ -94,7 +94,7 @@ def is_owner(email: str, settings: Settings, db: GateDB | None = None) -> bool:
 
 def identify(headers: Mapping[str, str], settings: Settings, keys: JWKSCache | None,
              agent_token: str = "", query_token: str = "", cookie_token: str = "",
-             db: GateDB | None = None, cf_cookie: str = "") -> Identity:
+             db: GateDB | None = None, cf_cookie: str = "", local_session_token: str = "") -> Identity:
     token_candidate = None
     auth = headers.get("Authorization", "")
     if auth.startswith("Bearer "):
@@ -109,14 +109,22 @@ def identify(headers: Mapping[str, str], settings: Settings, keys: JWKSCache | N
             tok_info = db.verify_token(token_candidate)
             if tok_info:
                 email = tok_info["email"]
-                is_own = is_owner(email, settings, db)
+                is_own = True if settings.auth_mode == "local" else is_owner(email, settings, db)
                 return Identity(email, "agent", is_own)
         if agent_token and hmac.compare_digest(token_candidate, agent_token):
             return Identity("agent", "agent", True)
         raise AuthError(401, "bad_agent_token", "invalid bearer or access token")
-    if settings.auth_disabled:
+    if settings.auth_disabled or settings.auth_mode == "disabled":
         is_own = is_owner("dev@localhost", settings, db)
         return Identity("dev@localhost", "dev", is_own)
+    if settings.auth_mode == "local":
+        if db is None or not db.is_local_admin_installed():
+            raise AuthError(401, "setup_required", "尚未初始化管理员账户，请先设置管理员密码")
+        if local_session_token:
+            sess = db.verify_local_session(local_session_token)
+            if sess:
+                return Identity(sess["username"], "user", True)
+        raise AuthError(401, "login_required", "登录已过期或尚未登录，请先登录")
     token = headers.get("Cf-Access-Jwt-Assertion") or cf_cookie or ""
     if not token:
         raise AuthError(401, "no_access_token", "missing Cloudflare Access token")

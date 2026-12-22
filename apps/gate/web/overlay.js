@@ -9,6 +9,7 @@
   let activeWorkflowId = "";
   let defaultOpened = false;
   let apiBound = false;
+  let currentExecNodeId = "";
 
   function notifyParent(type, detail) {
     try {
@@ -18,16 +19,119 @@
     } catch (_) { /* ignore */ }
   }
 
+  function resolveNodeAnyDepth(rawNodeId) {
+    const a = comfy();
+    const g = a?.graph;
+    if (!g || rawNodeId == null || rawNodeId === "") return null;
+    const parts = String(rawNodeId).split(":");
+    let curGraph = g;
+    let found = null;
+    for (const pid of parts) {
+      if (!curGraph) break;
+      found = findNode(curGraph, pid);
+      if (!found) break;
+      curGraph = found.subgraph || found.innerGraph || null;
+    }
+    return found || findNode(g, parts[0]);
+  }
+
+  function describeNodeStage(rawNodeId) {
+    if (!rawNodeId) return null;
+    const node = resolveNodeAnyDepth(rawNodeId);
+    const ntype = String(node?.type || node?.comfyClass || "");
+    const ntitle = String(node?.title || "");
+    const sig = `${ntype} ${ntitle}`.toLowerCase();
+    let stageKind = "running";
+    if (/textgenerate|qwen3\.?5|prompt.*enhanc|pe_|refine|thinking/.test(sig)) {
+      stageKind = "prompt_llm";
+    } else if (/cliptextencode|textencode/.test(sig)) {
+      stageKind = "text_encode";
+    } else if (/ksampler|sampler/.test(sig)) {
+      stageKind = "sampler";
+    } else if (/vaedecode/.test(sig)) {
+      stageKind = "vae_decode";
+    } else if (/vaeencode/.test(sig)) {
+      stageKind = "vae_encode";
+    } else if (/resize|imagescale/.test(sig)) {
+      stageKind = "resize";
+    } else if (/loader|checkpoint|unet|cliploader|vaeloader/.test(sig)) {
+      stageKind = "model_load";
+    } else if (/saveimage|savevideo|vhs_videocombine|preview/.test(sig)) {
+      stageKind = "save";
+    }
+    return { nodeId: String(rawNodeId), nodeType: ntype, nodeTitle: ntitle, stageKind };
+  }
+
   function bindApiEvents() {
     if (apiBound) return;
     const api = comfyApi();
     if (!api || typeof api.addEventListener !== "function") return;
     apiBound = true;
-    for (const evName of ["progress", "executing", "executed", "execution_start", "execution_error", "status"]) {
+    for (const evName of ["progress", "progress_state", "executing", "executed", "execution_start", "execution_error", "status"]) {
       api.addEventListener(evName, (ev) => {
-        notifyParent("comfy_event", { event: evName, data: ev?.detail ?? null });
+        const detail = ev?.detail ?? null;
+        if (evName === "executing") {
+          const nid = typeof detail === "object" && detail !== null ? (detail.node ?? detail.display_node ?? "") : (detail ?? "");
+          currentExecNodeId = nid ? String(nid) : "";
+          notifyParent("comfy_event", {
+            event: "executing",
+            data: { raw: detail, stage: describeNodeStage(currentExecNodeId) },
+          });
+          return;
+        }
+        if (evName === "progress" && detail) {
+          const nid = detail.node || detail.display_node || currentExecNodeId || "";
+          if (nid) currentExecNodeId = String(nid);
+          notifyParent("comfy_event", {
+            event: "progress",
+            data: { ...detail, stage: describeNodeStage(currentExecNodeId) },
+          });
+          return;
+        }
+        if (evName === "progress_state" && detail && detail.nodes && typeof detail.nodes === "object") {
+          const entries = Object.values(detail.nodes);
+          const totalNodes = entries.length;
+          let doneNodes = 0;
+          let runningEntry = null;
+          for (const ent of entries) {
+            if (!ent) continue;
+            if (ent.state === "finished") doneNodes += 1;
+            else if (ent.state === "running") runningEntry = ent;
+          }
+          let activeFrac = 0;
+          let stageInfo = null;
+          if (runningEntry) {
+            const nid = runningEntry.display_node_id || runningEntry.node_id || currentExecNodeId || "";
+            if (nid) currentExecNodeId = String(nid);
+            stageInfo = describeNodeStage(currentExecNodeId);
+            if (runningEntry.max > 0) activeFrac = Math.min(1, Math.max(0, (runningEntry.value || 0) / runningEntry.max));
+          }
+          const overallPct = totalNodes > 0 ? Math.min(100, Math.round(((doneNodes + activeFrac) / totalNodes) * 100)) : null;
+          notifyParent("comfy_event", {
+            event: "progress_state",
+            data: {
+              overallPct,
+              doneNodes,
+              totalNodes,
+              value: runningEntry?.value ?? null,
+              max: runningEntry?.max ?? null,
+              stage: stageInfo,
+            },
+          });
+          return;
+        }
+        notifyParent("comfy_event", { event: evName, data: detail });
       });
     }
+    api.addEventListener("b_preview", (ev) => {
+      const blob = ev?.detail;
+      if (blob instanceof Blob) {
+        notifyParent("comfy_preview_blob", {
+          blob,
+          stage: describeNodeStage(currentExecNodeId),
+        });
+      }
+    });
   }
 
   function linear() {
@@ -100,7 +204,24 @@
       w = node.widgets.find((x) => x && x.name === slot.widget.name);
       if (w) return w;
     }
+    if (widgetName === "megapixels" || String(widgetName).endsWith(".megapixels")) {
+      w = node.widgets.find((x) => x && (
+        x.name === "resize_type.megapixels" ||
+        x.name === "megapixels" ||
+        String(x.name || "").endsWith(".megapixels")
+      ));
+      if (w) return w;
+    }
     return null;
+  }
+
+  function isWidgetSlotLinked(node, w, widgetName) {
+    if (!node || !Array.isArray(node.inputs)) return false;
+    const wActual = w?.name || widgetName;
+    const slot = node.inputs.find(
+      (inp) => inp && (inp.name === widgetName || inp.name === wActual || inp.widget?.name === wActual || inp.widget?.name === widgetName)
+    );
+    return Boolean(slot && slot.link != null);
   }
 
   function classifyWidget(node, w, widgetName, customLabel) {
@@ -123,7 +244,12 @@
       kind = "boolean";
     } else if (Array.isArray(comboValues) && kind !== "image" && kind !== "video") {
       kind = "combo";
-    } else if (typeof val === "number" || wtype === "number" || ["width", "height", "seed", "noise_seed", "steps", "denoise", "cfg", "megapixels", "length", "batch_size", "strength", "fps", "frame_rate"].includes(widgetName)) {
+    } else if (
+      typeof val === "number" ||
+      wtype === "number" ||
+      String(widgetName).endsWith(".megapixels") ||
+      ["width", "height", "seed", "noise_seed", "steps", "denoise", "cfg", "megapixels", "resolution", "length", "batch_size", "strength", "fps", "frame_rate"].includes(widgetName)
+    ) {
       kind = (widgetName === "seed" || widgetName === "noise_seed") ? "seed" : "number";
     } else if (wtype === "customtext" || ["prompt", "text", "replace", "value"].includes(widgetName)) {
       kind = "multiline";
@@ -193,11 +319,46 @@
       notifyParent("workflow_loaded", { workflowId: activeWorkflowId });
       return true;
     },
+    listComfyInputFiles() {
+      const a = comfy();
+      const nodes = a?.graph?._nodes || a?.graph?.nodes || [];
+      const seen = new Set();
+      const files = [];
+      for (const n of nodes) {
+        if (!n || !Array.isArray(n.widgets)) continue;
+        const ntype = String(n.type || "");
+        for (const w of n.widgets) {
+          if (!w) continue;
+          if (ntype === "LoadImage" || w.name === "image" || /loadvideo|loadimage/i.test(ntype)) {
+            const rawVals = w.options?.values;
+            const vals = Array.isArray(rawVals) ? rawVals : (typeof rawVals === "function" ? (rawVals() || []) : []);
+            for (const v of vals) {
+              const s = String(v || "").trim();
+              if (s && !seen.has(s)) {
+                seen.add(s);
+                files.push(s);
+              }
+            }
+          }
+        }
+      }
+      return files;
+    },
     readPromotedInputs(appInputs) {
       const a = comfy();
       if (!a || !a.graph) return [];
       const items = Array.isArray(appInputs) ? appInputs : [];
       const result = [];
+      const seenKeys = new Set();
+      const pushIfValid = (node, w, reqName, lbl) => {
+        if (!node || !w) return;
+        if (isWidgetSlotLinked(node, w, reqName)) return;
+        const key = `${node.id}:${w.name}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        result.push(classifyWidget(node, w, reqName, lbl));
+      };
+
       for (const spec of items) {
         if (!Array.isArray(spec) || spec.length < 2) continue;
         const [nid, wname, customLbl] = spec;
@@ -205,26 +366,39 @@
         if (!node) continue;
         const w = findWidget(node, wname);
         if (!w) continue;
-        result.push(classifyWidget(node, w, wname, customLbl));
+        pushIfValid(node, w, wname, customLbl);
       }
-      // Also surface ResolutionSelector if present on the graph and linked to width/height
-      const hasResNode = items.some((s) => {
-        const n = findNode(a.graph, s[0]);
-        return n && n.type === "ResolutionSelector";
-      });
-      if (!hasResNode) {
+
+      const hasClarityOrSize = result.some((r) =>
+        ["width", "height", "megapixels", "resize_type.megapixels", "aspect_ratio", "resolution"].includes(r.requestedName) ||
+        ["width", "height", "megapixels", "resize_type.megapixels", "aspect_ratio", "resolution"].includes(r.widgetName) ||
+        String(r.widgetName || "").endsWith(".megapixels")
+      );
+
+      if (!hasClarityOrSize) {
         const nodes = a.graph._nodes || a.graph.nodes || [];
         const resNode = nodes.find((n) => n && n.type === "ResolutionSelector" && Array.isArray(n.widgets));
         if (resNode) {
-          for (const rwName of ["aspect_ratio", "megapixels"]) {
-            const rw = findWidget(resNode, rwName);
-            if (rw) {
-              result.push(classifyWidget(
-                resNode,
-                rw,
-                rwName,
-                rwName === "aspect_ratio" ? "画幅比例" : "画面像素规模 (MP)"
-              ));
+          pushIfValid(resNode, findWidget(resNode, "aspect_ratio"), "aspect_ratio", "画幅比例");
+          pushIfValid(resNode, findWidget(resNode, "megapixels"), "megapixels", "画面清晰度 (百万像素 MP)");
+        } else {
+          const mpResizeNode = nodes.find((n) => {
+            if (!n || !Array.isArray(n.widgets)) return false;
+            if (n.type === "ImageScaleToTotalPixels") return Boolean(findWidget(n, "megapixels"));
+            if (n.type === "ResizeImageMaskNode") {
+              const modeW = n.widgets[0];
+              return (!modeW || String(modeW.value || "").includes("total pixels")) && Boolean(findWidget(n, "resize_type.megapixels"));
+            }
+            return false;
+          });
+          if (mpResizeNode) {
+            const mpW = findWidget(mpResizeNode, "resize_type.megapixels") || findWidget(mpResizeNode, "megapixels");
+            pushIfValid(mpResizeNode, mpW, mpW?.name || "megapixels", "画面清晰度 (百万像素 MP)");
+          } else {
+            const latentNode = nodes.find((n) => n && /Empty.*Latent/i.test(String(n.type || "")) && Array.isArray(n.widgets));
+            if (latentNode) {
+              pushIfValid(latentNode, findWidget(latentNode, "width"), "width", "图像宽度");
+              pushIfValid(latentNode, findWidget(latentNode, "height"), "height", "图像高度");
             }
           }
         }
@@ -257,10 +431,34 @@
         throw new Error("ComfyUI 引擎尚未就绪");
       }
       bindApiEvents();
+      const COMFY_MAX_SEED = 1125899906842624; // 2^50 (15-16 digits, matching ComfyUI native seed range)
+      const genSeed = (minOpt, maxOpt) => {
+        const lo = (typeof minOpt === "number" && Number.isFinite(minOpt) && minOpt >= 0) ? Math.floor(minOpt) : 0;
+        let hi = COMFY_MAX_SEED;
+        if (typeof maxOpt === "number" && Number.isFinite(maxOpt) && maxOpt > lo) {
+          hi = Math.min(COMFY_MAX_SEED, Math.floor(maxOpt));
+        }
+        const span = Math.max(1, hi - lo);
+        if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+          const buf = new Uint32Array(2);
+          window.crypto.getRandomValues(buf);
+          const u53 = (buf[0] & 0x001fffff) * 4294967296 + buf[1];
+          return lo + (u53 % span);
+        }
+        return lo + Math.floor(Math.random() * span);
+      };
+      const appliedSeeds = [];
       if (options.randomizeSeeds !== false && Array.isArray(options.seedTargets)) {
         for (const t of options.seedTargets) {
-          const nextSeed = Math.floor(Math.random() * 4294967294) + 1;
+          const node = findNode(a.graph, t.nodeId);
+          const w = node ? findWidget(node, t.widgetName) : null;
+          const nextSeed = genSeed(w?.options?.min, w?.options?.max);
           bridge.writeWidgetValue(t.nodeId, t.widgetName, nextSeed);
+          appliedSeeds.push({
+            nodeId: t.nodeId,
+            widgetName: w ? w.name : t.widgetName,
+            value: nextSeed,
+          });
         }
       }
       const compiled = await a.graphToPrompt();
@@ -282,7 +480,7 @@
         const msg = data?.error?.message || data?.message || (typeof data?.error === "string" ? data.error : "") || `提交失败 (${resp.status})`;
         throw new Error(msg);
       }
-      return data;
+      return { ...data, applied_seeds: appliedSeeds };
     },
   };
 

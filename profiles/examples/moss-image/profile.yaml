@@ -192,10 +192,12 @@ workflows:
       - text
     - - 18
       - switch
-    - - 18
-      - width
-    - - 18
-      - height
+    - - 19
+      - aspect_ratio
+      - "画幅比例"
+    - - 19
+      - megapixels
+      - "画面清晰度 (百万像素 MP)"
     - - 18
       - seed
     outputs:
@@ -217,6 +219,12 @@ workflows:
       - value
     - - 18
       - text
+    - - 19
+      - aspect_ratio
+      - "画幅比例"
+    - - 19
+      - megapixels
+      - "画面清晰度 (百万像素 MP)"
     outputs:
     - 9
 - id: matlowai-presets
