@@ -128,7 +128,7 @@ def test_config_resilience_defaults_and_cu_rates():
     assert s.colab_fallback_accelerators == ()
     assert s.colab_alloc_retries == 1
     assert s.colab_alloc_timeout_s == 75
-    assert s.colab_alloc_backoff_s == 3.0
+    assert s.colab_alloc_backoff_s == 5.0
     assert s.cu_rates_by_gpu == DEFAULT_CU_RATES
     assert s.cu_rate_for("T4") == 1.15
     assert s.cu_rate_for("L4") == 1.71

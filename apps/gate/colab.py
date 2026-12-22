@@ -223,16 +223,48 @@ class ColabCLI:
             return False
 
 
-_FATAL_AUTH_MARKERS = (
-    "401",
-    "403",
+_FATAL_AUTH_PHRASES = (
     "re-authenticate",
     "reauthenticate",
-    "oauth",
     "unauthorized",
+    "forbidden",
     "invalid_grant",
+    "token expired",
+    "token has been expired or revoked",
+    "not logged in",
+    "login required",
     "suspected abusive activity",
     "blocked from accessing",
+)
+_FATAL_CLI_USAGE_PHRASES = (
+    "invalid accelerator",
+    "unrecognized arguments",
+    "no such option",
+    "invalid value for",
+)
+_FATAL_HTTP_STATUS_RE = re.compile(
+    r"(?:\bhttp[/\s]*\d(?:\.\d)?\s+|\bstatus(?:\s+code)?[\s:=]+|\berror[\s:=]+)(?:401|403)\b"
+    r"|\b(?:401|403)\s*:\s*[a-z]"
+)
+_TRANSIENT_NETWORK_MARKERS = (
+    "sslerror",
+    "ssleoferror",
+    "unexpected_eof",
+    "eof occurred",
+    "max retries exceeded",
+    "httpsconnectionpool",
+    "connectionerror",
+    "connectionreset",
+    "connection reset",
+    "connection aborted",
+    "remotedisconnected",
+    "remote end closed",
+    "brokenpipe",
+    "broken pipe",
+    "proxyerror",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "name or service not known",
 )
 _RETRYABLE_ALLOC_MARKERS = (
     "502",
@@ -251,6 +283,7 @@ _RETRYABLE_ALLOC_MARKERS = (
     "readtimeout",
     "assignment",
     "quota",
+    *_TRANSIENT_NETWORK_MARKERS,
 )
 _RATE_LIMIT_MARKERS = (
     "429",
@@ -267,30 +300,61 @@ _AMBIGUOUS_TIMEOUT_MARKERS = (
 )
 
 
+def _normalize_error_text(err: Exception | str) -> tuple[str, str]:
+    """Return `(spaced_lower, joined_lower)` stripping Rich box borders so 80-col wrapped words still match."""
+    raw = str(err).lower()
+    no_borders = re.sub(r"[│┃╭╮╯╰─━]+", " ", raw)
+    spaced = " ".join(no_borders.split())
+    # Re-join lines where Rich wrapped a single token/URL across box borders
+    compact_lines = "".join(line.strip(" │┃") for line in raw.splitlines())
+    return spaced, compact_lines
+
+
+def is_fatal_alloc_error(err: Exception | str) -> bool:
+    """Return True only for genuine OAuth/auth expiration, account anti-abuse blocks, or invalid CLI args."""
+    spaced, compact = _normalize_error_text(err)
+    if any(p in spaced or p in compact for p in _FATAL_CLI_USAGE_PHRASES):
+        return True
+    if any(p in spaced or p in compact for p in _FATAL_AUTH_PHRASES):
+        return True
+    return bool(_FATAL_HTTP_STATUS_RE.search(spaced))
+
+
+def is_transient_network_error(err: Exception | str) -> bool:
+    """Return True for proxy/cross-border TLS resets (`SSLError`, `UNEXPECTED_EOF`, `ConnectionError`, etc.)."""
+    if isinstance(err, (ConnectionError, OSError)) and not isinstance(err, (TimeoutError, asyncio.TimeoutError)):
+        if not is_fatal_alloc_error(err):
+            return True
+    spaced, compact = _normalize_error_text(err)
+    if is_fatal_alloc_error(err):
+        return False
+    return any(m in spaced or m in compact for m in _TRANSIENT_NETWORK_MARKERS)
+
+
 def is_retryable_alloc_error(err: Exception | str) -> bool:
-    """Return True for transient Colab allocation failures; False for fatal auth or usage errors."""
-    msg = str(err).lower()
-    if any(m in msg for m in _FATAL_AUTH_MARKERS):
+    """Return True for transient Colab allocation or network failures; False for fatal auth or usage errors."""
+    if is_fatal_alloc_error(err):
         return False
     if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
         return True
-    return any(m in msg for m in _RETRYABLE_ALLOC_MARKERS)
+    spaced, compact = _normalize_error_text(err)
+    return any(m in spaced or m in compact for m in _RETRYABLE_ALLOC_MARKERS)
 
 
 def is_rate_limit_alloc_error(err: Exception | str) -> bool:
     """Return True when Colab rejects rapid requests with HTTP 429 / rate-limit errors."""
-    msg = str(err).lower()
-    if any(m in msg for m in _FATAL_AUTH_MARKERS):
+    if is_fatal_alloc_error(err):
         return False
-    return any(m in msg for m in _RATE_LIMIT_MARKERS)
+    spaced, compact = _normalize_error_text(err)
+    return any(m in spaced or m in compact for m in _RATE_LIMIT_MARKERS)
 
 
 def is_ambiguous_timeout_error(err: Exception | str) -> bool:
     """Return True when an allocation request timed out and could have provisioned a VM server-side."""
     if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
         return True
-    msg = str(err).lower()
-    return any(m in msg for m in _AMBIGUOUS_TIMEOUT_MARKERS)
+    spaced, compact = _normalize_error_text(err)
+    return any(m in spaced or m in compact for m in _AMBIGUOUS_TIMEOUT_MARKERS)
 
 
 _DYNAMIC_GPU_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_-]*[0-9][A-Z0-9_-]*$")

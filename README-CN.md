@@ -154,7 +154,7 @@ sed -i '' 's/PUBLIC_HOST=comfy.example.com/PUBLIC_HOST=localhost:8080/' .env
 
 # 1. 一次性授权 Google Colab 登录与目录准备
 mkdir -p data secrets && chmod 777 data
-docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.1 colab sessions
+docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.2 colab sessions
 
 # 2. 一键启动本地网关
 docker compose -f deploy/docker-compose.local.yml up -d
@@ -181,7 +181,7 @@ docker compose -f deploy/docker-compose.yml up -d
 # 把 deploy/Caddyfile.snippet 加进 Caddy 并 reload，打开 https://$PUBLIC_HOST
 ```
 
-仓库同时提供 GHCR 双架构（`linux/amd64`、`linux/arm64`）预构建容器镜像（`docker pull ghcr.io/kukushouhou/comfy-colab-kit:0.7.1`），以及支持独立安装的 `ckit` CLI / MCP 客户端（运行 `uv tool install git+https://github.com/kukushouhou/comfy-colab-kit.git` 或直接下载 [GitHub Releases](https://github.com/kukushouhou/comfy-colab-kit/releases) 中的 `.whl` 安装包）。
+仓库同时提供 GHCR 双架构（`linux/amd64`、`linux/arm64`）预构建容器镜像（`docker pull ghcr.io/kukushouhou/comfy-colab-kit:0.7.2`），以及支持独立安装的 `ckit` CLI / MCP 客户端（运行 `uv tool install git+https://github.com/kukushouhou/comfy-colab-kit.git` 或直接下载 [GitHub Releases](https://github.com/kukushouhou/comfy-colab-kit/releases) 中的 `.whl` 安装包）。
 
 完整步骤见 [docs/DEPLOY_LOCAL.md](docs/DEPLOY_LOCAL.md)（本地单机）、[docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)（VPS）、用户与 Agent 访问指南详见 [docs/ACCESS.md](docs/ACCESS.md)（浏览器/免登链接/局域网/Agent），零门槛申请凭证详见 [docs/AGENT.md](docs/AGENT.md)。
 

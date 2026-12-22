@@ -399,3 +399,73 @@ async def test_fast_503_skips_redundant_sessions_probe_and_progressive_cooldown(
     await sess2.wake("tiny", accelerators=["L4", "G4"], loop_until_allocated=True)
     await wait_for(lambda: sess2.machine.state == State.FAILED)
     assert [x for x in colab_abuse.calls if x.startswith("new:")] == ["new:comfy:L4"]
+
+
+async def test_ssl_eof_rich_traceback_recovers_and_unallocated_stop_never_fails(tmp_path):
+    """Real NAS Rich 80-col wrapped SSLError (even containing line numbers 401/403 or oauth paths)
+    must be classified as transient 'network' and continue hunting, and stopping while unallocated
+    must never fail with `stop failed` even if `colab stop` would throw SSLError."""
+    rich_ssl_err = (
+        "colab new failed (1):\n"
+        "│ /usr/local/lib/python3.12/site-packages/google/oauth2/credentials.py:401 │\n"
+        "│   403 │   raise ConnectionError(e, request=request)                      │\n"
+        "│   730 │                                                                  │\n"
+        "SSLError: HTTPSConnectionPool(host='colab.research.google.com', port=443): "
+        "Max retries exceeded with url: /tun/m/assi\n"
+        "│ gnments?authuser=0 (Caused by SSLError(SSLEOFError(8, "
+        "'[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1011)')))"
+    )
+
+    class FlakySslColab(FakeColab):
+        def __init__(self):
+            super().__init__()
+            self.n = 0
+
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            self.n += 1
+            if self.n == 1:
+                raise ColabError(rich_ssl_err)
+            self.live.add(name)
+            self.live_details[name] = {"hardware": accelerator, "accelerator": accelerator}
+
+    s = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path / "ssl_recover"),
+        "DEFAULT_PROFILE": "tiny",
+        "COLAB_ALLOC_BACKOFF_S": "0.01",
+        "COLAB_LOOP_COOLDOWN_S": "0.02",
+    })
+    colab = FlakySslColab()
+    app = build_app(s, colab, _make_profiles(), run_background=False)
+    sess = app[SESSION]
+    await sess.wake("tiny", accelerators=["L4", "G4"], loop_until_allocated=True)
+    await wait_for(lambda: sess.machine.state == State.READY)
+    assert sess.status()["accelerator"] == "G4"
+    hist = sess.status()["hunt"]["history"]
+    assert any(h["gpu"] == "L4" and h["state"] == "network" for h in hist)
+
+    # Now test stopping during unallocated hunting when remote colab.stop would throw SSLError
+    hold = asyncio.Event()
+
+    class UnallocatedStopSslColab(FakeColab):
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            await hold.wait()
+
+        async def stop(self, name):
+            self.calls.append("stop")
+            raise ColabError(rich_ssl_err)
+
+    s_stop = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path / "ssl_stop"),
+        "DEFAULT_PROFILE": "tiny",
+    })
+    colab_stop = UnallocatedStopSslColab()
+    app_stop = build_app(s_stop, colab_stop, _make_profiles(), run_background=False)
+    sess_stop = app_stop[SESSION]
+    await sess_stop.wake("tiny", accelerators=["L4"], loop_until_allocated=True)
+    await wait_for(lambda: len([c for c in colab_stop.calls if c.startswith("new:")]) == 1)
+    await sess_stop.stop("user cancel")
+    assert sess_stop.machine.state == State.SLEEPING

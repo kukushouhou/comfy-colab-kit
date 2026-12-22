@@ -31,6 +31,7 @@ from .colab import (
     is_ambiguous_timeout_error,
     is_rate_limit_alloc_error,
     is_retryable_alloc_error,
+    is_transient_network_error,
     parse_nvidia_smi_vram,
 )
 from .config import DEFAULT_GPU_VRAM, Settings, read_secret_file
@@ -163,6 +164,7 @@ class Session:
         self._hunt_loop: bool = settings.colab_loop_until_allocated
         self._alloc_subtask: asyncio.Task | None = None
         self._subtask_aborted_by_user: bool = False
+        self._had_ambiguous_alloc: bool = False
         self.hunt: dict[str, Any] = self._empty_hunt()
         self.hunt_history: deque[dict[str, Any]] = deque(maxlen=80)
         self.event_hooks: list[Callable[[str, dict[str, Any]], Any]] = []
@@ -543,6 +545,7 @@ class Session:
             self.woken_by_ip = ip or ""
             self.active_accelerator = ""
             self.active_high_mem = False
+            self._had_ambiguous_alloc = False
             self.live_consumption_rate = None
             self._last_accrual = self.clock()
             self._hunt_loop = (
@@ -738,20 +741,38 @@ class Session:
                 m.to(State.FAILED, reason)
             m.to(State.STOPPING, reason)
         self.persist()
-        try:
-            await self.colab.stop(self.settings.colab_session_name)
-        except ColabError as e:
-            msg = str(e).lower()
-            if any(k in msg for k in ("not found", "no such", "404", "unknown", "already")):
-                log.info("colab stop %s: instance already gone (%s)", self.settings.colab_session_name, e)
-            else:
-                self.bus.publish("log", f"stop error: {e}")
-                m.to(State.FAILED, f"stop failed: {e}")
-                self.persist()
-                return
+        need_remote_stop = bool(self.active_accelerator or self._had_ambiguous_alloc)
+        if need_remote_stop:
+            try:
+                await self.colab.stop(self.settings.colab_session_name)
+            except ColabError as e:
+                msg = str(e).lower()
+                if any(k in msg for k in ("not found", "no such", "404", "unknown", "already")):
+                    log.info("colab stop %s: instance already gone (%s)", self.settings.colab_session_name, e)
+                elif not self.active_accelerator and is_transient_network_error(e):
+                    log.warning("colab stop %s hit transient network error while unallocated (%s); sleeping cleanly",
+                                self.settings.colab_session_name, e)
+                else:
+                    if is_transient_network_error(e):
+                        await asyncio.sleep(2.0)
+                        try:
+                            await self.colab.stop(self.settings.colab_session_name)
+                        except ColabError as retry_err:
+                            retry_msg = str(retry_err).lower()
+                            if not any(k in retry_msg for k in ("not found", "no such", "404", "unknown", "already")):
+                                self.bus.publish("log", f"stop error: {retry_err}")
+                                m.to(State.FAILED, f"stop failed: {retry_err}")
+                                self.persist()
+                                return
+                    else:
+                        self.bus.publish("log", f"stop error: {e}")
+                        m.to(State.FAILED, f"stop failed: {e}")
+                        self.persist()
+                        return
         m.to(State.SLEEPING, reason)
         self.active_accelerator = ""
         self.active_high_mem = False
+        self._had_ambiguous_alloc = False
         self.live_consumption_rate = None
         self.hunt = self._empty_hunt()
         self.woken_by = ""
@@ -1010,6 +1031,7 @@ class Session:
         last_err: Exception | None = None
         round_no = 1
         cursor = 0
+        step_in_round = 0
         saw_rate_limit = False
 
         while True:
@@ -1024,6 +1046,7 @@ class Session:
             use_high_mem = bool(cur_prof.high_mem and gpu in ("A100", "T4", "CPU"))
             aborted_gpu = False
             gpu_rate_limited = False
+            gpu_network_err = False
 
             for attempt in range(1, retries + 1):
                 if gpu not in self._hunt_candidates:
@@ -1060,6 +1083,7 @@ class Session:
                     self.bus.publish("state", self.status())
                     return gpu, use_high_mem
                 except asyncio.CancelledError:
+                    self._had_ambiguous_alloc = True
                     if not self._subtask_aborted_by_user:
                         self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                         raise
@@ -1097,8 +1121,9 @@ class Session:
                     last_err = exc
                     is_to = is_ambiguous_timeout_error(exc)
                     # Only probe remote sessions when a timeout left assignment ambiguous;
-                    # explicit 503/429/auth rejections never spawn a VM and skip the extra CLI round-trip.
+                    # explicit 503/429/network/auth rejections skip the extra CLI round-trip.
                     if is_to:
+                        self._had_ambiguous_alloc = True
                         try:
                             after_names = await self.colab.sessions()
                         except Exception:  # noqa: BLE001
@@ -1126,11 +1151,16 @@ class Session:
                         self.bus.publish("state", self.status())
                         raise
                     is_rl = is_rate_limit_alloc_error(exc)
+                    is_net = is_transient_network_error(exc)
                     if is_rl:
                         saw_rate_limit = True
                         gpu_rate_limited = True
                         entry["state"] = "rate_limited"
                         entry["detail"] = "rate_limited"
+                    elif is_net:
+                        gpu_network_err = True
+                        entry["state"] = "network"
+                        entry["detail"] = "network_reset"
                     else:
                         entry["state"] = "timeout" if is_to else "full"
                         entry["detail"] = "timeout" if is_to else "no_capacity"
@@ -1168,12 +1198,19 @@ class Session:
                 cursor = next_idx
                 next_gpu = cands_after[cursor]
                 if not aborted_gpu:
-                    self.bus.publish("log", f"{gpu} unavailable (503/capacity); falling back to {next_gpu} …")
-                    switch_delay = (
-                        (max(15.0, backoff_base * 5.0) if backoff_base >= 1.0 else backoff_base * 5.0)
-                        if gpu_rate_limited
-                        else backoff_base
-                    )
+                    raw_step = backoff_base * (2 ** min(step_in_round, 3))
+                    if backoff_base >= 1.0:
+                        raw_step = min(25.0, raw_step)
+                    if gpu_rate_limited:
+                        switch_delay = (max(60.0, backoff_base * 12.0) if backoff_base >= 1.0 else backoff_base * 12.0)
+                    elif gpu_network_err:
+                        net_floor = 8.0 if backoff_base >= 1.0 else backoff_base * 2.0
+                        switch_delay = max(net_floor, raw_step) * random.uniform(0.9, 1.1)
+                    else:
+                        switch_delay = raw_step * random.uniform(0.9, 1.1)
+                    step_in_round += 1
+                    reason_tag = "network reset" if gpu_network_err else ("429 rate limit" if gpu_rate_limited else "503/capacity")
+                    self.bus.publish("log", f"{gpu} unavailable ({reason_tag}); falling back to {next_gpu} in {switch_delay:.1f}s …")
                     if switch_delay > 0:
                         self.hunt.update({
                             "phase": "switching",
@@ -1198,13 +1235,9 @@ class Session:
 
             base_cd = max(0.0, self.settings.colab_loop_cooldown_s)
             if saw_rate_limit:
-                cooldown = max(90.0, base_cd * 6.0) if base_cd >= 1.0 else base_cd * 6.0
-            elif round_no == 1:
-                cooldown = base_cd * random.uniform(0.95, 1.15)
-            elif round_no == 2:
-                cooldown = base_cd * 2.0 * random.uniform(0.95, 1.15)
+                cooldown = max(60.0, base_cd * 2.0) if base_cd >= 1.0 else base_cd * 2.0
             else:
-                cooldown = base_cd * 3.0 * random.uniform(1.0, 1.33)
+                cooldown = base_cd * random.uniform(0.9, 1.1)
             saw_rate_limit = False
 
             head_gpu = cands_after[0] if cands_after else candidates[0]
@@ -1226,6 +1259,7 @@ class Session:
                     self._subtask_aborted_by_user = False
             round_no += 1
             cursor = 0
+            step_in_round = 0
 
     async def _boot(self, pid: str, requested_accelerator: str | None = None,
                     requested_accelerators: list[str] | None = None) -> None:
