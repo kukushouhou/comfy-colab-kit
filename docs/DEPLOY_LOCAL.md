@@ -57,7 +57,7 @@ echo "YOUR_CLOUDFLARE_TUNNEL_TOKEN" > secrets/colab_tunnel_token
 The gateway needs permission to call the `colab` CLI. Authenticate once to save credentials into `./data`:
 ```bash
 # Option A: Via Docker (no local Python setup required)
-docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.2 colab sessions
+docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.3 colab sessions
 
 # Option B: Via local Python / pip
 pip install -e ".[dev]"
@@ -153,4 +153,4 @@ ckit --gate-url http://localhost:8080 stop
 
 - **Port Conflict (8080 in use)**: Set `PORT=8090` in `.env` and `PUBLIC_HOST=localhost:8090`.
 - **Permission Denied on `./data`**: Run `chmod -R 777 ./data` if running across mixed host/Docker user permissions.
-- **Colab Auth Expired**: Re-run `docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.2 colab sessions`.
+- **Colab Auth Expired**: Re-run `docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.3 colab sessions`.

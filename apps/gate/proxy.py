@@ -15,6 +15,7 @@ import aiohttp
 import yarl
 from aiohttp import web
 
+from . import __version__
 from .config import read_secret_file
 
 log = logging.getLogger("gate.proxy")
@@ -24,7 +25,7 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 #: never forward the user's Access credentials to the backend
 STRIP_REQ = {"cf-access-jwt-assertion", "cf-access-authenticated-user-email", "cookie", "authorization",
              "cf-connecting-ip", "x-forwarded-for", "cf-ray", "cf-ipcountry", "cf-visitor"}
-OVERLAY_TAG = '<script src="/_gate/static/overlay.js" defer></script>'
+OVERLAY_TAG = f'<script src="/_gate/static/overlay.js?v={__version__}" defer></script>'
 
 
 DEFAULT_BACKEND_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
