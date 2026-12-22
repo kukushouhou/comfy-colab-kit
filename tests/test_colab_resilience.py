@@ -433,3 +433,123 @@ def test_minimax_h3_video_per_gpu_vae_and_megapixels():
     assert plan_l4["model_aliases"]["minimax_h3_video_vae_fp16.safetensors"] == "minimax_h3_video_vae_int8_convrot.safetensors"
     for wid in ("h3-r2v", "h3-i2v", "h3-extend", "h3-extender-latent", "h3-controlnet"):
         assert _wf_mp(plan_l4, wid) == 0.4
+
+
+def test_file_keyring_roundtrip_and_colab_cli_env(tmp_path, monkeypatch):
+    from gate.file_keyring import FileKeyring, PasswordDeleteError, resolve_keyring_path
+
+    kr_file = tmp_path / "colab-cli" / "keyring.json"
+    # Pre-populate existing NAS format {"google-colab-cli:oauth_token": "..."}
+    kr_file.parent.mkdir(parents=True, exist_ok=True)
+    kr_file.write_text(json.dumps({"google-colab-cli:oauth_token": '{"refresh_token":"demo"}'}), encoding="utf-8")
+
+    monkeypatch.setenv("COLAB_TOKEN_DIR", str(kr_file.parent))
+    monkeypatch.delenv("COLAB_KEYRING_FILE", raising=False)
+    assert resolve_keyring_path() == kr_file
+
+    kr = FileKeyring()
+    assert kr.get_password("google-colab-cli", "oauth_token") == '{"refresh_token":"demo"}'
+    kr.set_password("google-colab-cli", "oauth_token", '{"refresh_token":"updated"}')
+    assert kr.get_password("google-colab-cli", "oauth_token") == '{"refresh_token":"updated"}'
+    kr.delete_password("google-colab-cli", "oauth_token")
+    assert kr.get_password("google-colab-cli", "oauth_token") is None
+    with pytest.raises(PasswordDeleteError):
+        kr.delete_password("google-colab-cli", "oauth_token")
+
+    # Corrupt file recovery
+    kr_file.write_text("{corrupt-json", encoding="utf-8")
+    assert kr.get_password("google-colab-cli", "oauth_token") is None
+
+    # ColabCLI upgrades legacy backend name and injects FileKeyring when keyring.json exists
+    kr.set_password("google-colab-cli", "oauth_token", "ok")
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "file_keyring.FileKeyring")
+    cli_legacy = ColabCLI(token_dir=str(kr_file.parent))
+    assert cli_legacy.env["PYTHON_KEYRING_BACKEND"] == "gate.file_keyring.FileKeyring"
+    assert cli_legacy.env["COLAB_TOKEN_DIR"] == str(kr_file.parent)
+
+    monkeypatch.delenv("PYTHON_KEYRING_BACKEND", raising=False)
+    cli_auto = ColabCLI(token_dir=str(kr_file.parent))
+    assert cli_auto.env["PYTHON_KEYRING_BACKEND"] == "gate.file_keyring.FileKeyring"
+
+
+def test_entrypoint_bootstrap_env_materializes_secrets(tmp_path):
+    from gate.entrypoint import bootstrap_env
+
+    env = {
+        "DATA_DIR": str(tmp_path),
+        "PYTHON_KEYRING_BACKEND": "file_keyring.FileKeyring",
+        "INIT_CF_TUNNEL_TOKEN": "tok-123",
+        "INIT_CF_SERVICE_ID": "svc-id.access",
+        "INIT_CF_SERVICE_SECRET": "svc-sec",
+        "INIT_HF_TOKEN": "hf-demo",
+        "INIT_AGENT_TOKEN": "agent-demo",
+    }
+    root = bootstrap_env(env, drop_privs=False)
+    assert root == tmp_path
+    for sub in ("state", "colab-cli", "home", "secrets", "archive", "thumbs"):
+        assert (tmp_path / sub).is_dir()
+    assert env["PYTHON_KEYRING_BACKEND"] == "gate.file_keyring.FileKeyring"
+    for init_k in ("INIT_CF_TUNNEL_TOKEN", "INIT_CF_SERVICE_ID", "INIT_CF_SERVICE_SECRET", "INIT_HF_TOKEN", "INIT_AGENT_TOKEN"):
+        assert init_k not in env
+    assert Path(env["CF_TUNNEL_TOKEN_FILE"]).read_text(encoding="utf-8").strip() == "tok-123"
+    svc = json.loads(Path(env["CF_SERVICE_TOKEN_FILE"]).read_text(encoding="utf-8"))
+    assert svc == {"client_id": "svc-id.access", "client_secret": "svc-sec"}
+    assert Path(env["HF_TOKEN_FILE"]).read_text(encoding="utf-8").strip() == "hf-demo"
+    assert Path(env["AGENT_TOKEN_FILE"]).read_text(encoding="utf-8").strip() == "agent-demo"
+
+
+async def test_no_phantom_cu_accrued_while_waiting_in_allocating_or_unallocated_failure(tmp_path):
+    alloc_gate = asyncio.Event()
+
+    class SlowAllocColab(FakeColab):
+        def __init__(self, should_fail: bool = False):
+            super().__init__()
+            self.should_fail = should_fail
+
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            await alloc_gate.wait()
+            if self.should_fail:
+                raise ColabError("colab new failed (1): 401 Unauthorized")
+            self.live.add(name)
+            self.live_details[name] = {"hardware": accelerator, "accelerator": accelerator}
+
+    # Case 1: 15 minutes spent queued in ALLOCATING before G4 is assigned -> 0 CU during queue, 9.4 CU for 1h active
+    t = [1_000_000.0]
+    colab = SlowAllocColab(should_fail=False)
+    sess = _make_session(tmp_path / "ok", colab)
+    sess.clock = sess.machine.clock = lambda: t[0]
+    sess._last_accrual = t[0]
+
+    await sess.wake("triprism-test", accelerator="G4")
+    assert sess.machine.state == State.ALLOCATING
+    for _ in range(3):
+        t[0] += 300  # +5 min per tick = 15 min queued waiting for GPU
+        await sess.tick()
+    assert sess.ledger.today(t[0]) == 0.0
+
+    alloc_gate.set()
+    await wait_for(lambda: sess.machine.state == State.READY)
+    assert sess.ledger.today(t[0]) == 0.0
+
+    t[0] += 3600  # 1 hour of actual G4 VM usage
+    await sess.stop("done")
+    assert sess.ledger.today(t[0]) == pytest.approx(9.4, rel=1e-3)
+
+    # Case 2: Allocation fails without ever obtaining a VM -> 0 CU accrued in FAILED or on stop
+    alloc_gate.clear()
+    t2 = [2_000_000.0]
+    colab_fail = SlowAllocColab(should_fail=True)
+    sess_fail = _make_session(tmp_path / "fail", colab_fail)
+    sess_fail.clock = sess_fail.machine.clock = lambda: t2[0]
+    sess_fail._last_accrual = t2[0]
+
+    await sess_fail.wake("triprism-test", accelerator="G4")
+    t2[0] += 600
+    await sess_fail.tick()
+    alloc_gate.set()
+    await wait_for(lambda: sess_fail.machine.state == State.FAILED)
+    t2[0] += 600
+    await sess_fail.tick()
+    await sess_fail.stop("cleanup")
+    assert sess_fail.ledger.today(t2[0]) == 0.0

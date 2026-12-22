@@ -21,14 +21,26 @@
   const mount = () => document.body ? document.body.appendChild(pill) : setTimeout(mount, 100); mount();
   const q = (id) => document.getElementById(id);
   const comfy = () => window.app || window.comfyAPI?.app?.app;
-  const linear = () => !!document.querySelector('[data-testid="linear-mode"], .linear-mode, [class*="linear"]');
+  function linear() {
+    if (document.querySelector('[data-testid="linear-workspace-column"], [data-testid="linear-mode"], .linear-mode')) return true;
+    const activeSeg = document.querySelector('[data-testid="view-mode-toggle"] button[aria-haspopup="menu"]');
+    if (activeSeg) {
+      if (activeSeg.querySelector('[class*="panels-top-left"]')) return true;
+      if (activeSeg.querySelector('[class*="comfy--workflow"]')) return false;
+    }
+    return false;
+  }
   function findNativeModeButton(wantApp) {
-    const targets = wantApp ? ["app", "应用", "linear"] : ["graph", "图形"];
-    for (const el of document.querySelectorAll("button, [role='tab'], [role='button']")) {
-      if (el.closest("#kit-pill")) continue;
+    const inactiveSeg = document.querySelector('[data-testid="view-mode-toggle"] button:not([aria-haspopup])');
+    if (inactiveSeg) return inactiveSeg;
+    const targets = wantApp
+      ? ["app", "应用", "linear", "enter app mode", "进入应用模式"]
+      : ["graph", "图形", "enter node graph", "进入节点图", "exit app mode", "退出应用模式"];
+    for (const el of document.querySelectorAll("button, [role='tab'], [role='menuitem'], [role='button']")) {
+      if (el.closest("#kit-pill, dialog, [role='dialog'], .p-dialog")) continue;
       const text = (el.textContent || "").trim().toLowerCase();
       const label = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim().toLowerCase();
-      if (targets.includes(text) || targets.includes(label)) return el;
+      if (targets.includes(text) || targets.some((t) => label === t || (t.length > 3 && label.startsWith(t)))) return el;
     }
     return null;
   }
@@ -38,9 +50,10 @@
       if (wantApp !== linear()) {
         const cmd = a?.extensionManager?.command;
         const cmds = cmd?.commands;
-        const hasToggle = !!(cmd && (
+        const hasToggle = !!(cmd && typeof cmd.execute === "function" && (
           (typeof cmd.getCommand === "function" && cmd.getCommand("Comfy.ToggleLinear")) ||
-          (cmds instanceof Map ? cmds.has("Comfy.ToggleLinear") : cmds && "Comfy.ToggleLinear" in cmds)
+          (Array.isArray(cmds) && cmds.some((c) => c && c.id === "Comfy.ToggleLinear")) ||
+          (cmds instanceof Map ? cmds.has("Comfy.ToggleLinear") : cmds && !Array.isArray(cmds) && "Comfy.ToggleLinear" in cmds)
         ));
         if (hasToggle) {
           await cmd.execute("Comfy.ToggleLinear");
@@ -50,6 +63,7 @@
       }
     } catch (e) { console.warn("[kit] toggle", e); }
     paint();
+    setTimeout(paint, 80);
   }
   function paint() { q("kit-app").classList.toggle("on", linear()); q("kit-graph").classList.toggle("on", !linear()); }
   q("kit-queue").onclick = () => {

@@ -1191,7 +1191,8 @@ app.registerExtension({
           if (info.default_view === "app") {
             setTimeout(async () => {
               try {
-                const isLinear = !!document.querySelector('[data-testid="linear-mode"], .linear-mode, [class*="linear"]');
+                const isLinear = !!document.querySelector('[data-testid="linear-workspace-column"], [data-testid="linear-mode"], .linear-mode')
+                  || !!document.querySelector('[data-testid="view-mode-toggle"] button[aria-haspopup="menu"] [class*="panels-top-left"]');
                 if (!isLinear) {
                   await app.extensionManager.command.execute("Comfy.ToggleLinear");
                 }

@@ -378,6 +378,7 @@ class Session:
             self.woken_by_ip = ip or ""
             self.active_accelerator = ""
             self.active_high_mem = False
+            self._last_accrual = self.clock()
             m.profile, self.workflows, self.progress = pid, workflows, {}
             self.parallel = {}
             m.to(State.ALLOCATING, f"wake by {by or ip or 'unknown'}")
@@ -550,7 +551,9 @@ class Session:
 
     def _accrue(self) -> None:
         now = self.clock()
-        if self.machine.is_billing:
+        if self.machine.is_billing and not (
+            self.machine.state in (State.ALLOCATING, State.FAILED) and not self.active_accelerator
+        ):
             self.ledger.add((now - self._last_accrual) / 3600 * self._cu_per_hour(), now)
         self._last_accrual = now
 
@@ -771,6 +774,7 @@ class Session:
             self.progress = {}
             self.parallel = {}
             allocated_gpu, allocated_high_mem = await self._allocate_vm(name, profile, requested_accelerator)
+            self._last_accrual = self.clock()
             self.active_accelerator = allocated_gpu
             self.active_high_mem = allocated_high_mem
             self.persist()

@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import re
+import sys
+from pathlib import Path
 from typing import AsyncIterator, Protocol
 
 log = logging.getLogger("gate.colab")
@@ -54,8 +56,21 @@ class ColabCLI:
         self.binary = binary
         self.env = dict(os.environ)
         if token_dir:
-            # google-colab-cli keeps its token under ~/.config/colab-cli; point HOME-relative config there
+            # google-colab-cli keeps legacy config under XDG_CONFIG_HOME; >=0.8.0 uses keyring
             self.env["XDG_CONFIG_HOME"] = token_dir
+            self.env["COLAB_TOKEN_DIR"] = token_dir
+        apps_dir = str(Path(__file__).resolve().parent.parent)
+        existing_py = self.env.get("PYTHONPATH", "")
+        py_parts = [p for p in existing_py.split(os.pathsep) if p]
+        if apps_dir not in py_parts:
+            self.env["PYTHONPATH"] = os.pathsep.join([apps_dir, *py_parts])
+        if self.env.get("PYTHON_KEYRING_BACKEND") == "file_keyring.FileKeyring":
+            self.env["PYTHON_KEYRING_BACKEND"] = "gate.file_keyring.FileKeyring"
+        if not self.env.get("PYTHON_KEYRING_BACKEND"):
+            has_keyring_file = bool(token_dir and (Path(token_dir) / "keyring.json").is_file())
+            headless_linux = sys.platform.startswith("linux") and not self.env.get("DBUS_SESSION_BUS_ADDRESS")
+            if has_keyring_file or headless_linux:
+                self.env["PYTHON_KEYRING_BACKEND"] = "gate.file_keyring.FileKeyring"
         # the CLI is Python: without this its stdout is block-buffered on a pipe and `exec` output
         # (setup progress) would only arrive in 4-8 KB chunks or at the very end
         self.env["PYTHONUNBUFFERED"] = "1"

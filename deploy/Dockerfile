@@ -1,5 +1,5 @@
 FROM python:3.12-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHON_KEYRING_BACKEND=gate.file_keyring.FileKeyring
 RUN useradd -u 10001 -m gate && pip install --no-cache-dir "google-colab-cli>=0.8.0"
 WORKDIR /app
 COPY pyproject.toml README.md ./
@@ -10,4 +10,4 @@ RUN pip install --no-cache-dir .
 USER gate
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/_gate/healthz')"
-CMD ["python", "-m", "gate.app"]
+CMD ["python", "-m", "gate.entrypoint"]

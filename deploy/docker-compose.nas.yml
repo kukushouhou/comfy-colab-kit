@@ -1,0 +1,39 @@
+# Single-YAML NAS / Synology / Portainer / DKStore Deployment
+# Automatically initializes /data ownership (10001:10001), persists Colab OAuth
+# via gate.file_keyring.FileKeyring, and drops root privileges before serving.
+services:
+  comfy-gate:
+    image: ${GATE_IMAGE:-ghcr.io/kukushouhou/comfy-colab-kit:latest}
+    container_name: comfy-colab-kit
+    restart: unless-stopped
+    user: "0:0"
+    ports:
+      - "${PORT:-28188}:8080"
+    environment:
+      TZ: Asia/Shanghai
+      HOME: /data/home
+      STATE_DIR: /data/state
+      COLAB_TOKEN_DIR: /data/colab-cli
+      AUTH_DISABLED: "true"
+      PUBLIC_HOST: "${PUBLIC_HOST:-192.168.31.8:28188}"
+      LISTEN_ADDR: "0.0.0.0:8080"
+      COLAB_TUNNEL_HOST: "${COLAB_TUNNEL_HOST:-comfy-colab.example.com}"
+      CF_TUNNEL_TOKEN_FILE: "/data/secrets/colab_tunnel_token"
+      CF_SERVICE_TOKEN_FILE: "/data/secrets/cf_service.json"
+      COLAB_ACCELERATOR: "L4"
+      COLAB_FALLBACK_ACCELERATORS: "A100,G4,T4"
+      DEFAULT_PROFILE: "qwen-image"
+      DEFAULT_VIEW: "app"
+      MODEL_STORE: "ram"
+      FAST_START: "true"
+      IDLE_TIMEOUT_MIN: "20"
+      DAILY_CU_BUDGET: "50"
+      MONTHLY_CU_BUDGET: "800"
+      # Optional one-shot secret bootstrap (popped from env & written 0600 on boot):
+      INIT_CF_TUNNEL_TOKEN: "${INIT_CF_TUNNEL_TOKEN:-}"
+      INIT_CF_SERVICE_ID: "${INIT_CF_SERVICE_ID:-}"
+      INIT_CF_SERVICE_SECRET: "${INIT_CF_SERVICE_SECRET:-}"
+    volumes:
+      - /volume1/docker/comfy-colab-kit/data:/data
+    tmpfs:
+      - /tmp
