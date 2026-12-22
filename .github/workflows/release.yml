@@ -3,19 +3,20 @@ name: release
 on:
   push:
     tags:
-      - "v*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag to release (e.g. v0.3.1)"
+        description: "Version tag to release (e.g. v0.7.1)"
         required: false
         default: ""
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
-  github-release:
+  publish-release:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -23,44 +24,112 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify release tag
+      - name: Verify release tag and detailed Chinese release notes
         id: check_tag
+        shell: bash
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
-          if [[ ! "$TAG" =~ ^v[0-9] ]]; then
-            echo "Ref '$TAG' is not a semver version tag (v*). Skipping release."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Ref '$TAG' is not a formal semver tag (vX.Y.Z)."
+            exit 1
           fi
+          NOTES_FILE="docs/releases/${TAG}.md"
+          test -s "$NOTES_FILE" || {
+            echo "缺少版本发布说明：$NOTES_FILE"
+            exit 1
+          }
+          for heading in \
+            "## 版本概述" \
+            "## 详细变更" \
+            "## 升级说明" \
+            "## Docker 镜像" \
+            "## 验证结果"; do
+            grep -Fqx "$heading" "$NOTES_FILE" || {
+              echo "发布说明缺少必要章节：$heading"
+              exit 1
+            }
+          done
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "notes_file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU for multi-arch builds
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare GHCR tags and OCI labels
+        id: meta
+        shell: bash
+        run: |
+          REPO_LC=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          VER="${{ steps.check_tag.outputs.version }}"
+          TAG="${{ steps.check_tag.outputs.tag }}"
+          MINOR="${VER%.*}"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${REPO_LC}:${VER}"
+            echo "ghcr.io/${REPO_LC}:${MINOR}"
+            echo "ghcr.io/${REPO_LC}:${TAG}"
+            echo "ghcr.io/${REPO_LC}:latest"
+            echo "EOF"
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.title=Comfy Colab Kit Gateway (comfy-gate)"
+            echo "org.opencontainers.image.description=Wake-on-demand ComfyUI on Google Colab behind a lightweight gateway with Dual-Mode Studio UI, GPU Loop Hunting, Notifications & MCP"
+            echo "org.opencontainers.image.version=${VER}"
+            echo "org.opencontainers.image.source=https://github.com/${{ github.repository }}"
+            echo "org.opencontainers.image.licenses=MIT"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-platform Docker image (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
 
       - name: Set up Python
-        if: steps.check_tag.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install build tool
-        if: steps.check_tag.outputs.skip != 'true'
-        run: pip install --upgrade build
+      - name: Build Python distribution packages (wheel & sdist)
+        run: |
+          pip install --upgrade build
+          python -m build
 
-      - name: Build distribution packages (wheel & sdist)
-        if: steps.check_tag.outputs.skip != 'true'
-        run: python -m build
-
-      - name: Publish GitHub Release
-        if: steps.check_tag.outputs.skip != 'true'
+      - name: Create or update GitHub Release with Chinese release notes
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
           TAG="${{ steps.check_tag.outputs.tag }}"
+          NOTES_FILE="${{ steps.check_tag.outputs.notes_file }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists, updating distribution assets..."
+            gh release edit "$TAG" \
+              --title "$TAG" \
+              --notes-file "$NOTES_FILE"
             gh release upload "$TAG" dist/* --clobber
           else
-            echo "Creating new GitHub Release for $TAG..."
             gh release create "$TAG" dist/* \
+              --verify-tag \
               --title "$TAG" \
-              --generate-notes
+              --notes-file "$NOTES_FILE"
           fi

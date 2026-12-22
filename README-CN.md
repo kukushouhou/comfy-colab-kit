@@ -20,7 +20,7 @@
 <p align="center">
   <a href="https://comfy-colab-kit.firetable.tech"><img src="https://img.shields.io/badge/官网展示站-comfy--colab--kit.firetable.tech-10b981?logo=cloudflare&logoColor=white" alt="官网展示站" /></a>
   <a href="https://glama.ai/mcp/servers/FireTable/comfy-colab-kit"><img src="https://glama.ai/mcp/servers/FireTable/comfy-colab-kit/badges/score.svg" alt="Glama MCP Server" /></a>
-  <a href="https://github.com/FireTable/comfy-colab-kit/releases"><img src="https://img.shields.io/github/v/release/FireTable/comfy-colab-kit?color=8b5cf6&label=Release" alt="Release" /></a>
+  <a href="https://github.com/kukushouhou/comfy-colab-kit/releases"><img src="https://img.shields.io/github/v/release/kukushouhou/comfy-colab-kit?color=8b5cf6&label=Release" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-amber.svg" alt="License" /></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3b82f6?logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/Colab-L4-F9AB00?logo=googlecolab&logoColor=white" alt="Colab L4" />
@@ -146,7 +146,7 @@
 > **极力推荐个人创作者、轻薄本/Mac 用户与本地 AI 助手使用！** 你的电脑不需要昂贵的 NVIDIA 显卡，本地网关直接掌控云端 Google Colab L4 GPU（24GB 显存），并直连映射到 `http://localhost:8080`。
 
 ```bash
-git clone https://github.com/FireTable/comfy-colab-kit.git && cd comfy-colab-kit
+git clone https://github.com/kukushouhou/comfy-colab-kit.git && cd comfy-colab-kit
 cp .env.example .env
 # 启用本地免密与本地端口（macOS: sed -i ''; Linux: sed -i）
 sed -i '' 's/AUTH_DISABLED=false/AUTH_DISABLED=true/' .env
@@ -154,7 +154,7 @@ sed -i '' 's/PUBLIC_HOST=comfy.example.com/PUBLIC_HOST=localhost:8080/' .env
 
 # 1. 一次性授权 Google Colab 登录与目录准备
 mkdir -p data secrets && chmod 777 data
-docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/firetable/comfy-colab-kit:latest colab sessions
+docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.1 colab sessions
 
 # 2. 一键启动本地网关
 docker compose -f deploy/docker-compose.local.yml up -d
@@ -170,7 +170,7 @@ docker compose -f deploy/docker-compose.local.yml up -d
 > **适合多人团队共享、24/7 全天候自动化运行与公网 Webhook 回调场景。**
 
 ```bash
-git clone https://github.com/FireTable/comfy-colab-kit.git && cd comfy-colab-kit
+git clone https://github.com/kukushouhou/comfy-colab-kit.git && cd comfy-colab-kit
 cp .env.example .env                         # 填 PUBLIC_HOST、COLAB_TUNNEL_HOST、CF_ACCESS_*、邮箱
 mkdir -p secrets data && chmod 700 secrets data
 ZONE_NAME=example.com COLAB_TUNNEL_HOST=comfy-colab.example.com \
@@ -181,7 +181,7 @@ docker compose -f deploy/docker-compose.yml up -d
 # 把 deploy/Caddyfile.snippet 加进 Caddy 并 reload，打开 https://$PUBLIC_HOST
 ```
 
-仓库同时提供 GHCR 官方预构建容器镜像（`docker pull ghcr.io/firetable/comfy-colab-kit:latest`），以及支持独立安装的 `ckit` CLI / MCP 客户端（运行 `uv tool install git+https://github.com/FireTable/comfy-colab-kit.git` 或直接下载 [GitHub Releases](https://github.com/FireTable/comfy-colab-kit/releases) 中的 `.whl` 安装包）。
+仓库同时提供 GHCR 双架构（`linux/amd64`、`linux/arm64`）预构建容器镜像（`docker pull ghcr.io/kukushouhou/comfy-colab-kit:0.7.1`），以及支持独立安装的 `ckit` CLI / MCP 客户端（运行 `uv tool install git+https://github.com/kukushouhou/comfy-colab-kit.git` 或直接下载 [GitHub Releases](https://github.com/kukushouhou/comfy-colab-kit/releases) 中的 `.whl` 安装包）。
 
 完整步骤见 [docs/DEPLOY_LOCAL.md](docs/DEPLOY_LOCAL.md)（本地单机）、[docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md)（VPS）、用户与 Agent 访问指南详见 [docs/ACCESS.md](docs/ACCESS.md)（浏览器/免登链接/局域网/Agent），零门槛申请凭证详见 [docs/AGENT.md](docs/AGENT.md)。
 

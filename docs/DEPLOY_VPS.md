@@ -18,7 +18,7 @@ The gate runs as a lightweight, non-root Docker container behind your existing C
 
 ```bash
 # 1. Clone repository
-git clone https://github.com/FireTable/comfy-colab-kit.git && cd comfy-colab-kit
+git clone https://github.com/kukushouhou/comfy-colab-kit.git && cd comfy-colab-kit
 
 # 2. Configure environment
 cp .env.example .env

@@ -37,13 +37,13 @@ This document defines an **Agent Skill** for autonomous AI coding agents (Claude
 ### Installing `ckit`
 ```bash
 # Recommended: install via pip from GitHub
-pip install "git+https://github.com/FireTable/comfy-colab-kit.git"
+pip install "git+https://github.com/kukushouhou/comfy-colab-kit.git"
 
 # Alternative: install via uv
-uv tool install "git+https://github.com/FireTable/comfy-colab-kit.git"
+uv tool install "git+https://github.com/kukushouhou/comfy-colab-kit.git"
 
 # Standalone execution (no pip needed):
-curl -sSL "https://raw.githubusercontent.com/FireTable/comfy-colab-kit/main/packages/cli/ckit" -o ~/.local/bin/ckit && chmod +x ~/.local/bin/ckit
+curl -sSL "https://raw.githubusercontent.com/kukushouhou/comfy-colab-kit/main/packages/cli/ckit" -o ~/.local/bin/ckit && chmod +x ~/.local/bin/ckit
 ```
 
 ### CLI Command Reference

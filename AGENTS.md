@@ -98,43 +98,28 @@ Tests never call Google or Cloudflare: `tests/fakes.py::FakeColab` replaces the 
 
 ## 🚀 Version bump & Release SOP
 
-Automated release pipelines trigger **strictly on git tags (`v*`)**:
-- `.github/workflows/publish-ghcr.yml`: builds and pushes Docker images (`ghcr.io/firetable/comfy-colab-kit:<tag>`, `latest`)
-- `.github/workflows/release.yml`: builds Python wheels/sdists via `python -m build` and publishes a GitHub Release with assets
+Every public release **MUST** strictly follow [RELEASING.md](RELEASING.md) and `.agents/skills/comfy-colab-kit-public-release/SKILL.md` (never publish bare `--generate-notes` releases):
 
-### 1. Synchronize Version Numbers
-When releasing a new version `vX.Y.Z`, bump the version string across all 5 canonical locations:
-- `pyproject.toml` (`[project].version`)
-- `apps/gate/__init__.py` (`__version__`)
-- `apps/gate/openapi.yaml` (`info.version`)
-- `packages/cli/cli.py` (`CLI_VERSION`)
-- `packages/cli/mcp_server.py` (`SERVER_VERSION` & `DEFAULT_UA` `ckit/X.Y.Z`)
-
-### 2. Verify Pre-flight Checks
-Run the full test suite and scanners:
-```bash
-python -m pytest -q
-python scripts/validate-profile.py
-bash scripts/check-secrets.sh
-```
-
-### 3. Commit and Tag
-```bash
-git add pyproject.toml apps/gate/__init__.py apps/gate/openapi.yaml packages/cli/cli.py packages/cli/mcp_server.py AGENTS.md
-git commit -m "chore(release): bump version to vX.Y.Z"
-git push origin main
-
-git tag -a vX.Y.Z -m "Release vX.Y.Z: <summary of changes>"
-git push origin vX.Y.Z
-```
-
-### 4. Monitor CI Release Workflows
-Check GitHub Actions progress until both `publish-ghcr` and `release` workflows are green:
-```bash
-gh run list --limit 4
-```
+1. **Author Detailed User-Facing Chinese Release Notes First**:
+   - Create `docs/releases/vX.Y.Z.md` containing the release date, previous version, GitHub Compare link, and all 5 mandatory headings (`## 版本概述`, `## 详细变更` with `### 新功能` / `### 问题修复`, `## 升级说明`, `## Docker 镜像`, `## 验证结果`), strictly user-facing with zero internal code/module/field/CLI-flag jargon.
+2. **Synchronize Version Numbers & Compose Image Tags**:
+   - `pyproject.toml` (`[project].version`)
+   - `apps/gate/__init__.py` (`__version__`)
+   - `apps/gate/openapi.yaml` (`info.version`)
+   - `packages/cli/cli.py` (`CLI_VERSION`)
+   - `packages/cli/mcp_server.py` (`SERVER_VERSION` & `DEFAULT_UA` `ckit/X.Y.Z`)
+   - `deploy/docker-compose.nas.yml`, `deploy/docker-compose.local.yml`, `deploy/docker-compose.yml` (`ghcr.io/kukushouhou/comfy-colab-kit:X.Y.Z`)
+3. **Run Local Verification & Secret Scan**:
+   ```bash
+   python -m pytest -q
+   python scripts/validate-profile.py
+   bash scripts/check-secrets.sh
+   ```
+4. **Commit, Verify Remote `main` CI, Tag & Verify Multi-Arch Release**:
+   - Stage all release files by explicit path, commit (`release: vX.Y.Z — <中文简明摘要>`), push `main`, and wait for `.github/workflows/ci.yml` (`test` + `docker`) to succeed.
+   - Create annotated tag `vX.Y.Z`, push to `origin`, wait for `.github/workflows/release.yml` to publish `linux/amd64` + `linux/arm64` GHCR images (`X.Y.Z`, `X.Y`, `vX.Y.Z`, `latest`), wheel/sdist assets, and the GitHub Release body from `docs/releases/vX.Y.Z.md`, then verify the public Release page and dual-platform OCI manifest.
 
 ## 📝 Commit conventions
 
-English-only Conventional Commits: `<type>(<scope>): <imperative summary>` — e.g. `feat(gate): add extend endpoint`.
+Conventional Commits (`<type>(<scope>): <imperative summary>`) for code changes, and `release: vX.Y.Z — <中文简明摘要>` for formal version releases.
 Stage files by explicit path (never `git add -A`).

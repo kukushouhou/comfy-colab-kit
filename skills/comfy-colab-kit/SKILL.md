@@ -39,18 +39,18 @@ Agent 操作网关时，网关地址与凭据按以下优先级解析：
 
 - **通过 uv 工具安装（推荐）**：
   ```bash
-  uv tool install "git+https://github.com/FireTable/comfy-colab-kit.git"
+  uv tool install "git+https://github.com/kukushouhou/comfy-colab-kit.git"
   uv tool upgrade comfy-colab-kit
   ```
 - **通过 pip 安装**：
   ```bash
-  pip install "git+https://github.com/FireTable/comfy-colab-kit.git"
+  pip install "git+https://github.com/kukushouhou/comfy-colab-kit.git"
   # 上游更新后强制重装：
-  pip install --force-reinstall --no-deps "git+https://github.com/FireTable/comfy-colab-kit.git"
+  pip install --force-reinstall --no-deps "git+https://github.com/kukushouhou/comfy-colab-kit.git"
   ```
 - **免安装运行（克隆后直接执行仓库内 shim）**：
   ```bash
-  git clone --depth 1 https://github.com/FireTable/comfy-colab-kit.git
+  git clone --depth 1 https://github.com/kukushouhou/comfy-colab-kit.git
   python3 comfy-colab-kit/packages/cli/ckit status
   ```
   > ⚠️ `packages/cli/ckit` 是**仓库内相对路径 shim**（导入同目录 `cli.cli`），请勿单独复制该文件到 `~/.local/bin/ckit`，应通过 `uv tool install` 或 `pip install` 安装。

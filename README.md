@@ -20,7 +20,7 @@
 <p align="center">
   <a href="https://comfy-colab-kit.firetable.tech"><img src="https://img.shields.io/badge/Showcase-comfy--colab--kit.firetable.tech-10b981?logo=cloudflare&logoColor=white" alt="Live Showcase" /></a>
   <a href="https://glama.ai/mcp/servers/FireTable/comfy-colab-kit"><img src="https://glama.ai/mcp/servers/FireTable/comfy-colab-kit/badges/score.svg" alt="Glama MCP Server" /></a>
-  <a href="https://github.com/FireTable/comfy-colab-kit/releases"><img src="https://img.shields.io/github/v/release/FireTable/comfy-colab-kit?color=8b5cf6&label=Release" alt="Release" /></a>
+  <a href="https://github.com/kukushouhou/comfy-colab-kit/releases"><img src="https://img.shields.io/github/v/release/kukushouhou/comfy-colab-kit?color=8b5cf6&label=Release" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-amber.svg" alt="License" /></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3b82f6?logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/Colab-L4-F9AB00?logo=googlecolab&logoColor=white" alt="Colab L4" />
@@ -147,7 +147,7 @@ Choose the deployment path that fits your needs:
 > **Recommended for individual creators, local AI agents, and Mac / laptop users!** No server to rent, no domain to buy, and no Cloudflare configuration. Your machine commands an ephemeral Google Colab L4 GPU (24GB VRAM) and streams ComfyUI directly to `http://localhost:8080`.
 
 ```bash
-git clone https://github.com/FireTable/comfy-colab-kit.git && cd comfy-colab-kit
+git clone https://github.com/kukushouhou/comfy-colab-kit.git && cd comfy-colab-kit
 cp .env.example .env
 # Enable local zero-auth & localhost port (macOS: sed -i ''; Linux: sed -i)
 sed -i '' 's/AUTH_DISABLED=false/AUTH_DISABLED=true/' .env
@@ -155,7 +155,7 @@ sed -i '' 's/PUBLIC_HOST=comfy.example.com/PUBLIC_HOST=localhost:8080/' .env
 
 # 1. One-time Google Colab login & directories setup
 mkdir -p data secrets && chmod 777 data
-docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/firetable/comfy-colab-kit:latest colab sessions
+docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.1 colab sessions
 
 # 2. Start the gateway locally
 docker compose -f deploy/docker-compose.local.yml up -d
@@ -171,7 +171,7 @@ docker compose -f deploy/docker-compose.local.yml up -d
 > **Recommended for teams, 24/7 background automations, and public webhook integrations.**
 
 ```bash
-git clone https://github.com/FireTable/comfy-colab-kit.git && cd comfy-colab-kit
+git clone https://github.com/kukushouhou/comfy-colab-kit.git && cd comfy-colab-kit
 cp .env.example .env                         # set PUBLIC_HOST, COLAB_TUNNEL_HOST, CF_ACCESS_*, emails
 mkdir -p secrets data && chmod 700 secrets data
 ZONE_NAME=example.com COLAB_TUNNEL_HOST=comfy-colab.example.com \
@@ -182,7 +182,7 @@ docker compose -f deploy/docker-compose.yml up -d
 # add deploy/Caddyfile.snippet to Caddy, reload, open https://$PUBLIC_HOST
 ```
 
-Pre-built container images are published on GHCR (`docker pull ghcr.io/firetable/comfy-colab-kit:latest`), and the operator CLI / MCP client can be installed standalone via `uv tool install git+https://github.com/FireTable/comfy-colab-kit.git` (or from the `.whl` attached to [GitHub Releases](https://github.com/FireTable/comfy-colab-kit/releases)).
+Pre-built multi-arch (`linux/amd64`, `linux/arm64`) container images are published on GHCR (`docker pull ghcr.io/kukushouhou/comfy-colab-kit:0.7.1`), and the operator CLI / MCP client can be installed standalone via `uv tool install git+https://github.com/kukushouhou/comfy-colab-kit.git` (or from the `.whl` attached to [GitHub Releases](https://github.com/kukushouhou/comfy-colab-kit/releases)).
 
 Full walkthroughs: [docs/DEPLOY_LOCAL.md](docs/DEPLOY_LOCAL.md) (local standalone), [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md) (VPS), [docs/ACCESS.md](docs/ACCESS.md) (browser, guest link, LAN & agent access), [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md), and [docs/AGENT.md](docs/AGENT.md) (comprehensive credential guide).
 

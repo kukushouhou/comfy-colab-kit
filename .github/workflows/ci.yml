@@ -1,18 +1,44 @@
 name: ci
-on: [push, pull_request]
-permissions: {contents: read}
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
-        with: {python-version: "3.12"}
+        with:
+          python-version: "3.12"
       - uses: actions/setup-node@v4
-        with: {node-version: "22"}
+        with:
+          node-version: "22"
       - run: pip install -e ".[dev]"
       # the architecture diagram is laid out by Graphviz (WebAssembly build)
       - run: npm ci
       - run: python -m pytest -q
       - run: python scripts/validate-profile.py
       - run: bash scripts/check-secrets.sh
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare dummy .env for Compose validation
+        run: cp .env.example .env
+      - name: Validate NAS and Local Compose configurations
+        run: |
+          docker compose -f deploy/docker-compose.nas.yml config --quiet
+          docker compose -f deploy/docker-compose.local.yml config --quiet
+      - name: Build production image
+        run: docker build --pull -f deploy/Dockerfile --tag comfy-colab-kit:ci .
+      - name: Verify bundled web assets and package version
+        run: |
+          docker run --rm --entrypoint python comfy-colab-kit:ci -c \
+            "import gate; from pathlib import Path; assert Path('/app/apps/gate/web/index.html').is_file(); assert Path('/app/apps/gate/web/studio.js').is_file(); print('version:', gate.__version__)"
