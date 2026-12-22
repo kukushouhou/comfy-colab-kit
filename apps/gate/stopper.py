@@ -23,6 +23,7 @@ class Snapshot:
     cu_today: float
     cu_month: float
     cu_balance: float | None
+    hunting: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,7 @@ def evaluate(cfg: AutoStop, s: Snapshot) -> Decision:
     if s.state == State.FAILED:
         return Decision(True, "failed")
     boot_like = s.state in (State.ALLOCATING, State.INSTALLING, State.DOWNLOADING, State.BOOTING, State.SMOKE_TESTING)
-    if boot_like and s.now - (s.session_started or s.state_since) > cfg.boot_timeout_min * 60:
+    if boot_like and not s.hunting and s.now - (s.session_started or s.state_since) > cfg.boot_timeout_min * 60:
         return Decision(True, "boot_timeout")
     t = datetime.fromtimestamp(s.now).time()
     if in_quiet_hours(cfg.quiet_hours, t):
@@ -72,7 +73,7 @@ def evaluate(cfg: AutoStop, s: Snapshot) -> Decision:
     if s.cu_balance is not None and s.cu_balance < cfg.min_cu_balance:
         return Decision(True, "low_balance")
     remaining = None
-    if s.session_started is not None:
+    if s.session_started is not None and not s.hunting:
         remaining = session_limit_s(cfg, s.extends_used) - (s.now - s.session_started)
         if remaining <= 0:
             return Decision(True, "max_session", remaining_s=0)

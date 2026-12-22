@@ -25,6 +25,12 @@ MODEL_DIRS = {"checkpoints", "diffusion_models", "text_encoders", "clip", "vae",
 RESERVED_ARGS = {"--listen", "--port", "--output-directory", "--disable-auto-launch", "--extra-model-paths-config"}
 RESERVED_ENV = {"CF_TUNNEL_TOKEN", "HF_TOKEN", "KIT_GATE_URL", "KIT_PROFILE_JSON"}
 VALID_ACCELERATORS = ("L4", "A100", "T4", "H100", "G4")
+GPU_TIER_RE = re.compile(r"^[A-Z][A-Z0-9_-]*[0-9][A-Z0-9_-]*$")
+
+
+def is_valid_gpu_tier(name: str) -> bool:
+    cand = (name or "").strip().upper()
+    return cand in VALID_ACCELERATORS or (len(cand) <= 24 and bool(GPU_TIER_RE.fullmatch(cand)))
 
 
 class ProfileError(ValueError):
@@ -182,7 +188,9 @@ class Profile:
             "size_gb_default": self.wake_size_gb(),
             "size_gb_all_installed": self.total_size_gb(),
             "workflows": [{"id": w.id, "title": w.title, "optional": w.optional, "license": w.license,
-                           "prefetch": w.prefetch, "size_gb": self.total_size_gb([w.id])}
+                           "prefetch": w.prefetch, "size_gb": self.total_size_gb([w.id]),
+                           "app_inputs": [list(x) for x in w.app_inputs],
+                           "app_outputs": list(w.app_outputs)}
                           for w in self.workflows.values()],
         }
 

@@ -28,6 +28,14 @@ from .device_auth import (
     list_agent_tokens_endpoint,
     revoke_agent_token_endpoint,
 )
+from .notify import (
+    DEFAULT_PREFS,
+    NotificationConfigError,
+    broadcast_notifications,
+    list_provider_definitions,
+    parse_channel_config,
+    send_notification_channel,
+)
 from .profiles import Profile, load_all
 from .proxy import Proxy
 from .queue import JobManager
@@ -234,12 +242,19 @@ async def wake(request: web.Request) -> web.Response:
     accel = body.get("accelerator")
     if accel is not None and not isinstance(accel, str):
         return err(400, "bad_request", "accelerator must be a string")
+    accels = body.get("accelerators")
+    if accels is not None and (not isinstance(accels, list) or not all(isinstance(x, str) for x in accels)):
+        return err(400, "invalid_accelerator", "accelerators must be a list of GPU names")
+    loop_flag = body.get("loop_until_allocated")
+    if loop_flag is not None and not isinstance(loop_flag, bool):
+        return err(400, "bad_request", "loop_until_allocated must be a boolean")
     client_ip = get_client_ip(request)
     # if a session is already starting/running, the caller joins it (its profile wins);
-    # changing profile is the separate, owner-only /_gate/switch action
+    # changing profile is the separate, owner-only /_gate/switch action (or /_gate/wake/queue while hunting)
     try:
         res = await s.wake(profile, by=ident.email, ip=client_ip,
-                           workflows=body.get("workflows"), accelerator=accel)
+                           workflows=body.get("workflows"), accelerator=accel,
+                           accelerators=accels, loop_until_allocated=loop_flag)
     except KeyError:
         return err(404, "unknown_profile", f"unknown profile {profile!r}")
     except ValueError as e:
@@ -248,6 +263,44 @@ async def wake(request: web.Request) -> web.Response:
         return err(409, res.refused, f"wake refused: {res.refused}")
     return web.json_response({"joined": res.joined, "state": res.state, "profile": res.profile},
                              status=200 if res.joined else 202)
+
+
+async def wake_queue_route(request: web.Request) -> web.Response:
+    """POST /_gate/wake/queue {"accelerators": [...], "profile": "..."}: hot-update queue/profile while hunting."""
+    ident = _ident(request)
+    try:
+        authorize(ident, "wake", request.app[SETTINGS])
+    except AuthError as e:
+        return err(e.status, e.code, e.msg)
+    body = await _body(request)
+    accels = body.get("accelerators")
+    if accels is not None and (not isinstance(accels, list) or not all(isinstance(x, str) for x in accels)):
+        return err(400, "invalid_accelerator", "accelerators must be a list of GPU names")
+    profile = body.get("profile")
+    if profile is not None and not isinstance(profile, str):
+        return err(400, "bad_request", "profile must be a string")
+    try:
+        st = await request.app[SESSION].update_hunt(accelerators=accels, profile_id=profile)
+    except KeyError:
+        return err(404, "unknown_profile", f"unknown profile {profile!r}")
+    except ValueError as e:
+        return err(400, "invalid_accelerator", str(e))
+    except RuntimeError:
+        return err(409, "not_allocating", "GPU queue can only be hot-updated while waiting for allocation")
+    return web.json_response({"ok": True, "profile": st.get("profile"), "hunt": st.get("hunt")})
+
+
+async def gpus_refresh_route(request: web.Request) -> web.Response:
+    """POST /_gate/gpus/refresh: refresh live Colab eligibleGpus, CU balance, and consumptionRate."""
+    s = request.app[SESSION]
+    ident = _ident(request)
+    await s.refresh_usage()
+    st = s.status()
+    return web.json_response({
+        "gpus": st["gpus"],
+        "eligible_gpus": st["eligible_gpus"],
+        "cu": st["cu"] if ident.is_owner else None,
+    })
 
 
 async def fetch(request: web.Request) -> web.Response:
@@ -281,7 +334,8 @@ async def switch(request: web.Request) -> web.Response:
         return err(404, "unknown_profile", "unknown profile")
     if res.refused:
         return err(409, res.refused, f"switch refused: {res.refused}")
-    return web.json_response({"state": res.state, "profile": res.profile, "mode": "cold"}, status=202)
+    mode = "hot_hunt" if request.app[SESSION].machine.state == State.ALLOCATING and not request.app[SESSION].active_accelerator else "cold"
+    return web.json_response({"state": res.state, "profile": res.profile, "mode": mode}, status=202)
 
 
 async def stop(request: web.Request) -> web.Response:
@@ -840,7 +894,7 @@ async def robots_txt(request: web.Request) -> web.Response:
 
 
 async def wake_page(request: web.Request) -> web.Response:
-    html = (WEB / "index.html").read_text()
+    html = (WEB / "index.html").read_text(encoding="utf-8")
     s = request.app[SESSION]
     ident = _ident(request)
     settings = request.app[SETTINGS]
@@ -1093,6 +1147,147 @@ async def archive_thumb_route(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(thumb_path, headers={"Cache-Control": "public, max-age=86400"})
 
 
+def _require_owner(request: web.Request) -> web.Response | None:
+    ident = _ident(request)
+    if request.app[SETTINGS].owner_only_control and not ident.is_owner:
+        return err(403, "owner_only", "Only owners can manage notification channels.")
+    return None
+
+
+async def notifications_settings_route(request: web.Request) -> web.Response:
+    db: GateDB = request.app[DB_KEY]
+    ident = _ident(request)
+    prefs = db.get_notification_prefs(DEFAULT_PREFS)
+    can_manage = (not request.app[SETTINGS].owner_only_control) or ident.is_owner
+    channels = db.list_notification_channels() if can_manage else []
+    return web.json_response({
+        "providers": list_provider_definitions(),
+        "prefs": prefs,
+        "channels": channels,
+        "can_manage": can_manage,
+    })
+
+
+async def notifications_prefs_route(request: web.Request) -> web.Response:
+    denied = _require_owner(request)
+    if denied:
+        return denied
+    body = await _body(request)
+    db: GateDB = request.app[DB_KEY]
+    prefs = db.set_notification_prefs(body, DEFAULT_PREFS)
+    request.app[JOBS].mark_db_dirty()
+    return web.json_response({"prefs": prefs})
+
+
+async def notifications_create_channel_route(request: web.Request) -> web.Response:
+    denied = _require_owner(request)
+    if denied:
+        return denied
+    body = await _body(request)
+    name = str(body.get("name") or "").strip()
+    if not name or len(name) > 100:
+        return err(400, "bad_request", "请输入渠道名称（不超过 100 个字符）")
+    ptype = str(body.get("type") or "").strip()
+    enabled = bool(body.get("enabled", True))
+    try:
+        cfg = parse_channel_config(ptype, body.get("config"))
+    except NotificationConfigError as e:
+        return err(400, "invalid_config", str(e))
+    ch = request.app[DB_KEY].create_notification_channel(ptype, name, cfg, enabled=enabled)
+    request.app[JOBS].mark_db_dirty()
+    return web.json_response(ch, status=201)
+
+
+async def notifications_update_channel_route(request: web.Request) -> web.Response:
+    denied = _require_owner(request)
+    if denied:
+        return denied
+    raw_id = request.match_info.get("channel_id", "")
+    if not raw_id.isdigit():
+        return err(400, "bad_request", "invalid channel id")
+    cid = int(raw_id)
+    db: GateDB = request.app[DB_KEY]
+    existing = db.get_notification_channel(cid)
+    if not existing:
+        return err(404, "not_found", "通知渠道不存在")
+    body = await _body(request)
+    ptype = str(body.get("type") if body.get("type") is not None else existing["type"]).strip()
+    name: str | None = None
+    if "name" in body:
+        name = str(body.get("name") or "").strip()
+        if not name or len(name) > 100:
+            return err(400, "bad_request", "请输入渠道名称（不超过 100 个字符）")
+    enabled: bool | None = bool(body["enabled"]) if "enabled" in body else None
+    cfg: dict | None = None
+    if "config" in body or ptype != existing["type"]:
+        try:
+            cfg = parse_channel_config(ptype, body.get("config") if "config" in body else existing["config"])
+        except NotificationConfigError as e:
+            return err(400, "invalid_config", str(e))
+    updated = db.update_notification_channel(cid, provider_type=ptype, name=name, config=cfg, enabled=enabled)
+    if not updated:
+        return err(404, "not_found", "通知渠道不存在")
+    request.app[JOBS].mark_db_dirty()
+    return web.json_response(updated)
+
+
+async def notifications_delete_channel_route(request: web.Request) -> web.Response:
+    denied = _require_owner(request)
+    if denied:
+        return denied
+    raw_id = request.match_info.get("channel_id", "")
+    if not raw_id.isdigit():
+        return err(400, "bad_request", "invalid channel id")
+    ok = request.app[DB_KEY].delete_notification_channel(int(raw_id))
+    if not ok:
+        return err(404, "not_found", "通知渠道不存在")
+    request.app[JOBS].mark_db_dirty()
+    return web.json_response({"deleted": True, "id": int(raw_id)})
+
+
+async def notifications_test_channel_route(request: web.Request) -> web.Response:
+    denied = _require_owner(request)
+    if denied:
+        return denied
+    raw_id = request.match_info.get("channel_id", "")
+    if not raw_id.isdigit():
+        return err(400, "bad_request", "invalid channel id")
+    ch = request.app[DB_KEY].get_notification_channel(int(raw_id))
+    if not ch:
+        return err(404, "not_found", "通知渠道不存在")
+    if ch.get("configError"):
+        return web.json_response({"ok": False, "error": ch["configError"]})
+    res = await send_notification_channel(
+        ch["type"],
+        ch["config"],
+        "Comfy Colab Kit 测试通知",
+        f"渠道「{ch['name']}」连通测试成功，抢到 GPU 或生成完成时将推送到此设备。",
+    )
+    return web.json_response(res)
+
+
+async def notifications_test_route(request: web.Request) -> web.Response:
+    denied = _require_owner(request)
+    if denied:
+        return denied
+    body = await _body(request)
+    if body.get("type") and isinstance(body.get("config"), dict):
+        res = await send_notification_channel(
+            str(body["type"]),
+            body["config"],
+            "Comfy Colab Kit 测试通知",
+            "推送配置测试成功，保存渠道后即可接收 GPU 分配与生图完成通知。",
+        )
+        return web.json_response(res)
+    channels = request.app[DB_KEY].list_notification_channels()
+    results = await broadcast_notifications(
+        channels,
+        "Comfy Colab Kit 测试通知",
+        "这是一条面向全部已启用渠道的连通测试消息。",
+    )
+    return web.json_response({"results": results})
+
+
 async def catch_all(request: web.Request) -> web.StreamResponse:
     s = request.app[SESSION]
     s.touch()
@@ -1182,9 +1377,7 @@ async def background(app: web.Application) -> None:
                         await s.colab.stop(settings.colab_session_name)
                 elif s.machine.is_billing and not s.boot_task_running():
                     await s.reconcile()
-                bal = await s.colab.ccu_info()
-                if bal is not None:
-                    s.ledger.balance = bal
+                await s.refresh_usage()
         except ColabError as e:
             log.warning("background: %s", e)
         except Exception:  # noqa: BLE001
@@ -1220,6 +1413,50 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     app[STORE] = resolved_store
     app[JOBS] = job_manager
 
+    async def _on_notify_event(event_name: str, payload: dict) -> None:
+        try:
+            prefs = db.get_notification_prefs(DEFAULT_PREFS)
+            if event_name == "allocated":
+                gpu = payload.get("accelerator") or "GPU"
+                ptitle = payload.get("profile_title") or payload.get("profile") or ""
+                title = f"已抢到 Colab {gpu} 实例"
+                body = f"模型预设：{ptitle}\n正在拉取模型权重并启动 ComfyUI。"
+                pref_key = "on_allocated"
+            elif event_name == "ready":
+                gpu = payload.get("accelerator") or "GPU"
+                ptitle = payload.get("profile_title") or payload.get("profile") or ""
+                title = f"ComfyUI 已就绪 ({gpu})"
+                body = f"模型预设：{ptitle}\n现在可以开始生成图像或视频。"
+                pref_key = "on_ready"
+            elif event_name == "job_completed":
+                gpu = payload.get("accelerator") or ""
+                el = payload.get("elapsed_s")
+                el_txt = f" · 耗时 {el:.1f}s" if isinstance(el, (int, float)) else ""
+                ptxt = str(payload.get("prompt_text") or "").strip()
+                snippet = (ptxt[:80] + "…") if len(ptxt) > 80 else ptxt
+                title = f"生成任务已完成{f' ({gpu})' if gpu else ''}"
+                body = f"预设：{payload.get('profile_id') or ''}{el_txt}" + (f"\n提示词：{snippet}" if snippet else "")
+                pref_key = "on_job_completed"
+            else:
+                return
+
+            session.bus.publish("notify", {
+                "event": event_name,
+                "title": title,
+                "body": body,
+                "enabled": bool(prefs.get(pref_key, True)),
+                "sound_enabled": bool(prefs.get("sound_enabled", True)),
+                "browser_notify": bool(prefs.get("browser_notify", True)),
+            })
+            if prefs.get(pref_key, True):
+                channels = db.list_notification_channels()
+                if channels:
+                    await broadcast_notifications(channels, title, body)
+        except Exception:  # noqa: BLE001
+            log.exception("notification dispatch failed for %s", event_name)
+
+    session.event_hooks.append(_on_notify_event)
+
     r = app.router
     r.add_get("/robots.txt", robots_txt)
     r.add_get("/_gate/healthz", healthz)
@@ -1227,6 +1464,8 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/events", events)
     r.add_get("/_gate/profiles", profiles_route)
     r.add_post("/_gate/wake", wake)
+    r.add_post("/_gate/wake/queue", wake_queue_route)
+    r.add_post("/_gate/gpus/refresh", gpus_refresh_route)
     r.add_post("/_gate/switch", switch)
     r.add_post("/_gate/fetch", fetch)
     r.add_post("/_gate/stop", stop)
@@ -1245,6 +1484,13 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_post("/_gate/jobs/{job_id}/cancel", cancel_job_route)
     r.add_post("/_gate/jobs/{job_id}/pin", pin_job_route)
     r.add_delete("/_gate/jobs/{job_id}", delete_job_route)
+    r.add_get("/_gate/notifications/settings", notifications_settings_route)
+    r.add_put("/_gate/notifications/prefs", notifications_prefs_route)
+    r.add_post("/_gate/notifications/channels", notifications_create_channel_route)
+    r.add_put("/_gate/notifications/channels/{channel_id}", notifications_update_channel_route)
+    r.add_delete("/_gate/notifications/channels/{channel_id}", notifications_delete_channel_route)
+    r.add_post("/_gate/notifications/channels/{channel_id}/test", notifications_test_channel_route)
+    r.add_post("/_gate/notifications/test", notifications_test_route)
     r.add_route("*", "/_gate/mcp", mcp_endpoint)
     r.add_route("*", "/mcp", mcp_endpoint)
     r.add_post("/api/auth/device/code", device_code_endpoint)
@@ -1272,6 +1518,7 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
         db.mark_all_running_interrupted("gate restarted")
         await session.reconcile()
         if run_background:
+            asyncio.create_task(session.refresh_usage())
             app[BG] = asyncio.create_task(background(app))
         if run_dispatcher:
             app[DISPATCHER] = asyncio.create_task(job_manager.run())

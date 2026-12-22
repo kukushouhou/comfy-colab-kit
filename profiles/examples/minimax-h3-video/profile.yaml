@@ -2,7 +2,7 @@
 # Official Comfy-Org templates (MIT, vendored unchanged); MiniMax-H3 TriPRISM TurboFusion weights + ComfyUI_MiniMax_H3_Extender (Apache-2.0).
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: minimax-h3-video
-title: MiniMax-H3 TriPRISM Video (A100/G4/L4 · 8-Step · Ref2V/I2V/ControlNet/Extend · Stereo Audio)
+title: MiniMax-H3 TriPRISM 视频（8步加速 · 双声道有声 · 主体参考 Ref2V / 首帧 I2V / 姿态控制 / 续接）
 accelerator: A100
 high_mem: true
 fallback_accelerators:
@@ -146,7 +146,7 @@ models:
   size_gb: 0.64
 workflows:
 - id: h3-r2v
-  title: Ref2Video · MiniMax-H3 TriPRISM 8-Step R2V + Stereo Audio (official)
+  title: 主体参考有声视频（8步加速 Ref2V · 双声道立体声）
   source: https://github.com/Comfy-Org/workflow_templates
   license: MIT template; weights MiniMax H3 community license
   file: workflows/video_minimax_h3_r2v.json
@@ -188,7 +188,7 @@ workflows:
     inputs:
     - - 138
       - value
-      - 正向提示词与音频描述 (Prompt & Audio)
+      - 提示词（含音频描述）
     - - 137
       - image
       - 参考图 1 (Reference Image 1)
@@ -210,7 +210,7 @@ workflows:
     outputs:
     - 92
 - id: h3-i2v
-  title: I2V · MiniMax-H3 TriPRISM 8-Step Image-to-Video (official)
+  title: 首帧有声视频（8步加速 I2V · 双声道立体声）
   source: https://github.com/Comfy-Org/workflow_templates
   license: MIT template; weights MiniMax H3 community license
   file: workflows/video_minimax_h3_i2v.json
@@ -252,7 +252,7 @@ workflows:
       - 首帧参考图 (First Frame)
     - - 105
       - prompt
-      - 正向提示词与音频描述 (Prompt & Audio)
+      - 提示词（含音频描述）
     - - 115
       - aspect_ratio
       - 画幅比例 (Aspect Ratio)
@@ -268,7 +268,7 @@ workflows:
     outputs:
     - 92
 - id: h3-extend
-  title: Long · MiniMax-H3 Continuation & Extender + RelayVSR x2 (official + Extender)
+  title: 长视频高清续接（2倍视频超分 RelayVSR x2 · 防偏色）
   source: https://github.com/Comfy-Org/workflow_templates
   license: MIT template + Apache-2.0 Extender; weights MiniMax H3 / RelayVSR
   file: workflows/video_minimax_h3_i2v_continuation.json
@@ -331,7 +331,7 @@ workflows:
     outputs:
     - 92
 - id: h3-extender-latent
-  title: Long · MiniMax-H3 Latent Motion-Context Extender (zero MP4 drift · Apache-2.0)
+  title: 长视频无损续写（潜空间连续动作 Latent · 零转码衰减）
   source: https://github.com/tritant/ComfyUI_MiniMax_H3_Extender
   license: Apache-2.0 template & custom node; weights MiniMax H3 community license
   file: workflows/minimax_h3_extender_latent.json
@@ -385,7 +385,7 @@ workflows:
     outputs:
     - 2
 - id: h3-controlnet
-  title: V2V · MiniMax-H3 Fun ControlNet-Union Pose/Depth/Canny (official)
+  title: 动作与景深控制视频（ControlNet-Union 姿态/深度/边缘）
   source: https://github.com/Comfy-Org/workflow_templates
   license: MIT template; weights MiniMax H3 community license + MIT SDPose
   file: workflows/video_minimax_h3_fun_controlnet_union.json
@@ -433,7 +433,7 @@ workflows:
       - 控制参考视频 (Control Video)
     - - 138
       - value
-      - 正向提示词与音频描述 (Prompt & Audio)
+      - 提示词（含音频描述）
     - - 172
       - strength
       - ControlNet 强度 (Control Strength)
@@ -452,7 +452,7 @@ workflows:
     outputs:
     - 707
 - id: h3-t2v
-  title: T2V · MiniMax-H3 TriPRISM 8-Step Text-to-Video (official)
+  title: 文生有声视频（8步加速 T2V · 双声道立体声）
   source: https://github.com/Comfy-Org/workflow_templates
   license: MIT template; weights MiniMax H3 community license
   file: workflows/video_minimax_h3_t2v.json
@@ -492,7 +492,7 @@ workflows:
     inputs:
     - - 140
       - prompt
-      - 正向提示词与音频描述 (Prompt & Audio)
+      - 提示词（含音频描述）
     - - 115
       - aspect_ratio
       - 画幅比例 (Aspect Ratio)

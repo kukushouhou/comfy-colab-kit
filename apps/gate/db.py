@@ -153,6 +153,21 @@ class GateDB:
                         PRIMARY KEY (job_id, asset_id, role, idx)
                     );
                     CREATE INDEX IF NOT EXISTS idx_job_assets_asset_id ON job_assets(asset_id);
+
+                    CREATE TABLE IF NOT EXISTS notification_channels (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        type TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        config_json TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS notification_prefs (
+                        key TEXT PRIMARY KEY,
+                        value_json TEXT NOT NULL
+                    );
                 """)
                 try:
                     conn.execute("ALTER TABLE agent_tokens ADD COLUMN token_plain TEXT;")
@@ -909,3 +924,113 @@ class GateDB:
                    WHERE j.pinned = 1"""
             ).fetchall()
             return {r["storage_key"] for r in rows if r["storage_key"]}
+
+    # ── Notification Channels & Preferences ──────────────────────────────────
+    def get_notification_prefs(self, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+        out = dict(defaults or {})
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT value_json FROM notification_prefs WHERE key = 'global'").fetchone()
+            if row and row["value_json"]:
+                try:
+                    saved = json.loads(row["value_json"])
+                    if isinstance(saved, dict):
+                        for k, v in saved.items():
+                            if not defaults or k in defaults:
+                                out[k] = bool(v)
+                except ValueError:
+                    pass
+        return out
+
+    def set_notification_prefs(self, prefs: dict[str, Any], defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+        merged = self.get_notification_prefs(defaults)
+        for k, v in (prefs or {}).items():
+            if not defaults or k in defaults:
+                merged[k] = bool(v)
+        with self._get_conn() as conn:
+            conn.execute(
+                "INSERT INTO notification_prefs (key, value_json) VALUES ('global', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (json.dumps(merged, ensure_ascii=False),),
+            )
+        return merged
+
+    @staticmethod
+    def _channel_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        cfg_err = ""
+        try:
+            cfg = json.loads(row["config_json"])
+            if not isinstance(cfg, dict):
+                cfg = {}
+                cfg_err = "渠道配置无法读取，请重新填写并保存"
+        except ValueError:
+            cfg = {}
+            cfg_err = "渠道配置无法读取，请重新填写并保存"
+        item: dict[str, Any] = {
+            "id": int(row["id"]),
+            "type": str(row["type"]),
+            "name": str(row["name"]),
+            "enabled": bool(row["enabled"]),
+            "config": cfg,
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+        if cfg_err:
+            item["configError"] = cfg_err
+        return item
+
+    def list_notification_channels(self) -> list[dict[str, Any]]:
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT * FROM notification_channels ORDER BY id ASC").fetchall()
+            return [self._channel_row_to_dict(r) for r in rows]
+
+    def get_notification_channel(self, channel_id: int) -> dict[str, Any] | None:
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM notification_channels WHERE id = ?", (channel_id,)).fetchone()
+            return self._channel_row_to_dict(row) if row else None
+
+    def create_notification_channel(
+        self, provider_type: str, name: str, config: dict[str, Any], enabled: bool = True
+    ) -> dict[str, Any]:
+        now = time.time()
+        with self._get_conn() as conn:
+            cur = conn.execute(
+                """INSERT INTO notification_channels (type, name, enabled, config_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (provider_type, name, 1 if enabled else 0, json.dumps(config, ensure_ascii=False), now, now),
+            )
+            cid = int(cur.lastrowid or 0)
+            row = conn.execute("SELECT * FROM notification_channels WHERE id = ?", (cid,)).fetchone()
+            assert row is not None
+            return self._channel_row_to_dict(row)
+
+    def update_notification_channel(
+        self,
+        channel_id: int,
+        *,
+        provider_type: str | None = None,
+        name: str | None = None,
+        config: dict[str, Any] | None = None,
+        enabled: bool | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self.get_notification_channel(channel_id)
+        if not existing:
+            return None
+        now = time.time()
+        new_type = provider_type if provider_type is not None else existing["type"]
+        new_name = name if name is not None else existing["name"]
+        new_cfg = config if config is not None else existing["config"]
+        new_en = enabled if enabled is not None else existing["enabled"]
+        with self._get_conn() as conn:
+            conn.execute(
+                """UPDATE notification_channels
+                   SET type = ?, name = ?, enabled = ?, config_json = ?, updated_at = ?
+                   WHERE id = ?""",
+                (new_type, new_name, 1 if new_en else 0, json.dumps(new_cfg, ensure_ascii=False), now, channel_id),
+            )
+            row = conn.execute("SELECT * FROM notification_channels WHERE id = ?", (channel_id,)).fetchone()
+            return self._channel_row_to_dict(row) if row else None
+
+    def delete_notification_channel(self, channel_id: int) -> bool:
+        with self._get_conn() as conn:
+            cur = conn.execute("DELETE FROM notification_channels WHERE id = ?", (channel_id,))
+            return cur.rowcount > 0

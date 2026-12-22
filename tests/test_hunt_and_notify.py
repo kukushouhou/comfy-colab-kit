@@ -1,0 +1,337 @@
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from gate.app import SESSION, build_app
+from gate.colab import ColabError, parse_nvidia_smi_vram, parse_usage_info
+from gate.config import Settings
+from gate.notify import (
+    BARK_SOUNDS,
+    NotificationConfigError,
+    dingtalk_signed_url,
+    feishu_sign,
+    list_provider_definitions,
+    parse_channel_config,
+    redact_notification_error,
+    send_notification_channel,
+    serverchan_endpoint,
+)
+from gate.profiles import load_profile
+from gate.state import State
+from tests.fakes import FakeColab
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+async def wait_for(pred, timeout=3.0):
+    end = asyncio.get_running_loop().time() + timeout
+    while not pred():
+        if asyncio.get_running_loop().time() > end:
+            raise TimeoutError("condition timed out")
+        await asyncio.sleep(0.01)
+
+
+def _make_profiles():
+    return {
+        "tiny": load_profile(ROOT / "tests/fixtures/profiles/tiny"),
+        "minimax-h3-image": load_profile(ROOT / "profiles/examples/minimax-h3-image"),
+    }
+
+
+def test_parse_usage_info_and_nvidia_smi_vram():
+    raw = json.dumps({
+        "currentBalance": 84.6,
+        "consumptionRate": 9.4,
+        "eligibleGpus": ["B200", "H100", "G4", "A100", "L4", "T4"],
+    })
+    parsed = parse_usage_info(raw)
+    assert parsed["balance"] == pytest.approx(84.6)
+    assert parsed["consumption_rate"] == pytest.approx(9.4)
+    assert parsed["eligible_gpus"] == ["B200", "H100", "G4", "A100", "L4", "T4"]
+
+    txt = "Current Balance: 42.5 CU\nConsumption Rate: 1.71 CU/h\nEligible GPUs: L4, G4, H200\n"
+    parsed2 = parse_usage_info(txt)
+    assert parsed2["balance"] == pytest.approx(42.5)
+    assert parsed2["consumption_rate"] == pytest.approx(1.71)
+    assert parsed2["eligible_gpus"] == ["L4", "G4", "H200"]
+
+    assert parse_nvidia_smi_vram("NVIDIA L4, 23034 MiB") == ("L4", "24 GB")
+    assert parse_nvidia_smi_vram("NVIDIA RTX PRO 6000 Blackwell, 98304 MiB") == ("G4", "96 GB")
+    assert parse_nvidia_smi_vram("NVIDIA B200, 184320 MiB") == ("B200", "180 GB")
+    assert parse_nvidia_smi_vram("not a csv line") is None
+
+
+async def test_ordered_queue_strictly_skips_disabled_t4_and_loops_back_to_head(tmp_path):
+    class RoundTwoColab(FakeColab):
+        def __init__(self):
+            super().__init__()
+            self.attempt_count = 0
+
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            self.attempt_count += 1
+            # Fail all attempts in Round 1 (L4 x1, G4 x1 -> 2 attempts), succeed on Round 2 head (L4)
+            if self.attempt_count <= 2:
+                raise ColabError("colab new failed (1): HTTP 503 Service Unavailable")
+            self.live.add(name)
+            self.live_details[name] = {"hardware": accelerator, "accelerator": accelerator}
+
+    s = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path),
+        "DEFAULT_PROFILE": "minimax-h3-image",
+        "COLAB_ALLOC_RETRIES": "1",
+        "COLAB_ALLOC_BACKOFF_S": "0",
+        "COLAB_LOOP_COOLDOWN_S": "0.02",
+    })
+    colab = RoundTwoColab()
+    app = build_app(s, colab, _make_profiles(), run_background=False)
+    c = TestClient(TestServer(app))
+    await c.start_server()
+    try:
+        r = await c.post("/_gate/wake", json={
+            "profile": "minimax-h3-image",
+            "accelerators": ["L4", "G4"],
+            "loop_until_allocated": True,
+        })
+        assert r.status == 202
+        sess = app[SESSION]
+        await wait_for(lambda: sess.machine.state == State.READY)
+        new_calls = [x for x in colab.calls if x.startswith("new:")]
+        # T4, A100, H100 must NEVER be touched; Round 1 tries L4 -> G4, then loops back to head L4!
+        assert new_calls == ["new:comfy:L4", "new:comfy:G4", "new:comfy:L4"]
+        assert sess.status()["accelerator"] == "L4"
+        hist = sess.status()["hunt"]["history"]
+        assert any(h["state"] == "loop" and h["gpu"] == "LOOP" for h in hist)
+        assert hist[0]["state"] == "allocated" and hist[0]["gpu"] == "L4" and hist[0]["round"] == 2
+    finally:
+        await c.close()
+
+
+async def test_live_hot_update_aborts_unchecked_gpu_and_switches_profile_mid_hunt(tmp_path):
+    g4_started = asyncio.Event()
+    a100_gate = asyncio.Event()
+
+    class HotSwitchColab(FakeColab):
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            if accelerator == "G4":
+                g4_started.set()
+                await asyncio.sleep(30)  # Will be aborted immediately when user unchecks G4!
+            if accelerator == "A100":
+                await a100_gate.wait()
+            self.live.add(name)
+            self.live_details[name] = {"hardware": accelerator, "accelerator": accelerator}
+
+    s = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path),
+        "DEFAULT_PROFILE": "minimax-h3-image",
+        "COLAB_ALLOC_RETRIES": "1",
+        "COLAB_ALLOC_BACKOFF_S": "0",
+    })
+    colab = HotSwitchColab()
+    app = build_app(s, colab, _make_profiles(), run_background=False)
+    c = TestClient(TestServer(app))
+    await c.start_server()
+    try:
+        r = await c.post("/_gate/wake", json={
+            "profile": "minimax-h3-image",
+            "accelerators": ["G4", "A100"],
+        })
+        assert r.status == 202
+        await asyncio.wait_for(g4_started.wait(), timeout=2.0)
+
+        # Hot-disable G4 (currently in-flight!) and hot-switch target profile to "tiny"
+        rq = await c.post("/_gate/wake/queue", json={
+            "profile": "tiny",
+            "accelerators": ["A100", "L4"],
+        })
+        assert rq.status == 200
+        sess = app[SESSION]
+        await wait_for(lambda: "new:comfy:A100" in colab.calls)
+        a100_gate.set()
+        await wait_for(lambda: sess.machine.state == State.READY)
+
+        st = sess.status()
+        assert st["profile"] == "tiny"
+        assert st["accelerator"] == "A100"
+        assert any(h["gpu"] == "G4" and h["state"] == "skipped" for h in st["hunt"]["history"])
+    finally:
+        await c.close()
+
+
+async def test_dynamic_future_gpu_discovery_and_vram_learning(tmp_path):
+    class FutureGpuColab(FakeColab):
+        def __init__(self):
+            super().__init__(lines=[
+                "KIT_STAGE bootstrap start",
+                "NVIDIA B200, 184320 MiB",
+                "KIT_STAGE bootstrap done 1.0",
+                'KIT_READY {"total_s": 2}',
+            ])
+
+        async def usage_info(self):
+            return {
+                "balance": 120.5,
+                "consumption_rate": 24.5,
+                "eligible_gpus": ["B200", "H100", "G4", "A100", "L4"],
+            }
+
+    s = Settings.from_env({"AUTH_DISABLED": "true", "STATE_DIR": str(tmp_path), "DEFAULT_PROFILE": "tiny"})
+    colab = FutureGpuColab()
+    app = build_app(s, colab, _make_profiles(), run_background=False)
+    c = TestClient(TestServer(app))
+    await c.start_server()
+    try:
+        rf = await c.post("/_gate/gpus/refresh")
+        assert rf.status == 200
+        gpu_ids = [g["id"] for g in (await rf.json())["gpus"]]
+        assert "B200" in gpu_ids
+
+        # Unknown BOGUS still rejected
+        bad = await c.post("/_gate/wake", json={"profile": "tiny", "accelerators": ["BOGUS"]})
+        assert bad.status == 400
+
+        # Dynamically discovered B200 is accepted and learns 180 GB VRAM from nvidia-smi!
+        ok = await c.post("/_gate/wake", json={"profile": "tiny", "accelerators": ["B200"]})
+        assert ok.status == 202
+        sess = app[SESSION]
+        await wait_for(lambda: sess.machine.state == State.READY)
+        st = sess.status()
+        assert st["accelerator"] == "B200"
+        assert st["cu"]["balance"] == pytest.approx(120.5)
+        assert st["cu"]["per_hour"] == pytest.approx(24.5)
+        b200_entry = next(g for g in st["gpus"] if g["id"] == "B200")
+        assert b200_entry["vram"] == "180 GB"
+        saved_specs = json.loads((tmp_path / "gpu_specs.json").read_text(encoding="utf-8"))
+        assert saved_specs["B200"] == "180 GB"
+    finally:
+        await c.close()
+
+
+async def test_all_10_notification_providers_redaction_and_event_triggers(tmp_path):
+    received: list[dict] = []
+
+    async def mock_receiver(req: web.Request) -> web.Response:
+        raw_body = (await req.read()).decode("utf-8", errors="replace")
+        received.append({
+            "method": req.method,
+            "path": req.path,
+            "query": dict(req.query),
+            "headers": dict(req.headers),
+            "body": raw_body,
+        })
+        p = req.path
+        if "/bark_echo_fail/" in p:
+            return web.json_response({"code": 400, "message": f"invalid key at {req.url}"}, status=400)
+        if "/bark/" in p:
+            return web.json_response({"code": 200, "message": "success"})
+        if p.startswith("/ntfy"):
+            return web.json_response({"id": "ntfy-msg-1"})
+        if p.endswith("/message"):
+            return web.json_response({"id": 77})
+        if "/bot" in p and p.endswith("/sendMessage"):
+            return web.json_response({"ok": True})
+        if p.startswith("/wecom") or p.startswith("/dingtalk"):
+            return web.json_response({"errcode": 0, "errmsg": "ok"})
+        if p.startswith("/feishu"):
+            return web.json_response({"code": 0, "msg": "success"})
+        return web.json_response({"ok": True})
+
+    recv_app = web.Application()
+    recv_app.router.add_route("*", "/{tail:.*}", mock_receiver)
+    recv_srv = TestServer(recv_app)
+    await recv_srv.start_server()
+    base = f"http://127.0.0.1:{recv_srv.port}"
+
+    try:
+        assert len(list_provider_definitions()) == 10
+        assert len(BARK_SOUNDS) == 32
+        assert serverchan_endpoint("SCT12345Txyz") == "https://sctapi.ftqq.com/SCT12345Txyz.send"
+        assert serverchan_endpoint("sctp9981tabc") == "https://9981.push.ft07.com/send/sctp9981tabc.send"
+        assert "sign=" in dingtalk_signed_url("https://oapi.dingtalk.com/robot/send?access_token=abc", "SEC123", ts_ms=1700000000000)
+        assert len(feishu_sign("FEISHU_SEC", "1700000000")) > 10
+
+        with pytest.raises(NotificationConfigError):
+            parse_channel_config("serverchan", {"sendKey": "BADKEY"})
+
+        # Secret redaction check
+        secret_cfg = {"url": f"{base}/bark_echo_fail/SUPER_SECRET_KEY_999"}
+        red = redact_notification_error({"ok": False, "error": f"Failed calling {base}/bark_echo_fail/SUPER_SECRET_KEY_999"}, secret_cfg)
+        assert not red["ok"]
+        assert "SUPER_SECRET_KEY_999" not in red["error"]
+        assert "[已隐藏]" in red["error"]
+
+        # Test direct delivery across local mock endpoints (bark, ntfy, gotify, telegram, wecom, dingtalk, feishu, custom-http)
+        cases = [
+            ("bark", {"url": f"{base}/bark/DEVKEY123", "sound": "bell", "level": "timeSensitive"}),
+            ("ntfy", {"serverUrl": f"{base}/ntfy", "topic": "gpu-ready", "token": "ntfy_tok_123"}),
+            ("gotify", {"serverUrl": f"{base}/gotify", "token": "gotify_tok_123", "priority": 8}),
+            ("telegram", {"botToken": "123456:ABCDEF_ghijk", "chatId": "-100999", "apiBaseUrl": base}),
+            ("wecom", {"webhookUrl": f"{base}/wecom?key=wc_secret"}),
+            ("dingtalk", {"webhookUrl": f"{base}/dingtalk?access_token=dt_tok", "secret": "DT_SEC_123"}),
+            ("feishu", {"webhookUrl": f"{base}/feishu/hook123", "secret": "FS_SEC_123"}),
+            ("custom-http", {
+                "method": "POST",
+                "url": f"{base}/custom",
+                "bodyType": "json",
+                "bodyTemplate": '{"headline":"{{title}}","detail":"{{body}}","app":"{{appName}}"}',
+                "parameters": [],
+                "queryParams": [{"key": "src", "value": "{{group}}"}],
+                "headers": [{"key": "X-Custom-Auth", "value": "tok_custom"}],
+            }),
+        ]
+        for ptype, pcfg in cases:
+            res = await send_notification_channel(ptype, pcfg, "抢到 G4", "实例已启动")
+            assert res == {"ok": True}, f"{ptype} failed: {res}"
+
+        custom_req = next(r for r in received if r["path"] == "/custom")
+        assert json.loads(custom_req["body"])["headline"] == "抢到 G4"
+        assert custom_req["query"]["src"] == "Comfy Colab Kit"
+        assert custom_req["headers"]["X-Custom-Auth"] == "tok_custom"
+
+        # Test Gate HTTP Notification CRUD + automatic allocation & ready push trigger!
+        received.clear()
+        s = Settings.from_env({"AUTH_DISABLED": "true", "STATE_DIR": str(tmp_path), "DEFAULT_PROFILE": "tiny"})
+        app = build_app(s, FakeColab(), _make_profiles(), run_background=False)
+        c = TestClient(TestServer(app))
+        await c.start_server()
+        try:
+            st_res = await c.get("/_gate/notifications/settings")
+            assert st_res.status == 200
+            assert len((await st_res.json())["providers"]) == 10
+
+            cr = await c.post("/_gate/notifications/channels", json={
+                "name": "我的 iPhone",
+                "type": "bark",
+                "enabled": True,
+                "config": {"url": f"{base}/bark/MY_IPHONE_KEY", "sound": "bell"},
+            })
+            assert cr.status == 201
+            ch_id = (await cr.json())["id"]
+
+            tr = await c.post(f"/_gate/notifications/channels/{ch_id}/test")
+            assert tr.status == 200 and (await tr.json())["ok"] is True
+            assert len(received) == 1
+
+            # Wake session -> should fire both "allocated" and "ready" push notifications automatically!
+            received.clear()
+            await c.post("/_gate/wake", json={"profile": "tiny", "accelerators": ["L4"]})
+            sess = app[SESSION]
+            await wait_for(lambda: sess.machine.state == State.READY)
+            await wait_for(lambda: len(received) >= 2)
+            bodies = [json.loads(r["body"])["title"] for r in received]
+            assert any("已抢到 Colab L4 实例" in t for t in bodies)
+            assert any("ComfyUI 已就绪" in t for t in bodies)
+
+            dl = await c.delete(f"/_gate/notifications/channels/{ch_id}")
+            assert dl.status == 200
+        finally:
+            await c.close()
+    finally:
+        await recv_srv.close()

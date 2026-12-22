@@ -2,7 +2,7 @@
 # Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Black Forest Labs & Comfy-Org.
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: flux-klein
-title: FLUX.2 Klein 4B (Distilled 4-step & Base T2I / Image Edit · Schnell)
+title: FLUX.2 Klein 4B（40亿轻量 FP8 · 4步蒸馏极速与20步基础版 · 文生图/改图 · 附 FLUX.1 Schnell）
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
@@ -62,7 +62,7 @@ model_aliases:
   full_encoder_small_decoder.safetensors: flux2-vae
 workflows:
 - id: flux2-klein-t2i
-  title: Fast & Quality · FLUX.2 Klein 4B T2I (official)
+  title: 文生图（40亿参数 4B FP8 · 4步极速与20步高画质合一）
   source: https://huggingface.co/Comfy-Org/flux2-klein
   license: MIT template; Distilled 4B weights Apache-2.0, Base 4B FLUX Non-Commercial
   file: workflows/official_image_flux2_klein_text_to_image.json
@@ -77,7 +77,7 @@ workflows:
     inputs:
     - - 76
       - value
-      - 正向提示词 (Positive Prompt)
+      - 提示词
     - - 75
       - value
       - 图像宽度 (Width)
@@ -87,7 +87,7 @@ workflows:
     outputs:
     - 9
 - id: flux2-klein-edit-distilled
-  title: Fast · FLUX.2 Klein 4B Distilled Edit 4-step (official)
+  title: 极速指令改图（4步蒸馏 Distilled 4B FP8）
   source: https://huggingface.co/black-forest-labs/FLUX.2-klein-4b-fp8
   license: MIT template; weights Apache-2.0
   file: workflows/official_image_flux2_klein_image_edit_4b_distilled.json
@@ -104,14 +104,14 @@ workflows:
       - 参考底图 (Input Image)
     - - 75
       - text
-      - 正向提示词 / 编辑指令 (Edit Prompt)
+      - 提示词
     - - 75
       - noise_seed
       - 随机种子 (Seed)
     outputs:
     - 9
 - id: flux2-klein-edit-base
-  title: Quality · FLUX.2 Klein 4B Base Edit 20-step (official)
+  title: 高画质指令改图（20步基础版 Base 4B FP8）
   source: https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4b-fp8
   license: MIT template; weights FLUX Non-Commercial
   file: workflows/official_image_flux2_klein_image_edit_4b_base.json
@@ -128,14 +128,14 @@ workflows:
       - 参考底图 (Input Image)
     - - 75
       - text
-      - 正向提示词 / 编辑指令 (Edit Prompt)
+      - 提示词
     - - 75
       - noise_seed
       - 随机种子 (Seed)
     outputs:
     - 9
 - id: flux1-schnell
-  title: Classic · FLUX.1 Schnell fp8 4-step (official)
+  title: 经典极速文生图（FLUX.1 Schnell 12B FP8 · 4步加速）
   source: https://huggingface.co/Comfy-Org/flux1-schnell
   license: MIT template; weights Apache-2.0
   file: workflows/official_flux_schnell.json
@@ -148,10 +148,10 @@ workflows:
     inputs:
     - - 6
       - text
-      - 正向提示词 (Positive Prompt)
+      - 提示词
     - - 33
       - text
-      - 负面提示词 (Negative Prompt)
+      - 反向提示词
     - - 27
       - width
       - 图像宽度 (Width)

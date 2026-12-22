@@ -2,7 +2,7 @@
 # Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Alibaba Wan Team, Lightricks & Comfy-Org.
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: wan-ltx-video
-title: Wan 2.2 5B TI2V & LTX-Video (Fast L4 Video · Text/Image to Video)
+title: Wan 2.2 (5B) & LTX-Video (2B)（50亿/20亿轻量快速 · 附 Wan 2.1 1.3B · 文生/图生无声视频）
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
@@ -72,7 +72,7 @@ model_aliases:
   t5xxl_fp16.safetensors: t5-fp8
 workflows:
 - id: wan22-ti2v-5b
-  title: Quality · Wan 2.2 5B Text/Image-to-Video (official)
+  title: 首帧图生视频（Wan 2.2 50亿参数 5B FP16）
   source: https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged
   license: MIT template; weights Apache-2.0 (Alibaba Wan Team)
   file: workflows/official_video_wan2_2_5B_ti2v.json
@@ -96,10 +96,10 @@ workflows:
     inputs:
     - - 6
       - text
-      - 正向提示词 (Positive Prompt)
+      - 提示词
     - - 7
       - text
-      - 负面提示词 (Negative Prompt)
+      - 反向提示词
     - - 56
       - image
       - 起始帧参考图 (Start Image)
@@ -118,7 +118,7 @@ workflows:
     outputs:
     - 58
 - id: wan21-t2v-1-3b
-  title: Fast · Wan 2.1 1.3B Text-to-Video (official)
+  title: 极速文生视频（Wan 2.1 13亿超轻 1.3B FP16）
   source: https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged
   license: MIT template; weights Apache-2.0 (Alibaba Wan Team)
   file: workflows/official_text_to_video_wan.json
@@ -133,10 +133,10 @@ workflows:
     inputs:
     - - 6
       - text
-      - 正向提示词 (Positive Prompt)
+      - 提示词
     - - 7
       - text
-      - 负面提示词 (Negative Prompt)
+      - 反向提示词
     - - 40
       - width
       - 视频宽度 (Width)
@@ -152,7 +152,7 @@ workflows:
     outputs:
     - 50
 - id: ltxv-2b-i2v
-  title: Fast · LTX-Video 2B Image-to-Video (official)
+  title: 极速图生视频（LTX-Video 20亿参数 2B）
   source: https://huggingface.co/Lightricks/LTX-Video
   license: MIT template; weights OpenRail-M (Lightricks)
   file: workflows/official_ltxv_image_to_video.json
@@ -169,10 +169,10 @@ workflows:
       - 起始帧参考图 (Start Image)
     - - 6
       - text
-      - 正向提示词 (Positive Prompt)
+      - 提示词
     - - 7
       - text
-      - 负面提示词 (Negative Prompt)
+      - 反向提示词
     - - 77
       - width
       - 视频宽度 (Width)
@@ -188,7 +188,7 @@ workflows:
     outputs:
     - 81
 - id: ltxv-2b-t2v
-  title: Fast · LTX-Video 2B Text-to-Video (official)
+  title: 极速文生视频（LTX-Video 20亿参数 2B）
   source: https://huggingface.co/Lightricks/LTX-Video
   license: MIT template; weights OpenRail-M (Lightricks)
   file: workflows/official_ltxv_text_to_video.json
@@ -202,10 +202,10 @@ workflows:
     inputs:
     - - 6
       - text
-      - 正向提示词 (Positive Prompt)
+      - 提示词
     - - 7
       - text
-      - 负面提示词 (Negative Prompt)
+      - 反向提示词
     - - 70
       - width
       - 视频宽度 (Width)

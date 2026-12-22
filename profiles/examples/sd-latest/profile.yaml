@@ -2,7 +2,7 @@
 # (Stability Community License). SD3.5 Medium base is gated: accept the license on HF and set HF_TOKEN_FILE.
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: sd-latest
-title: Stable Diffusion 3.5 (Large fp8 default · TurboX / Medium turbo)
+title: Stable Diffusion 3.5（80亿大杯 FP8 20步高画质 / 8步 TurboX 加速 · 可选 2.5B 中杯 4步极速）
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
@@ -73,7 +73,7 @@ models:
   size_gb: 0.05
 workflows:
 - id: sd35-large
-  title: Quality · SD 3.5 Large fp8 (official, 20 steps)
+  title: 高画质文生图（80亿大杯 Large FP8 · 20步标准版）
   source: https://comfyanonymous.github.io/ComfyUI_examples/sd3/
   license: MIT; model Stability Community License (gated)
   file: workflows/official_sd3.5_simple.json
@@ -90,7 +90,7 @@ workflows:
     outputs:
     - 9
 - id: sd35l-turbox
-  title: Fast · SD 3.5 Large TurboX 8-step (Tensor.Art)
+  title: 快速文生图（80亿大杯 Large FP8 · 8步 TurboX 加速）
   source: https://huggingface.co/tensorart/stable-diffusion-3.5-large-TurboX
   license: Stability Community License (other)
   url: https://huggingface.co/tensorart/stable-diffusion-3.5-large-TurboX/resolve/main/contrast_sd3.5L_TurboX_turbo_diff_cfg.json
@@ -113,7 +113,7 @@ workflows:
     - 11
   note: 'comparison graph: also loads sd3.5_large_turbo (not downloaded); run the TurboX branch'
 - id: sd35m-4step
-  title: Fastest · SD 3.5 Medium 4-step LoRA (Tensor.Art, gated base)
+  title: 极速文生图（25亿中杯 Medium · 4步 LoRA 加速）
   source: https://huggingface.co/tensorart/stable-diffusion-3.5-medium-turbo
   license: Stability Community License
   url: https://huggingface.co/tensorart/stable-diffusion-3.5-medium-turbo/resolve/main/sd3.5m-4steps-nonstop.json
@@ -132,7 +132,7 @@ workflows:
     outputs:
     - 7
 - id: sd35m-8step
-  title: Fast · SD 3.5 Medium 8-step LoRA (Tensor.Art, gated base)
+  title: 快速文生图（25亿中杯 Medium · 8步 LoRA 加速）
   source: https://huggingface.co/tensorart/stable-diffusion-3.5-medium-turbo
   license: Stability Community License
   url: https://huggingface.co/tensorart/stable-diffusion-3.5-medium-turbo/resolve/main/contrast_lora_.json

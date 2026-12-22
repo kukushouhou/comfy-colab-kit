@@ -288,6 +288,14 @@ class JobManager:
             "queue": self.active_queue_summary(),
         }
         self.session.bus.publish("job", payload)
+        if event == "completed" and job["status"] == "completed":
+            self.session._emit_event("job_completed", {
+                "id": job["id"],
+                "profile_id": job["profile_id"],
+                "accelerator": job.get("accelerator") or self.session.active_accelerator,
+                "prompt_text": job.get("prompt_text") or "",
+                "elapsed_s": job.get("elapsed_s"),
+            })
         if job["status"] in ("completed", "failed", "canceled"):
             self._notify_terminal(job["id"])
 

@@ -778,11 +778,11 @@ def decorate_app_nodes(g, wf):
                 default_label = "随机种子 (Seed)"
                 new_title = "随机种子 (Seed)"
             elif "neg" in curr_lower or nid in (4, 8, 33, 40) or (nid == 18 and wname == "text") or (nid == 10 and "chinoll" in wf.get("id", "")):
-                default_label = "负面提示词 (Negative Prompt)"
-                new_title = "负面提示词 (Negative Prompt)"
+                default_label = "反向提示词"
+                new_title = "反向提示词"
             else:
-                default_label = "正向提示词 (Positive Prompt)"
-                new_title = "正向提示词 (Positive Prompt)"
+                default_label = "提示词"
+                new_title = "提示词"
 
         elif wname in ("aspect_ratio", "megapixels"):
             default_label = "画幅比例 (Aspect Ratio)" if wname == "aspect_ratio" else "分辨率百万像素 (Megapixels)"

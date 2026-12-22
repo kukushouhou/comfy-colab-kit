@@ -17,6 +17,13 @@ DEFAULT_CU_RATES: dict[str, float] = {
     "G4": 9.4,
     "H100": 18.0,
 }
+DEFAULT_GPU_VRAM: dict[str, str] = {
+    "L4": "24 GB",
+    "G4": "96 GB",
+    "A100": "80 GB",
+    "H100": "80 GB",
+    "T4": "16 GB",
+}
 
 
 class ConfigError(ValueError):
@@ -131,6 +138,8 @@ class Settings:
     colab_alloc_retries: int = 2
     colab_alloc_timeout_s: int = 150
     colab_alloc_backoff_s: float = 15.0
+    colab_loop_cooldown_s: float = 15.0
+    colab_loop_until_allocated: bool = True
     colab_session_name: str = "comfy"
     cu_rates_by_gpu: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_CU_RATES))
     profiles: tuple[str, ...] = (
@@ -247,6 +256,8 @@ class Settings:
             colab_alloc_retries=_int(env, "COLAB_ALLOC_RETRIES", 2, 1),
             colab_alloc_timeout_s=_int(env, "COLAB_ALLOC_TIMEOUT_S", 150, 1),
             colab_alloc_backoff_s=_float(env, "COLAB_ALLOC_BACKOFF_S", 15.0, 0.0),
+            colab_loop_cooldown_s=_float(env, "COLAB_LOOP_COOLDOWN_S", 15.0, 0.0),
+            colab_loop_until_allocated=_bool(env, "COLAB_LOOP_UNTIL_ALLOCATED", True),
             colab_session_name=(env.get("COLAB_SESSION_NAME") or "comfy").strip(),
             cu_rates_by_gpu={**DEFAULT_CU_RATES, "L4": auto.cu_per_hour},
             profiles=tuple(_csv(env.get("PROFILES"))) or Settings.profiles,

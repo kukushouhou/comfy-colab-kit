@@ -475,6 +475,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 .lb-err-box{padding:8px 10px;border-radius:8px;border:1px solid rgba(255,107,74,.35);background:rgba(255,107,74,.1);color:var(--bad);font:12px/1.4 var(--mono);word-break:break-word}
 .lb-foot{display:flex;flex-wrap:wrap;gap:8px;margin-top:auto;padding-top:8px;border-top:1px solid var(--line)}
 </style>
+<link rel="stylesheet" href="/_gate/static/studio.css">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -488,9 +489,22 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
       </a>
       <span class="badge" id="h-badge" style="display:none"><span class="dot"></span><span id="h-btext">…</span></span>
       <span class="gpu-stat" id="h-gpu" style="display:none"></span>
+      <button type="button" class="hdr-ext-btn" id="hdr-ext-btn" hidden>+1h</button>
     </div>
 
     <div class="header-right">
+      <div class="mode-seg" id="mode-seg" hidden role="tablist" aria-label="View Mode">
+        <button type="button" class="mode-seg-btn active" id="mode-easy-btn">常规</button>
+        <button type="button" class="mode-seg-btn" id="mode-pro-btn">高级</button>
+      </div>
+
+      <button type="button" class="icon-btn archive-trigger" id="notify-btn" title="通知设置">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+        </svg>
+        <span class="archive-btn-label" id="notify-btn-lbl">通知</span>
+      </button>
+
       <button type="button" class="icon-btn archive-trigger" id="archive-btn" title="Archive &amp; Queue">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
@@ -498,6 +512,12 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
         </svg>
         <span class="archive-btn-label" id="archive-btn-lbl">Archive &amp; Queue</span>
         <span class="archive-badge" id="archive-queue-badge" hidden>0</span>
+      </button>
+
+      <button type="button" class="icon-btn icon-sq hdr-stop-btn" id="hdr-stop-btn" title="关机并释放 GPU" aria-label="关机并释放 GPU" hidden>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
+        </svg>
       </button>
 
       <!-- User Account & Agent Card (Immediately left of Language Selector) -->
@@ -639,58 +659,57 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
   <div class="hero"><img src="/_gate/static/logo.svg" alt=""><h1 id="title">ComfyUI is sleeping</h1><div class="muted sub" id="sub"></div></div>
   <ol class="stages" id="stages" hidden></ol>
   <div class="prog" id="prog" hidden><div class="prow"><span id="plabel">Overall</span><span id="eta"></span></div><div class="bar"><i id="pbar"></i></div><div class="sm" id="pdl"></div></div>
-  <div id="pick">
-    <label for="prof-trigger" id="plabel-txt">Profile</label>
-    <div class="custom-select" id="custom-select">
-      <button type="button" class="sel-trigger" id="prof-trigger" aria-haspopup="listbox" aria-expanded="false">
-        <div class="sel-info">
-          <span class="sel-title" id="sel-title"><span class="skel-text" style="width:110px"></span></span>
-          <span class="sel-desc" id="sel-desc"><span class="skel-text" style="width:160px;height:11px;margin-top:4px"></span></span>
-        </div>
-        <svg class="sel-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-      </button>
-      <div class="sel-backdrop" id="sel-backdrop" style="display:none"></div>
-      <div class="sel-popover" id="prof-popover" role="listbox">
-        <div class="sel-popover-head">
-          <span class="sel-popover-title" id="pop-title">Profile</span>
-          <button type="button" class="sel-close-btn" id="pop-close" aria-label="Close">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12"/></svg>
+  <div class="wake-grid" id="wake-grid">
+    <div class="wake-left">
+      <div id="pick">
+        <label for="prof-trigger" id="plabel-txt">Profile</label>
+        <div class="custom-select" id="custom-select">
+          <button type="button" class="sel-trigger" id="prof-trigger" aria-haspopup="listbox" aria-expanded="false">
+            <div class="sel-info">
+              <span class="sel-title" id="sel-title"><span class="skel-text" style="width:110px"></span></span>
+              <span class="sel-desc" id="sel-desc"><span class="skel-text" style="width:160px;height:11px;margin-top:4px"></span></span>
+            </div>
+            <svg class="sel-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
           </button>
+          <div class="sel-backdrop" id="sel-backdrop" style="display:none"></div>
+          <div class="sel-popover" id="prof-popover" role="listbox">
+            <div class="sel-popover-head">
+              <span class="sel-popover-title" id="pop-title">Profile</span>
+              <button type="button" class="sel-close-btn" id="pop-close" aria-label="Close">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
+            </div>
+            <div class="sel-items" id="prof-items"></div>
+          </div>
+          <select id="profile" hidden></select>
         </div>
-        <div class="sel-items" id="prof-items"></div>
+        <div class="gpu-queue-box" id="gpu-queue-box">
+          <div class="gpu-queue-head">
+            <span class="gpu-queue-title" id="gpu-queue-title">候选显卡与顺序</span>
+            <span class="gpu-cu-pill" id="gpu-cu-pill"></span>
+          </div>
+          <div class="gpu-queue-list" id="gpu-queue-list"></div>
+        </div>
       </div>
-      <select id="profile" hidden></select>
+      <button class="star" id="wake">
+        <span>
+          <span id="wicon">
+            <svg class="btn-icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </span>
+          <span id="wtext">Wake</span>
+        </span>
+      </button>
+      <button class="ghost" id="stop" hidden>Stop · release GPU</button>
+      <div class="err" id="err" role="alert"></div>
     </div>
-    <fieldset class="gpu-pref-fieldset" id="gpu-pref-fieldset">
-      <legend id="gpu-pref-legend">GPU Preference</legend>
-      <div class="gpu-pref-group">
-        <input type="radio" name="gpu-pref" id="gpu-pref-auto" value="" class="visually-hidden" checked>
-        <label for="gpu-pref-auto" class="gpu-pref-lbl" id="gpu-pref-auto-lbl">Auto (Profile)</label>
-        <input type="radio" name="gpu-pref" id="gpu-pref-a100" value="A100" class="visually-hidden">
-        <label for="gpu-pref-a100" class="gpu-pref-lbl">A100</label>
-        <input type="radio" name="gpu-pref" id="gpu-pref-g4" value="G4" class="visually-hidden">
-        <label for="gpu-pref-g4" class="gpu-pref-lbl">G4</label>
-        <input type="radio" name="gpu-pref" id="gpu-pref-l4" value="L4" class="visually-hidden">
-        <label for="gpu-pref-l4" class="gpu-pref-lbl">L4</label>
-      </div>
-    </fieldset>
+    <div class="hunt-panel" id="hunt-panel" hidden></div>
   </div>
-  <button class="star" id="wake">
-    <span>
-      <span id="wicon">
-        <svg class="btn-icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-      </span>
-      <span id="wtext">Wake</span>
-    </span>
-  </button>
-  <button class="ghost" id="stop" hidden>Stop · release GPU</button>
-  <div class="err" id="err" role="alert"></div>
   <div class="meta" id="meta">
     <div><small><span class="skel-text" style="width:40px;height:9px"></span></small><b><span class="skel-text" style="width:36px;height:14px;margin-top:4px"></span></b></div>
     <div><small><span class="skel-text" style="width:40px;height:9px"></span></small><b><span class="skel-text" style="width:36px;height:14px;margin-top:4px"></span></b></div>
     <div><small><span class="skel-text" style="width:40px;height:9px"></span></small><b><span class="skel-text" style="width:46px;height:14px;margin-top:4px"></span></b></div>
   </div>
-  <details id="logs" open>
+  <details id="logs">
     <summary>
       <svg class="con-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
       <span class="con-title" id="con-title">Console</span>
@@ -700,6 +719,47 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
   </details>
 </section>
 </main>
+
+<!-- Easy Mode Responsive Studio (Desktop 2-col & Mobile single-screen + drawer) -->
+<section id="easy-studio" class="easy-studio" hidden>
+  <div class="easy-controls-col" id="easy-controls-col">
+    <div class="easy-wf-tabs" id="easy-wf-tabs" role="tablist"></div>
+    <div class="easy-form-scroll" id="easy-form-scroll"></div>
+    <div class="easy-form-foot">
+      <button type="button" class="easy-sheet-close" id="easy-sheet-close">收起</button>
+      <button type="button" class="easy-run-btn" id="easy-run-btn">运行</button>
+    </div>
+  </div>
+
+  <div class="easy-stage-col">
+    <div class="easy-stage-top">
+      <div class="easy-stage-info">
+        <span class="easy-stage-fname" id="easy-stage-fname">准备就绪</span>
+        <span class="easy-stage-meta" id="easy-stage-meta"></span>
+      </div>
+      <div class="easy-stage-actions" id="easy-stage-actions"></div>
+    </div>
+
+    <div class="easy-hero-viewport" id="easy-hero-viewport"></div>
+
+    <div class="easy-filmstrip-wrap">
+      <div class="easy-filmstrip" id="easy-filmstrip"></div>
+    </div>
+  </div>
+
+  <div class="easy-mobile-bar" id="easy-mobile-bar">
+    <div class="easy-mobile-top">
+      <span class="easy-mobile-wf" id="easy-mobile-wf"></span>
+      <span id="easy-mobile-enh-wrap"></span>
+    </div>
+    <div class="easy-mobile-row">
+      <button type="button" class="easy-mobile-param-btn" id="easy-mobile-param-btn">参数</button>
+      <input type="text" class="easy-mobile-prompt-preview" id="easy-mobile-prompt" readonly placeholder="点击编辑提示词与参数…">
+      <button type="button" class="easy-mobile-run" id="easy-mobile-run">运行</button>
+    </div>
+  </div>
+</section>
+
 <footer id="footer-txt">shared session · GPU sleeps when idle</footer>
 
 <!-- Agent Token Modal -->
@@ -826,6 +886,19 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
       <div class="lb-foot" id="lb-foot"></div>
     </div>
   </div>
+</dialog>
+
+<!-- Notification Settings Modal -->
+<dialog id="notify-modal" class="notify-dialog" closedby="any" aria-labelledby="notify-modal-title">
+  <div class="arch-head">
+    <div class="arch-title-wrap">
+      <h1 class="arch-title" id="notify-modal-title">通知与推送设置</h1>
+    </div>
+    <div class="arch-head-actions">
+      <button type="button" class="arch-close-btn" id="notify-close-btn" aria-label="Close">&times;</button>
+    </div>
+  </div>
+  <div class="ntf-body" id="notify-modal-body"></div>
 </dialog>
 
 <iframe id="comfy-frame" title="ComfyUI" allow="clipboard-read; clipboard-write" style="display:none"></iframe>
@@ -1610,6 +1683,7 @@ function renderCustomSelect(){
    selectedProfileId=p.id;
    toggleSelect(false);
    renderCustomSelect();
+   if(window.kitStudio)window.kitStudio.onProfileChanged(p.id);
   };
   profItems.appendChild(item);
  }
@@ -1657,9 +1731,10 @@ function render(){
  $("con-title").textContent=t("console_title");
  $("footer-txt").textContent=t("footer");
 
+ const isPureHunting=st==="allocating"&&!(S&&S.accelerator);
  const stages = (S && S.enable_smoke_test === false) ? STAGES_KEYS.filter(s => s[0] !== "smoke_testing") : STAGES_KEYS;
  const bootKeys = stages.map(s => s[0]);
- const ol=$("stages");ol.hidden=!waking;const ci=bootKeys.indexOf(st);const d=dlp(S.progress&&S.progress.download);
+ const ol=$("stages");ol.hidden=!waking||isPureHunting;const ci=bootKeys.indexOf(st);const d=dlp(S.progress&&S.progress.download);
  const durs=(S&&S.stage_durations)||{};
  // steps that run concurrently with the current one (ComfyUI boots while the models download)
  const par=(S&&S.parallel)||{};
@@ -1701,8 +1776,8 @@ function render(){
   if(render.stageTimes[i])render.stageTimes[i].textContent=tStr;
  });
 
- $("prog").hidden=!waking;
- if(waking&&ci>=0){
+ $("prog").hidden=!waking||isPureHunting;
+ if(waking&&!isPureHunting&&ci>=0){
   const BRACKETS={
    allocating:[0,12],
    installing:[12,28],
@@ -1793,8 +1868,8 @@ function render(){
   }
  }
 
- $("pick").hidden=!(st==="sleeping"||st==="failed");
- const w=$("wake");w.hidden=st==="ready";
+ $("pick").hidden=!(st==="sleeping"||st==="failed"||isPureHunting);
+ const w=$("wake");w.hidden=st==="ready"||isPureHunting;
  const canWake = S && S.can_wake !== false && (!S.owner_only || !S.owner_only.includes("wake") || (S.you && S.you.owner));
  if(st==="failed"){
   w.disabled=!canWake;
@@ -1819,7 +1894,7 @@ function render(){
   stopBtn.classList.toggle("disabled", !canStop);
   stopBtn.title = canStop ? "" : t("stop_disabled_hint");
  }
- stopBtn.textContent=t("stop_btn");
+ stopBtn.textContent=isPureHunting?(lang==="zh"?"取消抢卡":"Cancel hunt"):t("stop_btn");
 
  function fmtRate(r){if(r==null||isNaN(r))return"";return Number(r).toFixed(2).replace(/\.?0+$/,"");}
  function renderGpuStatus(){
@@ -1891,7 +1966,6 @@ function render(){
   if(!frame.src||frame.src==="about:blank"||!frame.src.includes("embed=1")){
    frame.src=targetUrl;
   }
-  frame.style.display="block";
   document.title=`ComfyUI · ${curP||"Kit"}`;
 
   if(hBadge){hBadge.className="badge ready";$("h-btext").textContent=t("badge_ready");hBadge.style.display="inline-flex";}
@@ -1939,6 +2013,7 @@ function render(){
   }
  }
  if(typeof updateQueueBadge==="function")updateQueueBadge();
+ if(window.kitStudio)window.kitStudio.onRender(now);
 }
 
 function log(l){const p=$("log");p.textContent+=l+"\n";lines++;$("lcount").textContent=t("lines",{count:lines});if(p.textContent.length>60000)p.textContent=p.textContent.slice(-40000);p.scrollTop=p.scrollHeight}
@@ -1958,17 +2033,17 @@ $("wake").onclick=async()=>{
  if($("wake").disabled)return;
  $("err").textContent="";$("wake").disabled=true;
  $("wicon").innerHTML=SVG_SPIN;$("wtext").textContent=t("starting_btn");
- const accelEl=document.querySelector('input[name="gpu-pref"]:checked');
- const accel=accelEl?accelEl.value:"";
- const body={profile:selectedProfileId};
- if(accel)body.accelerator=accel;
+ const accels=window.kitStudio?window.kitStudio.getEnabledAccelerators(selectedProfileId):[];
+ const body={profile:selectedProfileId,loop_until_allocated:true};
+ if(accels&&accels.length)body.accelerators=accels;
  try{await api("/_gate/wake",{method:"POST",body:JSON.stringify(body)})}
  catch(e){$("err").textContent=e.message;$("wake").disabled=false;$("wicon").innerHTML=SVG_ZAP;$("wtext").textContent=t("wake_btn")}
 };
 
 $("stop").onclick=async()=>{
  if($("stop").disabled||(S&&S.can_stop===false))return;
- if(!confirm(t("stop_confirm")))return;
+ const pureHunt=S&&S.state==="allocating"&&!S.accelerator;
+ if(!pureHunt&&!confirm(t("stop_confirm")))return;
  try{await api("/_gate/stop",{method:"POST"})}catch(e){$("err").textContent=e.message}
 };
 
@@ -2019,6 +2094,10 @@ function connect(){
  es.addEventListener("job",()=>{
   api("/_gate/status?cid="+encodeURIComponent(cid)).then(fresh=>{S=Object.assign({},S||{},fresh);render()}).catch(()=>{});
   if(typeof scheduleArchiveRefresh==="function")scheduleArchiveRefresh();
+  if(window.kitStudio)window.kitStudio.onJobEvent();
+ });
+ es.addEventListener("notify",e=>{
+  if(window.kitStudio)window.kitStudio.onNotifyEvent(JSON.parse(e.data));
  });
  es.addEventListener("log",e=>log(JSON.parse(e.data)));
  es.onerror=()=>{$("sub").textContent=t("reconnecting")}}
@@ -2033,6 +2112,9 @@ function enableDialogLightDismissFallback(dlg){
 }
 enableDialogLightDismissFallback(archiveModal);
 enableDialogLightDismissFallback(lightboxModal);
+enableDialogLightDismissFallback($("notify-modal"));
+window.openArchiveModal=openArchiveModal;
+window.openLightbox=openLightbox;
 
 function updateArchiveLanguageUI(){
  if($("archive-btn-lbl"))$("archive-btn-lbl").textContent=t("archive_btn");
@@ -2585,5 +2667,6 @@ checkArchiveHash();
 setInterval(render,1000);
 setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
 </script>
+<script src="/_gate/static/studio.js"></script>
 </body>
 </html>

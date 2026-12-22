@@ -64,7 +64,7 @@ def test_prepare_workflow_preserves_node_cleanliness():
     assert len(node3.get("inputs", [])) == 1
     slot3 = node3["inputs"][0]
     assert slot3.get("widget", {}).get("name") == "text"
-    assert slot3.get("label") == "正向提示词 (Positive Prompt)"
+    assert slot3.get("label") == "提示词"
     assert slot3.get("link") is None
 
     assert len(node4.get("inputs", [])) == 1

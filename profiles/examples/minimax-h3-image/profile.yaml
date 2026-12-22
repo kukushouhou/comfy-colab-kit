@@ -4,7 +4,7 @@
 # Qwen3.5 9B GPTQ prompt enhancer (6.84 GB), VAE (1.09 GB). Optional DiT INT8 (19.54 GB) and Text Encoder NVFP4 (14.61 GB).
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: minimax-h3-image
-title: MiniMax-H3-Image (W4A8 fast L4 · Qwen3-VL 32B · T2I & Multi-Ref Edit)
+title: MiniMax-H3-Image（4位量化 W4A8 省显存 · 视觉理解 Qwen3-VL 32B · 文生图与多图编辑）
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
@@ -68,7 +68,7 @@ models:
   core: true
 workflows:
 - id: h3-t2i
-  title: Quality · MiniMax-H3-Image T2I (official)
+  title: 文生图（6步加速 W4A8 · 官方模板）
   source: https://huggingface.co/Comfy-Org/MiniMax-H3-Image
   license: MIT template; weights MiniMax H3 Image community license
   file: workflows/official_minimax_h3_image_t2i.json
@@ -83,20 +83,20 @@ workflows:
     inputs:
     - - 23
       - replace
-      - "正向提示词 (Positive Prompt)"
+      - "提示词"
     - - 23
       - switch
-      - "提示词增强 (Prompt Enhancer)"
+      - "提示词增强"
     - - 23
       - width
-      - "图像宽度 (Width)"
+      - "图像宽度"
     - - 23
       - height
-      - "图像高度 (Height)"
+      - "图像高度"
     outputs:
     - 9
 - id: h3-edit
-  title: Edit · MiniMax-H3-Image Multi-Ref Edit (official)
+  title: 多参考图编辑（视觉理解 Qwen3-VL 32B · 官方模板）
   source: https://huggingface.co/Comfy-Org/MiniMax-H3-Image
   license: MIT template; weights MiniMax H3 Image community license
   file: workflows/official_minimax_h3_image_edit.json
@@ -111,13 +111,13 @@ workflows:
     inputs:
     - - 45
       - image
-      - "参考底图 (Input Image)"
+      - "参考图"
     - - 43
       - value
-      - "编辑指令 (Edit Instruction)"
+      - "提示词"
     - - 61
       - value
-      - "提示词增强 (Prompt Enhancer)"
+      - "提示词增强"
     - - 38
       - seed
       - "随机种子 (Seed)"

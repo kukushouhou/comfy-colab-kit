@@ -13,7 +13,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import AsyncIterator, Protocol
+from typing import Any, AsyncIterator, Protocol
 
 log = logging.getLogger("gate.colab")
 
@@ -176,11 +176,19 @@ class ColabCLI:
             raise
 
     async def ccu_info(self) -> float | None:
-        try:
-            out = await self._run("usage", timeout=60)
-        except ColabError:
-            return None
-        return parse_ccu_balance(out)
+        info = await self.usage_info()
+        return info.get("balance")
+
+    async def usage_info(self) -> dict[str, Any]:
+        for args in (("usage", "--json"), ("usage",)):
+            try:
+                out = await self._run(*args, timeout=60)
+                return parse_usage_info(out)
+            except ColabError as e:
+                if "--json" in args and ("unrecognized" in str(e).lower() or "no such option" in str(e).lower() or "usage:" in str(e).lower()):
+                    continue
+                return {"balance": None, "consumption_rate": None, "eligible_gpus": []}
+        return {"balance": None, "consumption_rate": None, "eligible_gpus": []}
 
     async def wait_for_kernel(self, name: str, attempts: int = 5) -> bool:
         """Wait until the kernel answers an exec.
@@ -242,6 +250,9 @@ def is_retryable_alloc_error(err: Exception | str) -> bool:
     return any(m in msg for m in _RETRYABLE_ALLOC_MARKERS)
 
 
+_DYNAMIC_GPU_TOKEN_RE = re.compile(r"^[A-Z][A-Z0-9_-]*[0-9][A-Z0-9_-]*$")
+
+
 def _detect_gpu_tier(hardware: str, endpoint: str = "") -> str:
     hw = (hardware or "").upper()
     for tier in ("G4", "A100", "H100", "L4", "T4"):
@@ -249,10 +260,21 @@ def _detect_gpu_tier(hardware: str, endpoint: str = "") -> str:
             return tier
     if "RTX PRO" in hw or "BLACKWELL" in hw:
         return "G4"
+    # Match future NVIDIA/Colab GPU tiers (e.g. "NVIDIA B200", "NVIDIA H200-SXM", "NVIDIA L40S")
+    for tok in re.findall(r"\b([A-Z][A-Z0-9]*[0-9][A-Z0-9]*)\b", hw):
+        if tok in ("SXM4", "SXM5", "PCIE", "NVL") or re.fullmatch(r"\d+GB|[A-Z]*\d+GB", tok):
+            continue
+        if len(tok) <= 12 and _DYNAMIC_GPU_TOKEN_RE.fullmatch(tok):
+            return tok
     ep = (endpoint or "").lower()
     for tier in ("g4", "a100", "h100", "l4", "t4"):
         if re.search(rf"(?:^|[-_]){tier}(?:[-_]|$)", ep):
             return tier.upper()
+    m_ep = re.search(r"(?:^|[-_])gpu[-_]([a-z][a-z0-9]*[0-9][a-z0-9]*)(?:[-_]|$)", ep)
+    if m_ep:
+        cand = m_ep.group(1).upper()
+        if len(cand) <= 12 and _DYNAMIC_GPU_TOKEN_RE.fullmatch(cand):
+            return cand
     return ""
 
 
@@ -290,12 +312,87 @@ def parse_session_details(text: str) -> dict[str, dict[str, str]]:
 
 def parse_ccu_balance(text: str) -> float | None:
     """Best effort: accept JSON with a balance-like key or a 'balance: 123.4' line."""
+    return parse_usage_info(text).get("balance")
+
+
+def parse_usage_info(text: str) -> dict[str, Any]:
+    """Parse `colab usage` / `ccu-info` output into `{balance, consumption_rate, eligible_gpus}`."""
+    balance: float | None = None
+    rate: float | None = None
+    eligible: list[str] = []
+
+    def _add_gpu(raw_val: Any) -> None:
+        cand = str(raw_val or "").strip().upper()
+        if not cand or cand in ("CPU", "NONE", "NULL"):
+            return
+        if cand in ("L4", "G4", "A100", "H100", "T4") or (len(cand) <= 24 and _DYNAMIC_GPU_TOKEN_RE.fullmatch(cand)):
+            if cand not in eligible:
+                eligible.append(cand)
+
     try:
         d = json.loads(text)
-        for k in ("currentBalance", "balance", "remaining", "ccu"):
-            if k in d:
-                return float(d[k])
+        if isinstance(d, dict):
+            for k in ("currentBalance", "balance", "remaining", "ccu", "paidBalance"):
+                if k in d and d[k] is not None:
+                    try:
+                        balance = float(d[k])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            for k in ("consumptionRate", "consumption_rate", "burnRate", "burn_rate", "hourlyRate"):
+                if k in d and d[k] is not None:
+                    try:
+                        rate = float(d[k])
+                        break
+                    except (TypeError, ValueError):
+                        pass
+            for k in ("eligibleGpus", "eligible_gpus", "availableGpus", "gpus"):
+                raw_list = d.get(k)
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        if isinstance(item, dict):
+                            _add_gpu(item.get("name") or item.get("id") or item.get("tier"))
+                        else:
+                            _add_gpu(item)
     except (ValueError, TypeError):
         pass
-    m = re.search(r"(balance|remaining)[^0-9]*([0-9]+(?:\.[0-9]+)?)", text, re.I)
-    return float(m.group(2)) if m else None
+
+    if balance is None:
+        m = re.search(r"(?:current\s*balance|balance|remaining)[^0-9]*([0-9]+(?:\.[0-9]+)?)", text or "", re.I)
+        if m:
+            balance = float(m.group(1))
+    if rate is None:
+        mr = re.search(r"(?:consumption\s*rate|burn\s*rate|rate)[^0-9]*([0-9]+(?:\.[0-9]+)?)", text or "", re.I)
+        if mr:
+            rate = float(mr.group(1))
+    if not eligible:
+        mg = re.search(r"(?:eligible|available)\s*gpus?\s*[:=-]\s*([^\r\n]+)", text or "", re.I)
+        if mg:
+            for part in re.split(r"[,/|;\s]+", mg.group(1).strip()):
+                _add_gpu(part.strip("[]()'\""))
+
+    return {"balance": balance, "consumption_rate": rate, "eligible_gpus": eligible}
+
+
+def parse_nvidia_smi_vram(line: str) -> tuple[str, str] | None:
+    """Parse `nvidia-smi --query-gpu=name,memory.total --format=csv,noheader` line into `(gpu_tier, 'XX GB')`."""
+    s = (line or "").strip()
+    if "," not in s:
+        return None
+    m = re.match(r"^([^,]+),\s*([0-9]+(?:\.[0-9]+)?)\s*(MiB|MB|GiB|GB)\s*$", s, re.I)
+    if not m:
+        return None
+    hw_name, num_raw, unit = m.group(1).strip(), float(m.group(2)), m.group(3).upper()
+    tier = _detect_gpu_tier(hw_name)
+    if not tier:
+        return None
+    gb_raw = num_raw / 1024.0 if unit in ("MIB", "MB") else num_raw
+    # Snap common physical GPU memory capacities (e.g. 15360 MiB -> 16 GB, 23034 MiB -> 24 GB, 81920 MiB -> 80 GB)
+    snapped = int(round(gb_raw))
+    for std in (16, 24, 32, 40, 48, 80, 96, 141, 180, 192, 288):
+        if abs(gb_raw - std) <= max(1.8, std * 0.05):
+            snapped = std
+            break
+    if snapped <= 0:
+        return None
+    return tier, f"{snapped} GB"

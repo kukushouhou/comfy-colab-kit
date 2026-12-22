@@ -2,7 +2,7 @@
 # qwen-research license and are only referenced by URL. Edit-2511/2512 templates are excluded (20 GB weights / superseded).
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: qwen-image
-title: Qwen-Image 2.1 (Turbo default · T2I / Edit)
+title: Qwen-Image 2.1（8位量化 INT8 · 默认 Turbo 极速 / 可切标准高画质 · 文生图与改图）
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
@@ -64,7 +64,7 @@ models:
   core: true
 workflows:
 - id: qwen21-turbo-t2i
-  title: Fast · Qwen-Image 2.1 Turbo T2I (official)
+  title: 极速文生图（Turbo 蒸馏加速 INT8 · 官方模板）
   source: https://huggingface.co/Comfy-Org/Qwen-Image-2.1
   license: MIT template; weights qwen-research license (check commercial)
   file: workflows/official_image_qwen_image_2_1_turbo_t2i.json
@@ -84,7 +84,7 @@ workflows:
     - - 459
       - height
 - id: qwen21-t2i
-  title: Quality · Qwen-Image 2.1 T2I (official)
+  title: 高画质文生图（标准未蒸馏 INT8 · 官方模板）
   source: https://huggingface.co/Comfy-Org/Qwen-Image-2.1
   license: MIT template; weights qwen-research license (check commercial)
   file: workflows/official_image_qwen_image_2_1_t2i.json
@@ -104,7 +104,7 @@ workflows:
     - - 459
       - height
 - id: qwen21-turbo-edit
-  title: Fast · Qwen-Image 2.1 Turbo Edit (official)
+  title: 极速图像编辑（Turbo 蒸馏加速 INT8 · 单参考图）
   source: https://huggingface.co/Comfy-Org/Qwen-Image-2.1
   license: MIT template; weights qwen-research license (check commercial)
   file: workflows/official_image_qwen_image_2_1_turbo_image_edit.json
@@ -122,7 +122,7 @@ workflows:
     - - 459
       - prompt
 - id: qwen21-edit
-  title: Quality · Qwen-Image 2.1 Edit (official)
+  title: 高画质图像编辑（标准未蒸馏 INT8 · 双参考图）
   source: https://huggingface.co/Comfy-Org/Qwen-Image-2.1
   license: MIT template; weights qwen-research license (check commercial)
   file: workflows/official_image_qwen_image_2_1_image_edit.json

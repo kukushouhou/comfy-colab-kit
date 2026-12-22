@@ -1,0 +1,1744 @@
+// Comfy Colab Kit — Dual-Mode Studio, Dynamic GPU Queue Hunting & 10-Channel Notification UI
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  const HEAVY_PROFILES = new Set(["minimax-h3-image", "minimax-h3-video", "qwen-image", "moss-image"]);
+  const DEFAULT_GPUS = [
+    { id: "L4", name: "L4", vram: "24 GB", eligible: true },
+    { id: "G4", name: "G4", vram: "96 GB", eligible: true },
+    { id: "A100", name: "A100", vram: "80 GB", eligible: true },
+    { id: "H100", name: "H100", vram: "80 GB", eligible: true },
+    { id: "T4", name: "T4", vram: "16 GB", eligible: true },
+  ];
+
+  const st = {
+    mode: localStorage.getItem("kit.view_mode") === "pro" ? "pro" : "easy",
+    gpuQueuesByProfile: {},
+    activeWorkflowId: "",
+    widgets: [],
+    seedLocked: {},
+    uploadedThumbs: {},
+    pendingRefUpload: null,
+    jobs: [],
+    selectedJobId: "",
+    selectedOutIdx: 0,
+    liveProgress: null, // { value, max, node }
+    submitting: false,
+    mobileDrawerOpen: false,
+    notifyLoaded: false,
+    providers: [],
+    notifyPrefs: {
+      sound_enabled: true,
+      browser_notify: true,
+      on_allocated: true,
+      on_ready: true,
+      on_job_completed: true,
+    },
+    channels: [],
+    canManageNotify: true,
+    editingChannelId: null,
+    editorOpen: false,
+    editorType: "bark",
+    editorName: "",
+    editorEnabled: true,
+    editorConfig: {},
+  };
+
+  function isZh() {
+    return (typeof lang !== "undefined" ? lang : "zh") === "zh";
+  }
+
+  function currentStatus() {
+    return typeof S !== "undefined" ? S : null;
+  }
+
+  function currentProfiles() {
+    return typeof profiles !== "undefined" && Array.isArray(profiles) ? profiles : [];
+  }
+
+  function currentSelectedProfileId() {
+    return typeof selectedProfileId !== "undefined" ? selectedProfileId : "";
+  }
+
+  async function gateApi(path, opts = {}) {
+    const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts));
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.message || j.error || `HTTP ${r.status}`);
+    return j;
+  }
+
+  // ── Web Audio Chime & Browser Notification ───────────────────────────────
+  function playChime() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      [587.33, 880, 1174.66].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        const t0 = ctx.currentTime + i * 0.11;
+        gain.gain.setValueAtTime(0.001, t0);
+        gain.gain.exponentialRampToValueAtTime(0.15, t0 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.25);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0);
+        osc.stop(t0 + 0.26);
+      });
+    } catch (_) { /* autoplay policy */ }
+  }
+
+  function triggerBrowserNotify(payload) {
+    if (!payload || payload.enabled === false) return;
+    if (payload.sound_enabled !== false) playChime();
+    if (payload.browser_notify !== false && "Notification" in window && Notification.permission === "granted") {
+      try {
+        new Notification(payload.title || "Comfy Colab Kit", {
+          body: payload.body || "",
+          icon: "/_gate/static/logo.svg",
+        });
+      } catch (_) { /* ignore */ }
+    }
+  }
+
+  // ── Dynamic GPU Queue State & Persistence ────────────────────────────────
+  function serverGpus() {
+    const s = currentStatus();
+    return (s && Array.isArray(s.gpus) && s.gpus.length) ? s.gpus : DEFAULT_GPUS;
+  }
+
+  function isHeavyProfile(pid) {
+    if (HEAVY_PROFILES.has(pid)) return true;
+    const p = currentProfiles().find((x) => x.id === pid);
+    return Boolean(p && (p.high_mem || Number(p.size_gb_default || 0) >= 20));
+  }
+
+  function buildDefaultQueueForProfile(pid) {
+    const catalog = serverGpus();
+    const prof = currentProfiles().find((x) => x.id === pid);
+    const preferred = [];
+    if (prof) {
+      if (prof.accelerator) preferred.push(String(prof.accelerator).toUpperCase());
+      if (Array.isArray(prof.fallback_accelerators)) {
+        for (const fb of prof.fallback_accelerators) {
+          const u = String(fb || "").toUpperCase();
+          if (u && !preferred.includes(u)) preferred.push(u);
+        }
+      }
+    }
+    const heavy = isHeavyProfile(pid);
+    const byId = new Map(catalog.map((g) => [g.id, g]));
+    const orderedIds = [];
+    for (const pId of preferred) {
+      if (byId.has(pId) && !orderedIds.includes(pId)) orderedIds.push(pId);
+    }
+    for (const g of catalog) {
+      if (!orderedIds.includes(g.id)) orderedIds.push(g.id);
+    }
+    return orderedIds.map((id) => {
+      const meta = byId.get(id) || { id, name: id, vram: "", eligible: true };
+      const defaultOn = id === "T4" ? !heavy : meta.eligible !== false;
+      return { id, enabled: defaultOn };
+    });
+  }
+
+  function getQueueForProfile(pid) {
+    const key = pid || "default";
+    const catalog = serverGpus();
+    let list = st.gpuQueuesByProfile[key];
+    if (!list) {
+      try {
+        const raw = localStorage.getItem(`kit.gpu_queue.${key}`);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length) list = parsed;
+        }
+      } catch (_) { /* ignore */ }
+    }
+    if (!list) {
+      list = buildDefaultQueueForProfile(key);
+    }
+    // Merge any newly discovered Google Colab GPUs from serverGpus() without losing saved order
+    const knownIds = new Set(catalog.map((g) => g.id));
+    const merged = list.filter((x) => x && knownIds.has(x.id)).map((x) => ({ id: x.id, enabled: Boolean(x.enabled) }));
+    for (const g of catalog) {
+      if (!merged.some((x) => x.id === g.id)) {
+        const insertAt = merged.findIndex((x) => x.id === "T4");
+        const item = { id: g.id, enabled: g.id === "T4" ? !isHeavyProfile(key) : g.eligible !== false };
+        if (insertAt >= 0) merged.splice(insertAt, 0, item);
+        else merged.push(item);
+      }
+    }
+    if (!merged.some((x) => x.enabled) && merged.length) {
+      merged[0].enabled = true;
+    }
+    st.gpuQueuesByProfile[key] = merged;
+    return merged;
+  }
+
+  function saveQueueForProfile(pid, queue) {
+    const key = pid || "default";
+    st.gpuQueuesByProfile[key] = queue;
+    try {
+      localStorage.setItem(`kit.gpu_queue.${key}`, JSON.stringify(queue));
+    } catch (_) { /* ignore */ }
+  }
+
+  function getEnabledAccelerators(pid) {
+    const q = getQueueForProfile(pid || currentSelectedProfileId());
+    return q.filter((x) => x.enabled).map((x) => x.id);
+  }
+
+  function isActivelyHunting() {
+    const s = currentStatus();
+    return Boolean(s && s.state === "allocating" && !s.accelerator);
+  }
+
+  async function pushHotHuntUpdate(pid) {
+    if (!isActivelyHunting()) return;
+    const accels = getEnabledAccelerators(pid);
+    if (!accels.length) return;
+    try {
+      await gateApi("/_gate/wake/queue", {
+        method: "POST",
+        body: JSON.stringify({ profile: pid, accelerators: accels }),
+      });
+    } catch (e) {
+      const errEl = $("err");
+      if (errEl) errEl.textContent = e.message;
+    }
+  }
+
+  function renderGpuQueueChecklist() {
+    const box = $("gpu-queue-list");
+    if (!box) return;
+    const s = currentStatus();
+    const pid = (isActivelyHunting() && s?.profile) ? s.profile : (currentSelectedProfileId() || s?.profile || "default");
+    const queue = getQueueForProfile(pid);
+    const catalogMap = new Map(serverGpus().map((g) => [g.id, g]));
+
+    const titleEl = $("gpu-queue-title");
+    if (titleEl) titleEl.textContent = isZh() ? "候选显卡与顺序" : "Candidate GPUs & Order";
+
+    const cuEl = $("gpu-cu-pill");
+    if (cuEl) {
+      const bal = s?.cu?.balance;
+      cuEl.textContent = bal != null ? (isZh() ? `余额 ${Number(bal).toFixed(1)} CU` : `${Number(bal).toFixed(1)} CU`) : "";
+    }
+
+    let orderRank = 0;
+    box.innerHTML = queue.map((item, idx) => {
+      const meta = catalogMap.get(item.id) || { id: item.id, name: item.id, vram: "" };
+      const rank = item.enabled ? (++orderRank) : "—";
+      return `
+        <div class="gpu-q-row ${item.enabled ? "enabled" : "disabled"}" data-gpu="${esc(item.id)}">
+          <label class="gpu-q-lbl">
+            <input type="checkbox" class="gpu-q-chk" data-idx="${idx}" ${item.enabled ? "checked" : ""}>
+            <span class="gpu-q-rank">${rank}</span>
+            <span class="gpu-q-name">${esc(meta.name || item.id)}</span>
+            ${meta.vram ? `<span class="gpu-q-vram">${esc(meta.vram)}</span>` : ""}
+          </label>
+          <div class="gpu-q-moves">
+            <button type="button" class="gpu-move-btn" data-dir="-1" data-idx="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="上移">↑</button>
+            <button type="button" class="gpu-move-btn" data-dir="1" data-idx="${idx}" ${idx === queue.length - 1 ? "disabled" : ""} aria-label="下移">↓</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    box.querySelectorAll(".gpu-q-chk").forEach((chk) => {
+      chk.onchange = () => {
+        const i = Number(chk.dataset.idx);
+        const enCount = queue.filter((x) => x.enabled).length;
+        if (queue[i].enabled && enCount <= 1) {
+          chk.checked = true;
+          return;
+        }
+        queue[i].enabled = chk.checked;
+        saveQueueForProfile(pid, queue);
+        renderGpuQueueChecklist();
+        pushHotHuntUpdate(pid);
+      };
+    });
+
+    box.querySelectorAll(".gpu-move-btn").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const i = Number(btn.dataset.idx);
+        const t = i + Number(btn.dataset.dir);
+        if (t < 0 || t >= queue.length) return;
+        const tmp = queue[i];
+        queue[i] = queue[t];
+        queue[t] = tmp;
+        saveQueueForProfile(pid, queue);
+        renderGpuQueueChecklist();
+        pushHotHuntUpdate(pid);
+      };
+    });
+  }
+
+  // ── Hunt Status Bar & Hunt History Rendering ─────────────────────────────
+  function fmtWaitClock(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
+
+  function fmtTimeOfDay(tsSec) {
+    if (!tsSec) return "";
+    const d = new Date(tsSec * 1000);
+    return d.toTimeString().slice(0, 8);
+  }
+
+  function huntStateBadge(state) {
+    if (isZh()) {
+      return {
+        trying: "申请中",
+        full: "无空闲",
+        timeout: "请求超时",
+        loop: "冷却后回队首",
+        skipped: "已跳过",
+        allocated: "已分配",
+        error: "认证或配置错误",
+      }[state] || state;
+    }
+    return {
+      trying: "Requesting",
+      full: "No capacity",
+      timeout: "Timeout",
+      loop: "Looping to head",
+      skipped: "Skipped",
+      allocated: "Allocated",
+      error: "Fatal error",
+    }[state] || state;
+  }
+
+  function renderHuntPanel(serverNow) {
+    const panel = $("hunt-panel");
+    const cardEl = $("card");
+    const gridEl = $("wake-grid");
+    if (!panel || !cardEl || !gridEl) return;
+
+    const s = currentStatus();
+    const hunt = s?.hunt || {};
+    const hist = Array.isArray(hunt.history) ? hunt.history : [];
+    const show = isActivelyHunting() || (s?.state === "failed" && hist.length > 0);
+
+    panel.hidden = !show;
+    cardEl.classList.toggle("hunting-wide", show);
+    gridEl.classList.toggle("hunting-active", show);
+    if (!show) return;
+
+    const pid = s?.profile || currentSelectedProfileId();
+    const cands = (Array.isArray(hunt.candidates) && hunt.candidates.length)
+      ? hunt.candidates
+      : getEnabledAccelerators(pid);
+    const curGpu = hunt.current_gpu || "";
+    const curIdx = cands.indexOf(curGpu);
+    const roundNo = hunt.round || 1;
+    const nowSec = serverNow || (Date.now() / 1000);
+    const waitSec = hunt.started_at ? Math.max(0, nowSec - hunt.started_at) : 0;
+
+    const statusTitle = isActivelyHunting()
+      ? (hunt.phase === "cooldown"
+          ? (isZh() ? `本轮已满 · 冷却后回到队首 (第 ${roundNo} 轮)` : `Round ${roundNo} full · cooling down`)
+          : (isZh() ? `正在抢卡 · 第 ${roundNo} 轮` : `Hunting GPU · Round ${roundNo}`))
+      : (isZh() ? "抢卡已中止" : "Hunt stopped");
+
+    const pillsHtml = cands.map((g, idx) => {
+      let cls = "hunt-step-pill";
+      let sub = "";
+      if (isActivelyHunting()) {
+        if (hunt.phase === "cooldown") {
+          cls += " done";
+          sub = isZh() ? "无空闲" : "Full";
+        } else if (curIdx >= 0 && idx < curIdx) {
+          cls += " done";
+          sub = isZh() ? "无空闲" : "Full";
+        } else if (g === curGpu) {
+          cls += " active";
+          sub = isZh() ? "申请中" : "Trying";
+        }
+      }
+      const arrow = idx < cands.length - 1 ? "→" : "↻";
+      return `
+        <span class="${cls}">
+          <b>${esc(g)}</b>
+          ${sub ? `<span>${esc(sub)}</span>` : ""}
+        </span>
+        <span class="hunt-step-arrow">${arrow}</span>
+      `;
+    }).join("");
+
+    const totalTries = hist.filter((r) => r.gpu !== "LOOP").length;
+    const rowsHtml = hist.map((r) => {
+      const isLoop = r.gpu === "LOOP";
+      const gpuTxt = isLoop ? (isZh() ? "循环" : "Loop") : r.gpu;
+      const attTxt = isLoop ? r.attempt : `(${r.attempt})`;
+      return `
+        <div class="hunt-h-row">
+          <div class="hunt-h-left">
+            <span>${esc(fmtTimeOfDay(r.ts))}</span>
+            <span>${isZh() ? `第${r.round}轮` : `R${r.round}`}</span>
+            <span class="hunt-h-gpu">${esc(gpuTxt)}</span>
+            <span>${esc(attTxt)}</span>
+          </div>
+          <span class="hunt-h-st ${esc(r.state)}">${esc(huntStateBadge(r.state))}</span>
+        </div>
+      `;
+    }).join("");
+
+    panel.innerHTML = `
+      <div class="hunt-status-card">
+        <div class="hunt-status-top">
+          <div class="hunt-status-title">
+            ${isActivelyHunting() ? '<span class="hunt-pulse"></span>' : ""}
+            <span>${esc(statusTitle)}</span>
+          </div>
+          <span class="hunt-wait-txt" id="hunt-wait-clock">${isZh() ? `已等 ${fmtWaitClock(waitSec)}` : `Waited ${fmtWaitClock(waitSec)}`}</span>
+        </div>
+        <div class="hunt-stepper">${pillsHtml}</div>
+      </div>
+      <div class="hunt-history-card">
+        <div class="hunt-history-head">
+          <b>${isZh() ? "抢卡记录" : "Hunt History"}</b>
+          <span>${isZh() ? `共 ${totalTries} 次尝试` : `${totalTries} attempts`}</span>
+        </div>
+        <div class="hunt-history-list">
+          ${rowsHtml || `<div class="ntf-empty">${isZh() ? "正在发起首次申请…" : "Starting first request…"}</div>`}
+        </div>
+      </div>
+    `;
+  }
+
+  // ── Header Mode Switch, Timer & Stop Controls ────────────────────────────
+  function setMode(nextMode) {
+    st.mode = nextMode === "pro" ? "pro" : "easy";
+    try { localStorage.setItem("kit.view_mode", st.mode); } catch (_) { /* ignore */ }
+    syncHeaderAndViewport();
+    if (st.mode === "easy") {
+      syncEasyFormFromBridge();
+      refreshEasyJobs();
+    } else {
+      const bridge = getBridge();
+      if (bridge) bridge.setProGraphMode();
+    }
+  }
+
+  function syncHeaderAndViewport() {
+    const s = currentStatus();
+    const isReady = Boolean(s && s.state === "ready");
+    const modeSeg = $("mode-seg");
+    const btnEasy = $("mode-easy-btn");
+    const btnPro = $("mode-pro-btn");
+    const studioEl = $("easy-studio");
+    const frame = $("comfy-frame");
+    const hdrStop = $("hdr-stop-btn");
+    const hdrExt = $("hdr-ext-btn");
+    const notifyBtnLbl = $("notify-btn-lbl");
+
+    if (notifyBtnLbl) notifyBtnLbl.textContent = isZh() ? "通知" : "Alerts";
+    if (btnEasy) {
+      btnEasy.textContent = isZh() ? "常规" : "Easy";
+      btnEasy.classList.toggle("active", st.mode === "easy");
+    }
+    if (btnPro) {
+      btnPro.textContent = isZh() ? "高级" : "Pro";
+      btnPro.classList.toggle("active", st.mode === "pro");
+    }
+    if (modeSeg) modeSeg.hidden = !isReady;
+
+    if (hdrExt) {
+      const showExt = Boolean(isReady && s.warn && s.can_extend && s.you?.owner);
+      hdrExt.hidden = !showExt;
+    }
+
+    if (hdrStop) {
+      const active = Boolean(s && s.state !== "sleeping" && s.state !== "stopping");
+      hdrStop.hidden = !active;
+      if (active) {
+        const canStop = s.can_stop !== false;
+        hdrStop.disabled = !canStop;
+        hdrStop.title = canStop ? (isZh() ? "关机并释放 GPU" : "Stop & release GPU") : (isZh() ? "仅开机者或管理员可关机" : "Only initiator/owner can stop");
+      }
+    }
+
+    // Format header GPU + remaining minutes
+    const hGpu = $("h-gpu");
+    if (hGpu && isReady) {
+      const compactMobile = window.innerWidth <= 640;
+      const parts = [];
+      if (s.accelerator) parts.push(s.accelerator);
+      if (!compactMobile && s.cu && s.cu.per_hour != null) {
+        parts.push(`${Number(s.cu.per_hour).toFixed(2).replace(/\.?0+$/, "")} CU/h`);
+      }
+      if (s.remaining_s != null) {
+        const mins = Math.max(0, Math.floor(s.remaining_s / 60));
+        parts.push(compactMobile ? `${mins}m` : (isZh() ? `剩余 ${mins}m` : `${mins}m left`));
+      }
+      if (parts.length) {
+        hGpu.textContent = parts.join(" · ");
+        hGpu.style.display = "inline-flex";
+      }
+    }
+
+    if (isReady) {
+      if (frame) {
+        frame.classList.add("frame-mounted");
+        frame.classList.toggle("frame-visible", st.mode === "pro");
+        frame.classList.toggle("frame-hidden", st.mode === "easy");
+      }
+      if (studioEl) {
+        studioEl.hidden = st.mode !== "easy";
+      }
+    } else {
+      if (frame) {
+        frame.classList.remove("frame-mounted", "frame-visible", "frame-hidden");
+      }
+      if (studioEl) {
+        studioEl.hidden = true;
+      }
+    }
+  }
+
+  // ── Easy Mode: Bridge & Workflow Form ────────────────────────────────────
+  function getBridge() {
+    const frame = $("comfy-frame");
+    try {
+      return frame?.contentWindow?.__kitBridge || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function activeProfileObj() {
+    const s = currentStatus();
+    const pid = s?.profile || currentSelectedProfileId();
+    return currentProfiles().find((p) => p.id === pid) || currentProfiles()[0] || null;
+  }
+
+  function fallbackInputsFromProfile(wf) {
+    const raw = Array.isArray(wf?.app_inputs) ? wf.app_inputs : [];
+    return raw.map((spec) => {
+      const [nodeId, widgetName, customLbl] = spec;
+      let kind = "text";
+      if (widgetName === "image") kind = "image";
+      else if (widgetName === "file") kind = "video";
+      else if (widgetName === "switch" || /增强|enhancer/i.test(customLbl || "")) kind = "boolean";
+      else if (["width", "height", "megapixels", "denoise", "steps", "length", "batch_size", "strength"].includes(widgetName)) kind = "number";
+      else if (widgetName === "seed" || widgetName === "noise_seed") kind = "seed";
+      else if (["prompt", "text", "replace", "value"].includes(widgetName)) kind = "multiline";
+      const label = String(customLbl || widgetName)
+        .replace(/^正向提示词\s*(\([^)]*\))?$/i, "提示词")
+        .replace(/^负面提示词\s*(\([^)]*\))?$/i, "反向提示词");
+      return {
+        nodeId,
+        widgetName,
+        label,
+        kind,
+        value: kind === "boolean" ? true : (kind === "number" ? 1024 : ""),
+        options: {},
+      };
+    });
+  }
+
+  function renderWorkflowTabs() {
+    const tabsEl = $("easy-wf-tabs");
+    if (!tabsEl) return;
+    const prof = activeProfileObj();
+    if (!prof || !Array.isArray(prof.workflows)) {
+      tabsEl.innerHTML = "";
+      return;
+    }
+    const onDemand = new Set(currentStatus()?.models?.on_demand || []);
+    const wfs = prof.workflows.filter((w) => !w.optional || !onDemand.has(w.id));
+    if (!st.activeWorkflowId || !wfs.some((w) => w.id === st.activeWorkflowId)) {
+      st.activeWorkflowId = (wfs[0] && wfs[0].id) || "";
+    }
+    tabsEl.innerHTML = wfs.map((w) => {
+      const shortTitle = String(w.title || w.id).split("（")[0].split("(")[0].trim();
+      const needFetch = onDemand.has(w.id);
+      return `<button type="button" class="easy-wf-tab ${w.id === st.activeWorkflowId ? "active" : ""}" data-wf="${esc(w.id)}" title="${esc(w.title || w.id)}">${esc(shortTitle)}${needFetch ? " ⬇" : ""}</button>`;
+    }).join("");
+
+    tabsEl.querySelectorAll(".easy-wf-tab").forEach((btn) => {
+      btn.onclick = () => selectEasyWorkflow(btn.dataset.wf);
+    });
+
+    const mobWf = $("easy-mobile-wf");
+    if (mobWf) {
+      const curWf = wfs.find((w) => w.id === st.activeWorkflowId);
+      mobWf.textContent = curWf ? (curWf.title || curWf.id) : "";
+    }
+  }
+
+  async function selectEasyWorkflow(wfId, pendingUpload = null) {
+    if (!wfId) return;
+    st.activeWorkflowId = wfId;
+    if (pendingUpload) st.pendingRefUpload = pendingUpload;
+    renderWorkflowTabs();
+
+    const s = currentStatus();
+    const onDemand = s?.models?.on_demand || [];
+    if (onDemand.includes(wfId)) {
+      try {
+        await gateApi("/_gate/fetch", { method: "POST", body: JSON.stringify({ workflows: [wfId] }) });
+      } catch (e) {
+        alert(e.message);
+      }
+    }
+
+    const bridge = getBridge();
+    if (bridge && bridge.isReady()) {
+      try {
+        await bridge.loadWorkflow(wfId);
+      } catch (e) {
+        console.warn("[studio] loadWorkflow:", e);
+      }
+    }
+    syncEasyFormFromBridge();
+  }
+
+  function syncEasyFormFromBridge() {
+    renderWorkflowTabs();
+    const prof = activeProfileObj();
+    const wf = prof?.workflows?.find((w) => w.id === st.activeWorkflowId) || prof?.workflows?.[0];
+    if (!wf) return;
+
+    const bridge = getBridge();
+    if (bridge && bridge.isReady()) {
+      const bridgeWf = bridge.getActiveWorkflowId();
+      if (bridgeWf && bridgeWf !== wf.id) {
+        bridge.loadWorkflow(wf.id).then(() => syncEasyFormFromBridge()).catch(() => {});
+        return;
+      }
+      const liveInputs = bridge.readPromotedInputs(wf.app_inputs);
+      st.widgets = liveInputs.length ? liveInputs : fallbackInputsFromProfile(wf);
+    } else {
+      st.widgets = fallbackInputsFromProfile(wf);
+    }
+
+    // Apply pending reference image (e.g. from clicking "用作参考图" on a T2I output!)
+    if (st.pendingRefUpload) {
+      const firstMedia = st.widgets.find((w) => w.kind === "image" || w.kind === "video");
+      if (firstMedia) {
+        const { uploadedName, previewUrl } = st.pendingRefUpload;
+        st.pendingRefUpload = null;
+        firstMedia.value = uploadedName;
+        st.uploadedThumbs[`${firstMedia.nodeId}:${firstMedia.widgetName}`] = previewUrl;
+        if (bridge && bridge.isReady()) {
+          bridge.writeWidgetValue(firstMedia.nodeId, firstMedia.widgetName, uploadedName);
+        }
+      }
+    }
+
+    renderEasyControls();
+  }
+
+  function setWidgetVal(w, val, rerender = false) {
+    w.value = val;
+    const bridge = getBridge();
+    if (bridge && bridge.isReady()) {
+      bridge.writeWidgetValue(w.nodeId, w.widgetName, val);
+    }
+    const mobInput = $("easy-mobile-prompt");
+    if (mobInput && isPrimaryPromptWidget(w)) {
+      mobInput.value = String(val || "");
+    }
+    if (rerender) renderEasyControls();
+  }
+
+  function isEnhancerWidget(w) {
+    return w.kind === "boolean" && (/增强|enhancer|pe\b/i.test(w.label) || w.requestedName === "switch");
+  }
+
+  function isPrimaryPromptWidget(w) {
+    return w.kind === "multiline" && !/反向|负面|negative/i.test(w.label);
+  }
+
+  async function uploadFileToComfy(file) {
+    const fd = new FormData();
+    fd.append("image", file, file.name);
+    fd.append("overwrite", "true");
+    const r = await fetch("/upload/image", { method: "POST", body: fd });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.message || j.error || `上传失败 (${r.status})`);
+    return j.name || file.name;
+  }
+
+  function renderEasyControls() {
+    const formEl = $("easy-form-scroll");
+    if (!formEl) return;
+
+    const mediaWidgets = st.widgets.filter((w) => w.kind === "image" || w.kind === "video");
+    const enhancerWidget = st.widgets.find(isEnhancerWidget) || null;
+    const mainPrompt = st.widgets.find(isPrimaryPromptWidget) || null;
+    const otherWidgets = st.widgets.filter(
+      (w) => w !== enhancerWidget && w !== mainPrompt && w.kind !== "image" && w.kind !== "video"
+    );
+
+    const htmlParts = [];
+
+    // 1. Reference Image / Video Slots (ONLY when workflow actually declares image/video inputs!)
+    if (mediaWidgets.length > 0) {
+      const cards = mediaWidgets.map((mw, idx) => {
+        const key = `${mw.nodeId}:${mw.widgetName}`;
+        const curName = String(mw.value || "");
+        const thumbUrl = st.uploadedThumbs[key] || (curName ? `/view?filename=${encodeURIComponent(curName)}&type=input` : "");
+        const hasVal = Boolean(curName);
+        const slotLbl = mediaWidgets.length > 1 ? `${isZh() ? "参考图" : "Ref"} ${idx + 1}` : (mw.label || (isZh() ? "参考图" : "Reference"));
+        return `
+          <div class="easy-ref-card ${hasVal ? "filled" : ""}" data-ref-idx="${idx}">
+            ${thumbUrl
+              ? `<img class="easy-ref-thumb" src="${esc(thumbUrl)}" alt="" onerror="this.style.display='none'">`
+              : `<div class="easy-ref-thumb">+</div>`}
+            <div class="easy-ref-meta">
+              <div class="easy-ref-name">${esc(hasVal ? curName : slotLbl)}</div>
+              <div class="easy-ref-act">${isZh() ? (hasVal ? "点击更换" : "点击上传") : (hasVal ? "Change" : "Upload")}</div>
+            </div>
+            <input type="file" accept="${mw.kind === "video" ? "video/*,image/*" : "image/*"}" hidden data-ref-file="${idx}">
+          </div>
+        `;
+      }).join("");
+      htmlParts.push(`
+        <div class="easy-field">
+          <div class="easy-field-head"><span class="easy-lbl">${isZh() ? (mediaWidgets[0].kind === "video" ? "参考媒体" : "参考图") : "Reference"}</span></div>
+          <div class="easy-ref-grid">${cards}</div>
+        </div>
+      `);
+    }
+
+    // 2. Main Prompt ("提示词") + Optional Prompt Enhancer Switch
+    if (mainPrompt) {
+      const enhHtml = enhancerWidget ? `
+        <button type="button" class="easy-switch-btn" id="easy-enh-btn" role="switch" aria-checked="${Boolean(enhancerWidget.value)}">
+          <span>${isZh() ? "提示词增强" : "Prompt Enhancer"}</span>
+          <span class="easy-switch-track ${enhancerWidget.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
+        </button>
+      ` : "";
+      htmlParts.push(`
+        <div class="easy-field">
+          <div class="easy-field-head">
+            <label class="easy-lbl" for="easy-main-prompt">${esc(mainPrompt.label || "提示词")}</label>
+            ${enhHtml}
+          </div>
+          <textarea id="easy-main-prompt" class="easy-textarea" rows="4" placeholder="${isZh() ? "输入画面描述…" : "Describe what to generate…"}">${esc(mainPrompt.value ?? "")}</textarea>
+        </div>
+      `);
+    } else if (enhancerWidget) {
+      htmlParts.push(`
+        <div class="easy-field">
+          <div class="easy-field-head">
+            <span class="easy-lbl">${isZh() ? "提示词增强" : "Prompt Enhancer"}</span>
+            <button type="button" class="easy-switch-btn" id="easy-enh-btn" role="switch" aria-checked="${Boolean(enhancerWidget.value)}">
+              <span class="easy-switch-track ${enhancerWidget.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
+            </button>
+          </div>
+        </div>
+      `);
+    }
+
+    // 3. Remaining Controls (group width & height side-by-side cleanly)
+    const widthW = otherWidgets.find((w) => w.requestedName === "width" || w.widgetName === "width");
+    const heightW = otherWidgets.find((w) => w.requestedName === "height" || w.widgetName === "height");
+    const pairedSet = (widthW && heightW) ? new Set([widthW, heightW]) : new Set();
+    let pairRendered = false;
+
+    for (const w of otherWidgets) {
+      if (pairedSet.has(w)) {
+        if (pairRendered) continue;
+        pairRendered = true;
+        htmlParts.push(`
+          <div class="easy-num-pair">
+            <div class="easy-field">
+              <label class="easy-lbl">${esc(widthW.label || "宽度")}</label>
+              <input type="number" class="easy-input" data-wkey="${widthW.nodeId}:${esc(widthW.widgetName)}" value="${esc(widthW.value ?? 1024)}" step="${widthW.options.step || 16}" min="${widthW.options.min ?? 64}" max="${widthW.options.max ?? 8192}">
+            </div>
+            <div class="easy-field">
+              <label class="easy-lbl">${esc(heightW.label || "高度")}</label>
+              <input type="number" class="easy-input" data-wkey="${heightW.nodeId}:${esc(heightW.widgetName)}" value="${esc(heightW.value ?? 1024)}" step="${heightW.options.step || 16}" min="${heightW.options.min ?? 64}" max="${heightW.options.max ?? 8192}">
+            </div>
+          </div>
+        `);
+        continue;
+      }
+
+      const wkey = `${w.nodeId}:${w.widgetName}`;
+      if (w.kind === "boolean") {
+        htmlParts.push(`
+          <div class="easy-field">
+            <div class="easy-field-head">
+              <span class="easy-lbl">${esc(w.label)}</span>
+              <button type="button" class="easy-switch-btn" data-bool-key="${esc(wkey)}" role="switch" aria-checked="${Boolean(w.value)}">
+                <span class="easy-switch-track ${w.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
+              </button>
+            </div>
+          </div>
+        `);
+      } else if (w.kind === "combo" && Array.isArray(w.options.values)) {
+        const vals = w.options.values;
+        const shortPills = vals.length <= 7 && vals.every((v) => String(v).length <= 16);
+        if (shortPills) {
+          const pills = vals.map((v) => {
+            const disp = String(v).replace(/\s*\([^)]*\)\s*$/, "");
+            return `<button type="button" class="easy-choice-pill ${String(w.value) === String(v) ? "active" : ""}" data-combo-key="${esc(wkey)}" data-val="${esc(v)}">${esc(disp)}</button>`;
+          }).join("");
+          htmlParts.push(`
+            <div class="easy-field">
+              <span class="easy-lbl">${esc(w.label)}</span>
+              <div class="easy-pill-choices">${pills}</div>
+            </div>
+          `);
+        } else {
+          const opts = vals.map((v) => `<option value="${esc(v)}" ${String(w.value) === String(v) ? "selected" : ""}>${esc(v)}</option>`).join("");
+          htmlParts.push(`
+            <div class="easy-field">
+              <label class="easy-lbl">${esc(w.label)}</label>
+              <select class="easy-select" data-select-key="${esc(wkey)}">${opts}</select>
+            </div>
+          `);
+        }
+      } else if (w.kind === "seed") {
+        const locked = Boolean(st.seedLocked[wkey]);
+        htmlParts.push(`
+          <div class="easy-field">
+            <div class="easy-field-head">
+              <label class="easy-lbl">${esc(w.label || "随机种子")}</label>
+              <label class="ntf-chk-lbl" style="font-size:12px">
+                <input type="checkbox" data-seed-lock="${esc(wkey)}" ${locked ? "" : "checked"}>
+                <span>${isZh() ? "每次随机" : "Randomize"}</span>
+              </label>
+            </div>
+            <input type="number" class="easy-input" data-wkey="${esc(wkey)}" value="${esc(w.value ?? 1)}" ${locked ? "" : "disabled"}>
+          </div>
+        `);
+      } else if (w.kind === "number") {
+        const isFloat = !Number.isInteger(Number(w.value)) || ["denoise", "cfg", "megapixels", "strength"].includes(w.requestedName);
+        htmlParts.push(`
+          <div class="easy-field">
+            <label class="easy-lbl">${esc(w.label)}</label>
+            <input type="number" class="easy-input" data-wkey="${esc(wkey)}" value="${esc(w.value ?? 0)}" step="${w.options.step || (isFloat ? 0.05 : 1)}" ${w.options.min != null ? `min="${w.options.min}"` : ""} ${w.options.max != null ? `max="${w.options.max}"` : ""}>
+          </div>
+        `);
+      } else if (w.kind === "multiline") {
+        htmlParts.push(`
+          <div class="easy-field">
+            <label class="easy-lbl">${esc(w.label)}</label>
+            <textarea class="easy-textarea" rows="2" data-text-key="${esc(wkey)}">${esc(w.value ?? "")}</textarea>
+          </div>
+        `);
+      } else {
+        htmlParts.push(`
+          <div class="easy-field">
+            <label class="easy-lbl">${esc(w.label)}</label>
+            <input type="text" class="easy-input" data-text-key="${esc(wkey)}" value="${esc(w.value ?? "")}">
+          </div>
+        `);
+      }
+    }
+
+    formEl.innerHTML = htmlParts.join("");
+
+    // Bind events
+    const findByKey = (k) => st.widgets.find((w) => `${w.nodeId}:${w.widgetName}` === k);
+
+    const mainTa = $("easy-main-prompt");
+    if (mainTa && mainPrompt) {
+      mainTa.oninput = () => setWidgetVal(mainPrompt, mainTa.value, false);
+    }
+
+    const enhBtn = $("easy-enh-btn");
+    if (enhBtn && enhancerWidget) {
+      enhBtn.onclick = () => {
+        setWidgetVal(enhancerWidget, !enhancerWidget.value, true);
+        syncMobileQuickBar();
+      };
+    }
+
+    formEl.querySelectorAll("[data-ref-idx]").forEach((card) => {
+      const idx = Number(card.dataset.refIdx);
+      const fileInp = card.querySelector(`[data-ref-file="${idx}"]`);
+      const mw = mediaWidgets[idx];
+      if (!fileInp || !mw) return;
+      card.onclick = (e) => {
+        if (e.target !== fileInp) fileInp.click();
+      };
+      fileInp.onchange = async () => {
+        const f = fileInp.files && fileInp.files[0];
+        if (!f) return;
+        const localUrl = URL.createObjectURL(f);
+        try {
+          const uploadedName = await uploadFileToComfy(f);
+          st.uploadedThumbs[`${mw.nodeId}:${mw.widgetName}`] = localUrl;
+          setWidgetVal(mw, uploadedName, true);
+        } catch (err) {
+          alert(err.message);
+        }
+      };
+    });
+
+    formEl.querySelectorAll("[data-bool-key]").forEach((btn) => {
+      btn.onclick = () => {
+        const w = findByKey(btn.dataset.boolKey);
+        if (w) setWidgetVal(w, !w.value, true);
+      };
+    });
+
+    formEl.querySelectorAll("[data-combo-key]").forEach((pill) => {
+      pill.onclick = () => {
+        const w = findByKey(pill.dataset.comboKey);
+        if (w) setWidgetVal(w, pill.dataset.val, true);
+      };
+    });
+
+    formEl.querySelectorAll("[data-select-key]").forEach((sel) => {
+      sel.onchange = () => {
+        const w = findByKey(sel.dataset.selectKey);
+        if (w) setWidgetVal(w, sel.value, false);
+      };
+    });
+
+    formEl.querySelectorAll("[data-seed-lock]").forEach((chk) => {
+      chk.onchange = () => {
+        st.seedLocked[chk.dataset.seedLock] = !chk.checked;
+        renderEasyControls();
+      };
+    });
+
+    formEl.querySelectorAll("[data-wkey]").forEach((inp) => {
+      inp.onchange = () => {
+        const w = findByKey(inp.dataset.wkey);
+        if (!w) return;
+        const n = Number(inp.value);
+        if (!Number.isNaN(n)) setWidgetVal(w, n, false);
+      };
+    });
+
+    formEl.querySelectorAll("[data-text-key]").forEach((inp) => {
+      inp.oninput = () => {
+        const w = findByKey(inp.dataset.textKey);
+        if (w) setWidgetVal(w, inp.value, false);
+      };
+    });
+
+    syncMobileQuickBar();
+  }
+
+  function syncMobileQuickBar() {
+    const mainPrompt = st.widgets.find(isPrimaryPromptWidget);
+    const enhancerWidget = st.widgets.find(isEnhancerWidget);
+    const mobInput = $("easy-mobile-prompt");
+    if (mobInput) {
+      mobInput.value = mainPrompt ? String(mainPrompt.value ?? "") : "";
+      mobInput.placeholder = isZh() ? "点击编辑提示词与参数…" : "Tap to edit prompt & params…";
+    }
+    const mobEnhWrap = $("easy-mobile-enh-wrap");
+    if (mobEnhWrap) {
+      if (enhancerWidget) {
+        mobEnhWrap.innerHTML = `
+          <button type="button" class="easy-switch-btn" id="easy-mob-enh-btn">
+            <span>${isZh() ? "提示词增强" : "Enhancer"}</span>
+            <span class="easy-switch-track ${enhancerWidget.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
+          </button>
+        `;
+        const b = $("easy-mob-enh-btn");
+        if (b) {
+          b.onclick = () => {
+            setWidgetVal(enhancerWidget, !enhancerWidget.value, true);
+          };
+        }
+      } else {
+        mobEnhWrap.innerHTML = "";
+      }
+    }
+  }
+
+  async function runEasyGeneration() {
+    if (st.submitting) return;
+    const bridge = getBridge();
+    if (!bridge || !bridge.isReady()) {
+      alert(isZh() ? "ComfyUI 引擎正在完成初始化，请稍候 1~2 秒再试" : "ComfyUI engine is still initializing, please retry in a moment.");
+      return;
+    }
+    st.submitting = true;
+    const runBtn = $("easy-run-btn");
+    const mobRun = $("easy-mobile-run");
+    if (runBtn) { runBtn.disabled = true; runBtn.textContent = isZh() ? "提交中…" : "Queueing…"; }
+    if (mobRun) { mobRun.disabled = true; mobRun.textContent = "…"; }
+    try {
+      const seedTargets = st.widgets
+        .filter((w) => w.kind === "seed" && !st.seedLocked[`${w.nodeId}:${w.widgetName}`])
+        .map((w) => ({ nodeId: w.nodeId, widgetName: w.widgetName }));
+      const res = await bridge.compileAndSubmit({ randomizeSeeds: seedTargets.length > 0, seedTargets });
+      st.mobileDrawerOpen = false;
+      const studioEl = $("easy-studio");
+      if (studioEl) studioEl.classList.remove("drawer-open");
+      if (res?.prompt_id) st.selectedJobId = res.prompt_id;
+      await refreshEasyJobs();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      st.submitting = false;
+      if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
+      if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "运行" : "Run"; }
+    }
+  }
+
+  // ── Easy Mode: Hero Preview Stage + Horizontal Output History Filmstrip ──
+  async function refreshEasyJobs() {
+    try {
+      const res = await gateApi("/_gate/jobs?limit=40");
+      st.jobs = Array.isArray(res.jobs) ? res.jobs : [];
+      renderStageAndFilmstrip();
+    } catch (_) { /* transient */ }
+  }
+
+  function isVideoMimeOrName(mime, fname) {
+    return /^video\//i.test(mime || "") || /\.(mp4|webm|mov|mkv)$/i.test(fname || "");
+  }
+
+  async function useCurrentOutputAsReference(asset) {
+    if (!asset || !asset.id) return;
+    try {
+      const resp = await fetch(`/_gate/archive/assets/${encodeURIComponent(asset.id)}`);
+      if (!resp.ok) throw new Error(`读取图像失败 (${resp.status})`);
+      const blob = await resp.blob();
+      const fname = asset.filename || `ref_${asset.id}.png`;
+      const file = new File([blob], fname, { type: asset.mime || blob.type || "image/png" });
+      const uploadedName = await uploadFileToComfy(file);
+      const previewUrl = `/_gate/archive/assets/${encodeURIComponent(asset.id)}`;
+
+      // Check if current workflow accepts a reference image; if not (e.g. pure T2I), switch to matching Edit/I2V workflow!
+      const hasMediaSlot = st.widgets.some((w) => w.kind === "image" || w.kind === "video");
+      if (hasMediaSlot) {
+        const mw = st.widgets.find((w) => w.kind === "image" || w.kind === "video");
+        st.uploadedThumbs[`${mw.nodeId}:${mw.widgetName}`] = previewUrl;
+        setWidgetVal(mw, uploadedName, true);
+      } else {
+        const prof = activeProfileObj();
+        const editWf = (prof?.workflows || []).find((w) =>
+          Array.isArray(w.app_inputs) && w.app_inputs.some((inp) => inp[1] === "image" || inp[1] === "file")
+        );
+        if (editWf) {
+          await selectEasyWorkflow(editWf.id, { uploadedName, previewUrl });
+        } else {
+          alert(isZh() ? "当前预设没有支持参考图的工作流" : "This profile has no reference-image workflow.");
+          return;
+        }
+      }
+      if (window.innerWidth <= 860) {
+        st.mobileDrawerOpen = true;
+        $("easy-studio")?.classList.add("drawer-open");
+      }
+    } catch (err) {
+      alert(err.message);
+    }
+  }
+
+  function renderStageAndFilmstrip() {
+    const heroEl = $("easy-hero-viewport");
+    const stripEl = $("easy-filmstrip");
+    const fnameEl = $("easy-stage-fname");
+    const metaEl = $("easy-stage-meta");
+    const actsEl = $("easy-stage-actions");
+    if (!heroEl || !stripEl) return;
+
+    const activeJobs = st.jobs.filter((j) => ["running", "archiving", "queued"].includes(j.status));
+    const completedJobs = st.jobs.filter((j) => j.status === "completed" && Array.isArray(j.outputs) && j.outputs.length > 0);
+    const allDisplay = [...activeJobs, ...completedJobs];
+
+    if (!st.selectedJobId || !allDisplay.some((j) => j.id === st.selectedJobId)) {
+      const preferred = completedJobs[0] || activeJobs[0] || null;
+      st.selectedJobId = preferred ? preferred.id : "";
+      st.selectedOutIdx = 0;
+    }
+
+    const curJob = allDisplay.find((j) => j.id === st.selectedJobId) || null;
+
+    // Render Filmstrip
+    const filmParts = [];
+    activeJobs.forEach((aj) => {
+      const pct = (aj.status === "running" && st.liveProgress && st.liveProgress.max > 0)
+        ? `${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%`
+        : (aj.status === "queued" ? (isZh() ? "排队" : "Q") : "…");
+      filmParts.push(`
+        <button type="button" class="easy-thumb-btn ${curJob?.id === aj.id ? "active" : ""}" data-job-id="${esc(aj.id)}" data-out-idx="0" title="${esc(aj.prompt_text || aj.id)}">
+          <div class="easy-thumb-running"><span>${esc(pct)}</span></div>
+        </button>
+      `);
+    });
+    if (activeJobs.length > 0 && completedJobs.length > 0) {
+      filmParts.push('<div class="easy-film-divider"></div>');
+    }
+    completedJobs.forEach((cj) => {
+      const outs = cj.outputs || [];
+      const out0 = outs[0];
+      if (!out0) return;
+      const isVid = isVideoMimeOrName(out0.mime, out0.filename);
+      const thumbSrc = out0.has_thumb ? `/_gate/archive/thumbs/${encodeURIComponent(out0.id)}` : `/_gate/archive/assets/${encodeURIComponent(out0.id)}`;
+      const isSel = curJob?.id === cj.id;
+      filmParts.push(`
+        <button type="button" class="easy-thumb-btn ${isSel ? "active" : ""}" data-job-id="${esc(cj.id)}" data-out-idx="0" title="${esc(out0.filename || "")}">
+          ${isVid && !out0.has_thumb
+            ? `<video src="${esc(thumbSrc)}" muted preload="metadata"></video>`
+            : `<img src="${esc(thumbSrc)}" alt="" loading="lazy">`}
+          ${isVid ? '<span class="easy-thumb-tag">▶</span>' : (outs.length > 1 ? `<span class="easy-thumb-tag">×${outs.length}</span>` : "")}
+        </button>
+      `);
+    });
+    stripEl.innerHTML = filmParts.join("");
+    stripEl.querySelectorAll(".easy-thumb-btn").forEach((b) => {
+      b.onclick = () => {
+        st.selectedJobId = b.dataset.jobId;
+        st.selectedOutIdx = Number(b.dataset.outIdx || 0);
+        renderStageAndFilmstrip();
+      };
+    });
+
+    // Render Hero Stage
+    if (!curJob) {
+      if (fnameEl) fnameEl.textContent = isZh() ? "准备就绪" : "Ready";
+      if (metaEl) metaEl.textContent = "";
+      if (actsEl) actsEl.innerHTML = "";
+      heroEl.innerHTML = `<div class="easy-hero-empty"><span>${isZh() ? "在左侧输入提示词并点击「运行」，生成结果与历史缩略图将显示在这里" : "Enter a prompt and click Run to see outputs here."}</span></div>`;
+      return;
+    }
+
+    if (["running", "archiving", "queued"].includes(curJob.status)) {
+      const pTxt = (st.liveProgress && st.liveProgress.max > 0)
+        ? (isZh() ? `正在生成 · 第 ${st.liveProgress.value} / ${st.liveProgress.max} 步 (${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%)` : `Step ${st.liveProgress.value}/${st.liveProgress.max}`)
+        : (curJob.status === "queued" ? (isZh() ? "正在排队等待执行…" : "Queued…") : (isZh() ? "正在生成并归档结果…" : "Generating…"));
+      if (fnameEl) fnameEl.textContent = pTxt;
+      if (metaEl) metaEl.textContent = curJob.accelerator || "";
+      if (actsEl) {
+        actsEl.innerHTML = `<button type="button" class="arch-btn" id="easy-cancel-job-btn" style="color:var(--bad);border-color:rgba(255,107,74,.4)">${isZh() ? "取消" : "Cancel"}</button>`;
+        const cb = $("easy-cancel-job-btn");
+        if (cb) {
+          cb.onclick = async () => {
+            try {
+              await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/cancel`, { method: "POST" });
+              await refreshEasyJobs();
+            } catch (e) { alert(e.message); }
+          };
+        }
+      }
+      heroEl.innerHTML = `<div class="easy-hero-empty"><span class="hunt-pulse"></span><span>${esc(pTxt)}</span></div>`;
+      return;
+    }
+
+    const outs = curJob.outputs || [];
+    const out = outs[Math.min(st.selectedOutIdx, outs.length - 1)] || outs[0];
+    const assetUrl = `/_gate/archive/assets/${encodeURIComponent(out.id)}`;
+    const isVid = isVideoMimeOrName(out.mime, out.filename);
+
+    if (fnameEl) fnameEl.textContent = out.filename || curJob.id;
+    if (metaEl) {
+      const mParts = [];
+      if (curJob.accelerator) mParts.push(curJob.accelerator);
+      if (curJob.elapsed_s != null) mParts.push(`${Number(curJob.elapsed_s).toFixed(1)}s`);
+      metaEl.textContent = mParts.join(" · ");
+    }
+
+    if (actsEl) {
+      actsEl.innerHTML = `
+        ${!isVid ? `<button type="button" class="arch-btn" id="easy-use-ref-btn">${isZh() ? "用作参考图" : "Use as Ref"}</button>` : ""}
+        <button type="button" class="arch-btn" id="easy-open-lb-btn">${isZh() ? "详情" : "Details"}</button>
+        <a class="arch-btn primary" href="${esc(assetUrl)}?download=1" download="${esc(out.filename || "output")}">${isZh() ? "下载" : "Download"}</a>
+      `;
+      const refBtn = $("easy-use-ref-btn");
+      if (refBtn) refBtn.onclick = () => useCurrentOutputAsReference(out);
+      const lbBtn = $("easy-open-lb-btn");
+      if (lbBtn) lbBtn.onclick = () => {
+        if (typeof window.openLightbox === "function") window.openLightbox(curJob.id, curJob);
+      };
+    }
+
+    const liveBanner = activeJobs.length > 0
+      ? `<div class="easy-live-overlay"><span class="hunt-pulse"></span><span>${
+          st.liveProgress && st.liveProgress.max > 0
+            ? (isZh() ? `后台生成中 ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%` : `Running ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%`)
+            : (isZh() ? `队列中有 ${activeJobs.length} 个任务` : `${activeJobs.length} active`)
+        }</span></div>`
+      : "";
+
+    heroEl.innerHTML = (isVid
+      ? `<video src="${esc(assetUrl)}" controls playsinline loop></video>`
+      : `<img src="${esc(assetUrl)}" alt="${esc(out.filename || "")}">`) + liveBanner;
+  }
+
+  // ── 10-Provider Notification Settings Modal ──────────────────────────────
+  async function loadNotificationSettings() {
+    try {
+      const res = await gateApi("/_gate/notifications/settings");
+      st.providers = Array.isArray(res.providers) ? res.providers : [];
+      st.notifyPrefs = Object.assign({}, st.notifyPrefs, res.prefs || {});
+      st.channels = Array.isArray(res.channels) ? res.channels : [];
+      st.canManageNotify = res.can_manage !== false;
+      st.notifyLoaded = true;
+      renderNotifyModal();
+    } catch (e) {
+      setNotifyFeedback(false, e.message);
+    }
+  }
+
+  function setNotifyFeedback(ok, msg) {
+    const el = $("ntf-feedback");
+    if (!el) return;
+    if (!msg) {
+      el.className = "ntf-msg";
+      el.textContent = "";
+      return;
+    }
+    el.className = "ntf-msg " + (ok ? "ok" : "err");
+    el.textContent = msg;
+  }
+
+  function openChannelEditor(channel = null) {
+    setNotifyFeedback(true, "");
+    st.editorOpen = true;
+    if (channel) {
+      st.editingChannelId = channel.id;
+      st.editorType = channel.type;
+      st.editorName = channel.name;
+      st.editorEnabled = channel.enabled !== false;
+      st.editorConfig = JSON.parse(JSON.stringify(channel.config || {}));
+    } else {
+      st.editingChannelId = null;
+      st.editorType = (st.providers[0] && st.providers[0].type) || "bark";
+      st.editorName = "";
+      st.editorEnabled = true;
+      st.editorConfig = st.editorType === "custom-http"
+        ? { method: "POST", url: "", bodyType: "json", bodyTemplate: "", parameters: [{ key: "title", value: "{{title}}" }, { key: "body", value: "{{body}}" }], queryParams: [], headers: [] }
+        : (st.editorType === "ntfy" ? { serverUrl: "https://ntfy.sh" } : {});
+    }
+    renderNotifyModal();
+  }
+
+  function collectEditorPayload() {
+    const name = ($("ntf-ed-name")?.value || "").trim();
+    const type = $("ntf-ed-type")?.value || st.editorType;
+    const enabled = Boolean($("ntf-ed-enabled")?.checked);
+    const prov = st.providers.find((p) => p.type === type);
+    const config = {};
+
+    if (prov && prov.configMode === "custom-http") {
+      config.method = $("ntf-http-method")?.value || "POST";
+      config.url = ($("ntf-http-url")?.value || "").trim();
+      config.bodyType = $("ntf-http-bodytype")?.value || "json";
+      config.bodyTemplate = $("ntf-http-bodytpl")?.value || "";
+      for (const sec of ["parameters", "queryParams", "headers"]) {
+        const rows = [];
+        document.querySelectorAll(`[data-http-sec="${sec}"]`).forEach((row) => {
+          const k = (row.querySelector(".http-k")?.value || "").trim();
+          const v = row.querySelector(".http-v")?.value ?? "";
+          if (k) rows.push({ key: k, value: v });
+        });
+        config[sec] = rows;
+      }
+    } else if (prov) {
+      for (const f of (prov.fields || [])) {
+        const inp = document.querySelector(`[data-ntf-field="${f.key}"]`);
+        if (inp) config[f.key] = inp.value;
+      }
+    }
+    return { name, type, enabled, config };
+  }
+
+  function renderCustomHttpEditor() {
+    const cfg = st.editorConfig || {};
+    const renderPairs = (sec, title) => {
+      const list = Array.isArray(cfg[sec]) ? cfg[sec] : [];
+      const rows = list.map((p, idx) => `
+        <div class="ntf-pair-row" data-http-sec="${sec}">
+          <input type="text" class="easy-input http-k" placeholder="参数名" value="${esc(p.key || "")}">
+          <input type="text" class="easy-input http-v" placeholder="支持 {{title}} {{body}}" value="${esc(p.value ?? "")}">
+          <button type="button" class="arch-btn" data-del-pair="${sec}:${idx}">删除</button>
+        </div>
+      `).join("");
+      return `
+        <div class="easy-field">
+          <div class="easy-field-head">
+            <span class="easy-lbl">${esc(title)}</span>
+            <button type="button" class="arch-btn" data-add-pair="${sec}">+ 添加参数</button>
+          </div>
+          <div class="ntf-pairs-box">${rows}</div>
+        </div>
+      `;
+    };
+
+    return `
+      <div class="ntf-grid-2">
+        <div class="easy-field">
+          <label class="easy-lbl">请求方法</label>
+          <select id="ntf-http-method" class="easy-select">
+            ${["POST", "GET", "PUT", "PATCH"].map((m) => `<option value="${m}" ${(cfg.method || "POST") === m ? "selected" : ""}>${m}</option>`).join("")}
+          </select>
+        </div>
+        <div class="easy-field">
+          <label class="easy-lbl">正文格式</label>
+          <select id="ntf-http-bodytype" class="easy-select">
+            ${[["json", "JSON"], ["form", "Form 表单"], ["text", "纯文本"], ["none", "无正文"]].map(([v, l]) => `<option value="${v}" ${(cfg.bodyType || "json") === v ? "selected" : ""}>${l}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+      <div class="easy-field">
+        <label class="easy-lbl">请求 URL *</label>
+        <input type="url" id="ntf-http-url" class="easy-input" placeholder="https://example.com/webhook" value="${esc(cfg.url || "")}">
+      </div>
+      ${renderPairs("parameters", "请求参数")}
+      ${renderPairs("headers", "请求头 (可选)")}
+      ${renderPairs("queryParams", "URL 查询参数 (可选)")}
+      <div class="easy-field">
+        <label class="easy-lbl">自定义正文模板 (可选，留空则按上方请求参数自动生成)</label>
+        <textarea id="ntf-http-bodytpl" class="easy-textarea" rows="2" placeholder='例如 {"title":"{{title}}","content":"{{body}}"}'>${esc(cfg.bodyTemplate || "")}</textarea>
+      </div>
+    `;
+  }
+
+  function renderProviderFields(prov) {
+    if (!prov) return "";
+    if (prov.configMode === "custom-http") return renderCustomHttpEditor();
+    const cfg = st.editorConfig || {};
+    return `<div class="ntf-grid-2">` + (prov.fields || []).map((f) => {
+      const val = cfg[f.key] ?? "";
+      const reqMark = f.required ? " *" : "";
+      if (f.type === "select" || f.type === "bark-sound") {
+        const opts = [`<option value="">${esc(f.placeholder || "默认")}</option>`]
+          .concat((f.options || []).map((o) => `<option value="${esc(o.value)}" ${String(val) === String(o.value) ? "selected" : ""}>${esc(o.label)}</option>`))
+          .join("");
+        return `
+          <div class="easy-field">
+            <label class="easy-lbl">${esc(f.label + reqMark)}</label>
+            <select class="easy-select" data-ntf-field="${esc(f.key)}">${opts}</select>
+          </div>
+        `;
+      }
+      const inpType = f.type === "password" ? "password" : (f.type === "url" ? "url" : "text");
+      return `
+        <div class="easy-field">
+          <label class="easy-lbl">${esc(f.label + reqMark)}</label>
+          <input type="${inpType}" class="easy-input" data-ntf-field="${esc(f.key)}" placeholder="${esc(f.placeholder || "")}" value="${esc(val)}">
+        </div>
+      `;
+    }).join("") + `</div>`;
+  }
+
+  function renderNotifyModal() {
+    const bodyEl = $("notify-modal-body");
+    if (!bodyEl) return;
+    const p = st.notifyPrefs;
+    const curProv = st.providers.find((x) => x.type === st.editorType) || st.providers[0];
+    const provMap = new Map(st.providers.map((x) => [x.type, x.name]));
+
+    const editorHtml = st.editorOpen ? `
+      <div class="ntf-editor">
+        <div class="ntf-grid-2">
+          <div class="easy-field">
+            <label class="easy-lbl">渠道类型</label>
+            <select id="ntf-ed-type" class="easy-select">
+              ${st.providers.map((pr) => `<option value="${esc(pr.type)}" ${pr.type === st.editorType ? "selected" : ""}>${esc(pr.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="easy-field">
+            <label class="easy-lbl">渠道名称 *</label>
+            <input type="text" id="ntf-ed-name" class="easy-input" placeholder="例如：我的 iPhone" value="${esc(st.editorName)}">
+          </div>
+        </div>
+        ${curProv?.description ? `<div style="font-size:12px;color:var(--muted)">${esc(curProv.description)}</div>` : ""}
+        ${renderProviderFields(curProv)}
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:4px">
+          <label class="ntf-chk-lbl">
+            <input type="checkbox" id="ntf-ed-enabled" ${st.editorEnabled ? "checked" : ""}>
+            <span>启用此渠道</span>
+          </label>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="arch-btn" id="ntf-ed-test">测试连接</button>
+            <button type="button" class="arch-btn primary" id="ntf-ed-save">保存渠道</button>
+            <button type="button" class="arch-btn" id="ntf-ed-cancel">取消</button>
+          </div>
+        </div>
+      </div>
+    ` : "";
+
+    const rowsHtml = st.channels.length ? `
+      <div class="ntf-table-wrap">
+        <table class="ntf-table">
+          <thead>
+            <tr><th>名称</th><th>类型</th><th>状态</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            ${st.channels.map((ch) => `
+              <tr>
+                <td>
+                  <div style="font-weight:600">${esc(ch.name)}</div>
+                  ${ch.configError ? `<div style="color:var(--bad);font-size:11.5px">${esc(ch.configError)}</div>` : ""}
+                </td>
+                <td>${esc(provMap.get(ch.type) || ch.type)}</td>
+                <td>
+                  <label class="ntf-chk-lbl">
+                    <input type="checkbox" data-ch-toggle="${ch.id}" ${ch.enabled ? "checked" : ""}>
+                    <span>${ch.enabled ? "已启用" : "已停用"}</span>
+                  </label>
+                </td>
+                <td style="white-space:nowrap">
+                  <div style="display:inline-flex;gap:6px">
+                    <button type="button" class="arch-btn" data-ch-test="${ch.id}">测试</button>
+                    <button type="button" class="arch-btn" data-ch-edit="${ch.id}">编辑</button>
+                    <button type="button" class="arch-btn" style="color:var(--bad)" data-ch-del="${ch.id}">删除</button>
+                  </div>
+                </td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    ` : `<div class="ntf-empty">尚未添加手机或群机器人推送渠道，点击右上角「添加渠道」即可接入 Bark、企业微信、Server酱、Telegram 等 10 种推送。</div>`;
+
+    bodyEl.innerHTML = `
+      <div class="ntf-prefs-bar">
+        <div class="ntf-check-group">
+          <label class="ntf-chk-lbl"><input type="checkbox" data-pref="sound_enabled" ${p.sound_enabled ? "checked" : ""}><span>声音提醒</span></label>
+          <button type="button" class="arch-btn" id="ntf-test-chime-btn">试听</button>
+          <label class="ntf-chk-lbl"><input type="checkbox" data-pref="browser_notify" ${p.browser_notify ? "checked" : ""}><span>浏览器通知</span></label>
+        </div>
+        <div class="ntf-check-group">
+          <label class="ntf-chk-lbl"><input type="checkbox" data-pref="on_allocated" ${p.on_allocated ? "checked" : ""}><span>分配到 GPU</span></label>
+          <label class="ntf-chk-lbl"><input type="checkbox" data-pref="on_ready" ${p.on_ready ? "checked" : ""}><span>启动就绪</span></label>
+          <label class="ntf-chk-lbl"><input type="checkbox" data-pref="on_job_completed" ${p.on_job_completed ? "checked" : ""}><span>生成完成</span></label>
+        </div>
+      </div>
+
+      <div id="ntf-feedback" class="ntf-msg"></div>
+
+      <div class="ntf-sec-head">
+        <b style="font-size:13.5px">推送渠道</b>
+        <div style="display:flex;gap:8px">
+          ${st.channels.some((c) => c.enabled) ? '<button type="button" class="arch-btn" id="ntf-test-all-btn">全部测试</button>' : ""}
+          ${st.canManageNotify ? '<button type="button" class="arch-btn primary" id="ntf-add-btn">+ 添加渠道</button>' : ""}
+        </div>
+      </div>
+
+      ${editorHtml}
+      ${rowsHtml}
+    `;
+
+    const chimeBtn = $("ntf-test-chime-btn");
+    if (chimeBtn) chimeBtn.onclick = () => playChime();
+
+    bodyEl.querySelectorAll("[data-pref]").forEach((chk) => {
+      chk.onchange = async () => {
+        const k = chk.dataset.pref;
+        if (k === "browser_notify" && chk.checked && "Notification" in window && Notification.permission === "default") {
+          try { await Notification.requestPermission(); } catch (_) { /* ignore */ }
+        }
+        st.notifyPrefs[k] = chk.checked;
+        try {
+          await gateApi("/_gate/notifications/prefs", { method: "PUT", body: JSON.stringify({ [k]: chk.checked }) });
+        } catch (e) {
+          setNotifyFeedback(false, e.message);
+        }
+      };
+    });
+
+    const addBtn = $("ntf-add-btn");
+    if (addBtn) addBtn.onclick = () => openChannelEditor(null);
+
+    const testAllBtn = $("ntf-test-all-btn");
+    if (testAllBtn) {
+      testAllBtn.onclick = async () => {
+        testAllBtn.disabled = true;
+        try {
+          const res = await gateApi("/_gate/notifications/test", { method: "POST", body: "{}" });
+          const list = res.results || [];
+          const okCnt = list.filter((x) => x.ok).length;
+          const bad = list.find((x) => !x.ok);
+          setNotifyFeedback(!bad, bad ? `${okCnt}/${list.length} 成功；${bad.name}: ${bad.error}` : `全部 ${okCnt} 个启用渠道测试成功`);
+        } catch (e) {
+          setNotifyFeedback(false, e.message);
+        } finally {
+          testAllBtn.disabled = false;
+        }
+      };
+    }
+
+    // Editor bindings
+    const edType = $("ntf-ed-type");
+    if (edType) {
+      edType.onchange = () => {
+        st.editorName = $("ntf-ed-name")?.value || st.editorName;
+        st.editorType = edType.value;
+        st.editorConfig = st.editorType === "custom-http"
+          ? { method: "POST", url: "", bodyType: "json", bodyTemplate: "", parameters: [{ key: "title", value: "{{title}}" }, { key: "body", value: "{{body}}" }], queryParams: [], headers: [] }
+          : (st.editorType === "ntfy" ? { serverUrl: "https://ntfy.sh" } : {});
+        renderNotifyModal();
+      };
+    }
+
+    bodyEl.querySelectorAll("[data-add-pair]").forEach((btn) => {
+      btn.onclick = () => {
+        const draft = collectEditorPayload();
+        st.editorName = draft.name;
+        st.editorEnabled = draft.enabled;
+        st.editorConfig = draft.config;
+        const sec = btn.dataset.addPair;
+        st.editorConfig[sec] = [...(st.editorConfig[sec] || []), { key: "", value: "" }];
+        renderNotifyModal();
+      };
+    });
+
+    bodyEl.querySelectorAll("[data-del-pair]").forEach((btn) => {
+      btn.onclick = () => {
+        const draft = collectEditorPayload();
+        st.editorName = draft.name;
+        st.editorEnabled = draft.enabled;
+        st.editorConfig = draft.config;
+        const [sec, idxStr] = btn.dataset.delPair.split(":");
+        st.editorConfig[sec].splice(Number(idxStr), 1);
+        renderNotifyModal();
+      };
+    });
+
+    const edCancel = $("ntf-ed-cancel");
+    if (edCancel) edCancel.onclick = () => { st.editorOpen = false; renderNotifyModal(); };
+
+    const edTest = $("ntf-ed-test");
+    if (edTest) {
+      edTest.onclick = async () => {
+        const draft = collectEditorPayload();
+        edTest.disabled = true;
+        try {
+          const res = await gateApi("/_gate/notifications/test", {
+            method: "POST",
+            body: JSON.stringify({ type: draft.type, config: draft.config }),
+          });
+          setNotifyFeedback(Boolean(res.ok), res.ok ? "测试推送已成功发送，请查看接收设备" : (res.error || "测试发送失败"));
+        } catch (e) {
+          setNotifyFeedback(false, e.message);
+        } finally {
+          edTest.disabled = false;
+        }
+      };
+    }
+
+    const edSave = $("ntf-ed-save");
+    if (edSave) {
+      edSave.onclick = async () => {
+        const draft = collectEditorPayload();
+        edSave.disabled = true;
+        try {
+          if (st.editingChannelId != null) {
+            await gateApi(`/_gate/notifications/channels/${st.editingChannelId}`, {
+              method: "PUT",
+              body: JSON.stringify(draft),
+            });
+          } else {
+            await gateApi("/_gate/notifications/channels", {
+              method: "POST",
+              body: JSON.stringify(draft),
+            });
+          }
+          st.editorOpen = false;
+          await loadNotificationSettings();
+          setNotifyFeedback(true, "推送渠道已保存");
+        } catch (e) {
+          setNotifyFeedback(false, e.message);
+        } finally {
+          edSave.disabled = false;
+        }
+      };
+    }
+
+    bodyEl.querySelectorAll("[data-ch-toggle]").forEach((chk) => {
+      chk.onchange = async () => {
+        const id = Number(chk.dataset.chToggle);
+        try {
+          await gateApi(`/_gate/notifications/channels/${id}`, {
+            method: "PUT",
+            body: JSON.stringify({ enabled: chk.checked }),
+          });
+          await loadNotificationSettings();
+        } catch (e) {
+          setNotifyFeedback(false, e.message);
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll("[data-ch-edit]").forEach((btn) => {
+      btn.onclick = () => {
+        const ch = st.channels.find((c) => c.id === Number(btn.dataset.chEdit));
+        if (ch) openChannelEditor(ch);
+      };
+    });
+
+    bodyEl.querySelectorAll("[data-ch-test]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = Number(btn.dataset.chTest);
+        btn.disabled = true;
+        try {
+          const res = await gateApi(`/_gate/notifications/channels/${id}/test`, { method: "POST" });
+          setNotifyFeedback(Boolean(res.ok), res.ok ? "测试通知发送成功" : (res.error || "测试发送失败"));
+        } catch (e) {
+          setNotifyFeedback(false, e.message);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    });
+
+    bodyEl.querySelectorAll("[data-ch-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        const id = Number(btn.dataset.chDel);
+        const ch = st.channels.find((c) => c.id === id);
+        if (!confirm(`确认删除通知渠道「${ch ? ch.name : id}」吗？`)) return;
+        try {
+          await gateApi(`/_gate/notifications/channels/${id}`, { method: "DELETE" });
+          await loadNotificationSettings();
+        } catch (e) {
+          setNotifyFeedback(false, e.message);
+        }
+      };
+    });
+  }
+
+  // ── Initialization & Event Wiring ────────────────────────────────────────
+  function initStudio() {
+    const btnEasy = $("mode-easy-btn");
+    const btnPro = $("mode-pro-btn");
+    if (btnEasy) btnEasy.onclick = () => setMode("easy");
+    if (btnPro) btnPro.onclick = () => setMode("pro");
+
+    const hdrExt = $("hdr-ext-btn");
+    if (hdrExt) {
+      hdrExt.onclick = async () => {
+        try { await gateApi("/_gate/extend", { method: "POST" }); }
+        catch (e) { alert(e.message); }
+      };
+    }
+
+    const hdrStop = $("hdr-stop-btn");
+    if (hdrStop) {
+      hdrStop.onclick = async () => {
+        const s = currentStatus();
+        if (hdrStop.disabled || (s && s.can_stop === false)) return;
+        const msg = isZh() ? "确认关机并释放当前 GPU 实例吗？" : "Stop and release the GPU?";
+        if (!confirm(msg)) return;
+        try { await gateApi("/_gate/stop", { method: "POST" }); }
+        catch (e) { alert(e.message); }
+      };
+    }
+
+    const ntfBtn = $("notify-btn");
+    const ntfModal = $("notify-modal");
+    const ntfClose = $("notify-close-btn");
+    if (ntfBtn && ntfModal) {
+      ntfBtn.onclick = () => {
+        ntfModal.showModal();
+        loadNotificationSettings();
+      };
+    }
+    if (ntfClose && ntfModal) {
+      ntfClose.onclick = () => ntfModal.close();
+    }
+
+    const runBtn = $("easy-run-btn");
+    if (runBtn) runBtn.onclick = () => runEasyGeneration();
+    const mobRun = $("easy-mobile-run");
+    if (mobRun) mobRun.onclick = () => runEasyGeneration();
+
+    const openDrawer = () => {
+      st.mobileDrawerOpen = true;
+      $("easy-studio")?.classList.add("drawer-open");
+    };
+    const closeDrawer = () => {
+      st.mobileDrawerOpen = false;
+      $("easy-studio")?.classList.remove("drawer-open");
+    };
+    const mobParamBtn = $("easy-mobile-param-btn");
+    if (mobParamBtn) mobParamBtn.onclick = openDrawer;
+    const mobPrompt = $("easy-mobile-prompt");
+    if (mobPrompt) mobPrompt.onclick = openDrawer;
+    const sheetClose = $("easy-sheet-close");
+    if (sheetClose) sheetClose.onclick = closeDrawer;
+
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      const d = ev.data;
+      if (!d || d.source !== "kit-comfy-bridge") return;
+      if (d.type === "bridge_ready" || d.type === "workflow_loaded") {
+        if (d.detail?.workflowId && !st.activeWorkflowId) {
+          st.activeWorkflowId = d.detail.workflowId;
+        }
+        syncEasyFormFromBridge();
+        refreshEasyJobs();
+      } else if (d.type === "comfy_event") {
+        const { event, data } = d.detail || {};
+        if (event === "progress" && data) {
+          st.liveProgress = { value: data.value || 0, max: data.max || 0 };
+          renderStageAndFilmstrip();
+        } else if (event === "executed" || event === "execution_error") {
+          st.liveProgress = null;
+          setTimeout(refreshEasyJobs, 400);
+        }
+      }
+    });
+
+    window.addEventListener("resize", () => syncHeaderAndViewport());
+
+    // Live 1s clock updater for hunt timer without re-rendering checkboxes
+    setInterval(() => {
+      const s = currentStatus();
+      const clk = $("hunt-wait-clock");
+      if (clk && isActivelyHunting() && s?.hunt?.started_at) {
+        const waitSec = Math.max(0, (Date.now() / 1000) - s.hunt.started_at);
+        clk.textContent = isZh() ? `已等 ${fmtWaitClock(waitSec)}` : `Waited ${fmtWaitClock(waitSec)}`;
+      }
+    }, 1000);
+
+    window.kitStudio.onRender();
+  }
+
+  window.kitStudio = {
+    getEnabledAccelerators,
+    onProfileChanged(newPid) {
+      renderGpuQueueChecklist();
+      if (isActivelyHunting()) {
+        pushHotHuntUpdate(newPid);
+      }
+    },
+    onRender(serverNow) {
+      renderGpuQueueChecklist();
+      renderHuntPanel(serverNow);
+      syncHeaderAndViewport();
+      const s = currentStatus();
+      if (s && s.state === "ready" && st.mode === "easy") {
+        if (!st.widgets.length) syncEasyFormFromBridge();
+        if (!st.jobs.length && !st._initialJobsFetched) {
+          st._initialJobsFetched = true;
+          refreshEasyJobs();
+        }
+      } else if (!s || s.state !== "ready") {
+        st._initialJobsFetched = false;
+      }
+    },
+    onJobEvent() {
+      if (currentStatus()?.state === "ready") {
+        refreshEasyJobs();
+      }
+    },
+    onNotifyEvent(payload) {
+      triggerBrowserNotify(payload);
+    },
+    setMode,
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initStudio);
+  } else {
+    initStudio();
+  }
+})();
