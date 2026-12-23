@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "comfy-colab-kit"
-version = "0.7.3"
+version = "0.7.4"
 description = "Wake-on-demand ComfyUI on Google Colab behind a tiny gateway (comfy-gate)."
 readme = "README.md"
 license = "MIT"
