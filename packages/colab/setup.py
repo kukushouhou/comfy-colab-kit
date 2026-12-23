@@ -699,19 +699,56 @@ def remap_models(obj, aliases):
     return n
 
 
-def _slot_type_for(wname):
-    if wname in ("text", "value", "prompt"):
+def _slot_type_for(wname, node=None):
+    if wname in ("text", "prompt", "replace"):
         return "STRING"
     if wname in ("seed", "noise_seed", "width", "height", "batch_size", "length", "steps"):
         return "INT"
     if wname == "image":
         return "IMAGE"
-    if wname == "switch":
+    if wname in ("switch", "switch_1"):
         return "BOOLEAN"
-    if wname in ("denoise", "fps", "frame_rate", "cfg", "megapixels", "strength"):
+    if wname in ("denoise", "fps", "frame_rate", "cfg", "megapixels", "resize_type.megapixels", "strength"):
         return "FLOAT"
     if wname in ("choice", "aspect_ratio", "file"):
         return "COMBO"
+    # Ambiguous generic names (e.g. "value", "value_1") depend on the backing Primitive / Math node
+    if isinstance(node, dict):
+        ntype = str(node.get("type") or "")
+        if ntype == "PrimitiveBoolean":
+            return "BOOLEAN"
+        if ntype == "PrimitiveInt":
+            return "INT"
+        if ntype == "PrimitiveFloat":
+            return "FLOAT"
+        if ntype in ("PrimitiveString", "PrimitiveStringMultiline", "StringMultiline"):
+            return "STRING"
+        named = node.get("widgets_values_named")
+        if isinstance(named, dict) and wname in named:
+            nv = named[wname]
+            if isinstance(nv, bool):
+                return "BOOLEAN"
+            if isinstance(nv, float):
+                return "FLOAT"
+            if isinstance(nv, int):
+                return "INT"
+            if isinstance(nv, str):
+                return "STRING"
+        wvals = node.get("widgets_values")
+        if isinstance(wvals, list) and len(wvals) == 1:
+            wv0 = wvals[0]
+            if isinstance(wv0, bool):
+                return "BOOLEAN"
+            if isinstance(wv0, float):
+                return "FLOAT"
+            if isinstance(wv0, int):
+                return "INT"
+            if isinstance(wv0, str):
+                return "STRING"
+    if wname == "value":
+        return "STRING"
+    if wname == "value_1":
+        return "INT"
     return "*"
 
 
@@ -766,11 +803,18 @@ def decorate_app_nodes(g, wf):
         elif wname == "batch_size":
             default_label = "生成张数 (Batch Size)"
             new_title = "图像尺寸 (Image Size)"
-        elif wname == "switch":
+        elif wname in ("switch", "switch_1"):
             default_label = "提示词增强 (Prompt Enhancer)"
             new_title = "提示词增强 (Prompt Enhancer)"
-        elif wname in ("value", "text", "prompt"):
-            if "width" in curr_lower:
+        elif wname in ("value", "text", "prompt", "replace"):
+            if ntype == "PrimitiveBoolean" or (
+                isinstance(node.get("widgets_values"), list)
+                and len(node["widgets_values"]) == 1
+                and isinstance(node["widgets_values"][0], bool)
+            ):
+                default_label = "提示词增强 (Prompt Enhancer)"
+                new_title = "提示词增强 (Prompt Enhancer)"
+            elif "width" in curr_lower:
                 default_label = "图像宽度 (Width)"
                 new_title = "图像宽度 (Width)"
             elif "height" in curr_lower:
@@ -831,7 +875,7 @@ def decorate_app_nodes(g, wf):
             elif not matched:
                 inputs.append({
                     "name": wname,
-                    "type": _slot_type_for(wname),
+                    "type": _slot_type_for(wname, node),
                     "widget": {"name": wname},
                     "label": label,
                     "link": None,
@@ -1184,7 +1228,8 @@ app.registerExtension({
       try {
         const info = await (await fetch("/kit/info")).json();
         if (!info.default_workflow) return;
-        if (sessionStorage.getItem("kit.loaded_wf") === info.default_workflow) return;
+        const curNodes = app.graph?._nodes || app.graph?.nodes || [];
+        if (window.__kitLoadedWf === info.default_workflow && curNodes.length > 0) return;
 
         // Poll until canvas and graph are fully initialized by ComfyUI
         for (let i = 0; i < 60; i++) {
@@ -1192,6 +1237,8 @@ app.registerExtension({
           await new Promise(r => setTimeout(r, 100));
         }
         if (!app.canvas || !app.graph) return;
+        const afterWaitNodes = app.graph?._nodes || app.graph?.nodes || [];
+        if (window.__kitLoadedWf === info.default_workflow && afterWaitNodes.length > 0) return;
 
         let res = await fetch("/kit/workflow");
         if (!res.ok) res = await fetch("/kit/workflows/" + encodeURIComponent(info.default_workflow));
@@ -1200,6 +1247,7 @@ app.registerExtension({
         if (res.ok) {
           const wf = await res.json();
           await app.loadGraphData(wf, true, true, info.default_workflow);
+          window.__kitLoadedWf = info.default_workflow;
           sessionStorage.setItem("kit.loaded_wf", info.default_workflow);
           if (info.default_view === "app") {
             setTimeout(async () => {

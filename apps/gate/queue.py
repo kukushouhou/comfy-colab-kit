@@ -965,10 +965,12 @@ class JobManager:
         profile_id = self.session.machine.profile or self.settings.default_profile
         ident = request.get("identity")
         submitted_by = getattr(ident, "email", "") if ident else ""
+        wf_id = str(body.get("workflow_id") or "").strip() if isinstance(body.get("workflow_id"), str) else ""
         job = await self.enqueue_prompt(
             body["prompt"],
             profile_id=profile_id,
             submitted_by=submitted_by,
+            workflow_id=wf_id,
             extra_data=extra_data,
             client_prompt_id=body.get("prompt_id") if isinstance(body.get("prompt_id"), str) else None,
         )
@@ -1075,13 +1077,115 @@ class JobManager:
         self._publish_job_event(updated, "canceled")
         return updated, ""
 
-    async def retry_job(self, job_id: str) -> tuple[dict[str, Any] | None, str]:
+    @staticmethod
+    def _patch_prompt_disable_enhancer(
+        prompt_dict: dict[str, Any],
+        profile_id: str,
+        has_ref_inputs: bool,
+    ) -> dict[str, Any]:
+        patched = copy.deepcopy(prompt_dict or {})
+        if not isinstance(patched, dict) or not patched:
+            return patched
+
+        def _traces_to_enhancer_llm(val: Any, depth: int = 0) -> bool:
+            if depth > 8 or not (isinstance(val, list) and len(val) >= 1):
+                return False
+            node = patched.get(str(val[0]))
+            if not isinstance(node, dict):
+                return False
+            ct = str(node.get("class_type") or "").lower()
+            if "textgenerate" in ct or "jsonextract" in ct:
+                return True
+            inps = node.get("inputs") or {}
+            if isinstance(inps, dict):
+                for child_v in inps.values():
+                    if _traces_to_enhancer_llm(child_v, depth + 1):
+                        return True
+            return False
+
+        def _auto_bind_raw_branch(val: Any, depth: int = 0) -> None:
+            if not has_ref_inputs or depth > 6:
+                return
+            pid_low = (profile_id or "").lower()
+            is_h3_img = "minimax-h3" in pid_low and "image" in pid_low
+            is_qwen_img = "qwen" in pid_low and "image" in pid_low
+            if not is_h3_img and not is_qwen_img:
+                return
+            if not (isinstance(val, list) and len(val) >= 1):
+                return
+            node = patched.get(str(val[0]))
+            if not isinstance(node, dict):
+                return
+            inps = node.get("inputs")
+            if not isinstance(inps, dict):
+                return
+            for key in ("value", "text", "prompt", "string"):
+                cur_s = inps.get(key)
+                if isinstance(cur_s, str) and cur_s.strip():
+                    if is_h3_img and not re.search(r"<(Picture|Video)\s*\d+>", cur_s, re.IGNORECASE):
+                        inps[key] = f"Edit <Picture 1>. {cur_s.strip()}"
+                    elif is_qwen_img and not re.search(r"<image\s*\d+>", cur_s, re.IGNORECASE):
+                        inps[key] = f"<image1> {cur_s.strip()}"
+                    return
+                if isinstance(cur_s, list):
+                    _auto_bind_raw_branch(cur_s, depth + 1)
+
+        has_loader_image = has_ref_inputs or any(
+            isinstance(n, dict) and str(n.get("class_type") or "").lower() == "loadimage"
+            for n in patched.values()
+        )
+        has_ref_inputs = has_loader_image
+
+        for node in patched.values():
+            if not isinstance(node, dict):
+                continue
+            ct = str(node.get("class_type") or "").lower()
+            inps = node.get("inputs")
+            if "switch" not in ct or not isinstance(inps, dict):
+                continue
+            if not _traces_to_enhancer_llm(inps.get("on_true")):
+                continue
+            sw_val = inps.get("switch")
+            if isinstance(sw_val, list) and len(sw_val) >= 1:
+                src_node = patched.get(str(sw_val[0]))
+                if isinstance(src_node, dict) and isinstance(src_node.get("inputs"), dict) and "value" in src_node["inputs"]:
+                    src_node["inputs"]["value"] = False
+                else:
+                    inps["switch"] = False
+            else:
+                inps["switch"] = False
+            if "on_false" in inps:
+                if isinstance(inps["on_false"], str) and inps["on_false"].strip() and has_ref_inputs:
+                    pid_low = (profile_id or "").lower()
+                    raw_s = inps["on_false"].strip()
+                    if "minimax-h3" in pid_low and "image" in pid_low and not re.search(r"<(Picture|Video)\s*\d+>", raw_s, re.IGNORECASE):
+                        inps["on_false"] = f"Edit <Picture 1>. {raw_s}"
+                    elif "qwen" in pid_low and "image" in pid_low and not re.search(r"<image\s*\d+>", raw_s, re.IGNORECASE):
+                        inps["on_false"] = f"<image1> {raw_s}"
+                else:
+                    _auto_bind_raw_branch(inps["on_false"])
+        return patched
+
+    async def retry_job(self, job_id: str, *, disable_enhancer: bool = False) -> tuple[dict[str, Any] | None, str]:
         job = self.db.get_job(job_id, include_prompt=True)
         if not job:
             return None, "not_found"
         if job["status"] in ("queued", "running", "archiving"):
             return job, "already_active"
+        prompt_payload = job.get("prompt") or {}
+        if disable_enhancer:
+            prompt_payload = self._patch_prompt_disable_enhancer(
+                prompt_payload,
+                profile_id=str(job.get("profile_id") or ""),
+                has_ref_inputs=bool(job.get("inputs")),
+            )
         if job["status"] in ("failed", "interrupted", "canceled"):
+            extra_upd: dict[str, Any] = {}
+            if disable_enhancer and prompt_payload:
+                extra_upd["prompt_json"] = prompt_payload
+                new_pt = extract_prompt_text(prompt_payload)
+                if new_pt:
+                    extra_upd["prompt_text"] = new_pt
             updated = self.db.update_job_status(
                 job_id,
                 "queued",
@@ -1092,6 +1196,7 @@ class JobManager:
                 finished_at=None,
                 elapsed_s=None,
                 est_cu=None,
+                **extra_upd,
             )
             self._canceled_jobs.discard(job_id)
             self._wake_event.set()
@@ -1100,7 +1205,7 @@ class JobManager:
             return updated, ""
         # Completed job -> clone into a fresh queued job
         new_job = await self.enqueue_prompt(
-            job.get("prompt") or {},
+            prompt_payload,
             profile_id=job["profile_id"],
             submitted_by=job.get("submitted_by", ""),
             workflow_id=job.get("workflow_id", ""),
@@ -1480,8 +1585,18 @@ class JobManager:
                                     for msg in st.get("messages") or []:
                                         if isinstance(msg, (list, tuple)) and len(msg) >= 2 and msg[0] == "execution_error":
                                             data = msg[1] if isinstance(msg[1], dict) else {}
-                                            err_node = str(data.get("node_id") or "")
-                                            err_detail = str(data.get("exception_message") or data.get("message") or "")
+                                            raw_nid = str(data.get("node_id") or "").strip()
+                                            raw_ntype = str(data.get("node_type") or "").strip()
+                                            if raw_nid and raw_ntype:
+                                                err_node = f"{raw_nid} ({raw_ntype})"
+                                            else:
+                                                err_node = raw_nid or raw_ntype
+                                            exc_type = str(data.get("exception_type") or "").strip()
+                                            exc_msg = str(data.get("exception_message") or data.get("message") or "").strip()
+                                            if exc_type and exc_msg and not exc_msg.startswith(exc_type):
+                                                err_detail = f"{exc_type}: {exc_msg}"
+                                            else:
+                                                err_detail = exc_msg or exc_type
                                             break
                                     if not err_detail:
                                         err_detail = json.dumps(st)[:500]

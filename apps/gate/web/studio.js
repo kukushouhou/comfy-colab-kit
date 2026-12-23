@@ -29,8 +29,26 @@
     } catch (_) { /* ignore */ }
   }
 
+  function loadEnhancerPref() {
+    try {
+      const raw = localStorage.getItem("kit.enhancer_pref");
+      if (raw === "1" || raw === "true") return true;
+      if (raw === "0" || raw === "false") return false;
+    } catch (_) { /* ignore */ }
+    return null;
+  }
+
+  function saveEnhancerPref(val) {
+    try {
+      localStorage.setItem("kit.enhancer_pref", val ? "1" : "0");
+    } catch (_) { /* ignore */ }
+  }
+
   const st = {
     mode: localStorage.getItem("kit.view_mode") === "pro" ? "pro" : "easy",
+    enhancerPref: loadEnhancerPref(),
+    preBridgeEdits: {},
+    loadedProfileId: "",
     gpuQueuesByProfile: {},
     wakeGpuProfiles: loadSavedMap("kit.wake_gpu_profiles"),
     upgGpuProfiles: loadSavedMap("kit.upg_gpu_profiles"),
@@ -1910,7 +1928,13 @@
       else if (widgetName === "file") kind = "video";
       else if (widgetName === "switch" || widgetName === "switch_1" || /增强|enhancer|自定义/i.test(customLbl || "")) {
         kind = "boolean";
-        defaultVal = widgetName !== "switch" || /增强|enhancer/i.test(customLbl || "");
+        const rawLbl = String(customLbl || "");
+        const isEnh = !/自定义|尺寸|size|\bslg\b/i.test(rawLbl) && (/增强|enhancer|refine|\bpe\b/i.test(rawLbl) || (widgetName === "switch" && (!rawLbl || rawLbl.toLowerCase() === "switch")));
+        if (isEnh && st.enhancerPref !== null) {
+          defaultVal = st.enhancerPref;
+        } else {
+          defaultVal = widgetName !== "switch" || isEnh;
+        }
       } else if (widgetName === "aspect_ratio") {
         kind = "combo";
         defaultVal = "1:1 (Square)";
@@ -2007,7 +2031,8 @@
     if (!wf) return;
 
     const bridge = getBridge();
-    if (bridge && bridge.isReady()) {
+    const isBridgeReady = Boolean(bridge && bridge.isReady());
+    if (isBridgeReady) {
       const bridgeWf = bridge.getActiveWorkflowId();
       if (bridgeWf && bridgeWf !== wf.id) {
         bridge.loadWorkflow(wf.id).then(() => syncEasyFormFromBridge()).catch(() => {});
@@ -2019,6 +2044,24 @@
       st.widgets = fallbackInputsFromProfile(wf);
     }
 
+    // Re-apply persisted Prompt Enhancer preference and any pre-bridge user edits
+    for (const w of st.widgets) {
+      const editKey = `${wf.id}:${w.nodeId}:${w.requestedName || w.widgetName}`;
+      if (Object.prototype.hasOwnProperty.call(st.preBridgeEdits, editKey)) {
+        w.value = st.preBridgeEdits[editKey];
+        if (isBridgeReady && writeWidgetToBridge(bridge, w, w.value)) {
+          delete st.preBridgeEdits[editKey];
+        }
+      } else if (isEnhancerWidget(w) && st.enhancerPref !== null) {
+        if (Boolean(w.value) !== st.enhancerPref) {
+          w.value = st.enhancerPref;
+        }
+        if (isBridgeReady) {
+          writeWidgetToBridge(bridge, w, st.enhancerPref);
+        }
+      }
+    }
+
     // Apply pending reference image (e.g. from clicking "用作参考图" on a T2I output!)
     if (st.pendingRefUpload) {
       const firstMedia = st.widgets.find((w) => w.kind === "image" || w.kind === "video");
@@ -2027,8 +2070,9 @@
         st.pendingRefUpload = null;
         firstMedia.value = uploadedName;
         st.uploadedThumbs[`${firstMedia.nodeId}:${firstMedia.widgetName}`] = previewUrl;
-        if (bridge && bridge.isReady()) {
-          bridge.writeWidgetValue(firstMedia.nodeId, firstMedia.widgetName, uploadedName);
+        const mediaKey = `${wf.id}:${firstMedia.nodeId}:${firstMedia.requestedName || firstMedia.widgetName}`;
+        if (!isBridgeReady || !writeWidgetToBridge(bridge, firstMedia, uploadedName)) {
+          st.preBridgeEdits[mediaKey] = uploadedName;
         }
       }
     }
@@ -2036,11 +2080,30 @@
     renderEasyControls();
   }
 
+  function writeWidgetToBridge(bridge, w, val) {
+    if (!bridge || !w) return false;
+    let ok = bridge.writeWidgetValue(w.nodeId, w.widgetName, val);
+    if (!ok && w.requestedName && w.requestedName !== w.widgetName) {
+      ok = bridge.writeWidgetValue(w.nodeId, w.requestedName, val);
+    }
+    return ok;
+  }
+
   function setWidgetVal(w, val, rerender = false) {
     w.value = val;
+    if (isEnhancerWidget(w)) {
+      st.enhancerPref = Boolean(val);
+      saveEnhancerPref(st.enhancerPref);
+    }
     const bridge = getBridge();
-    if (bridge && bridge.isReady()) {
-      bridge.writeWidgetValue(w.nodeId, w.widgetName, val);
+    const prof = activeProfileObj();
+    const wf = prof?.workflows?.find((x) => x.id === st.activeWorkflowId) || prof?.workflows?.[0];
+    const wfId = wf?.id || st.activeWorkflowId || "default";
+    const editKey = `${wfId}:${w.nodeId}:${w.requestedName || w.widgetName}`;
+    if (bridge && bridge.isReady() && writeWidgetToBridge(bridge, w, val)) {
+      delete st.preBridgeEdits[editKey];
+    } else {
+      st.preBridgeEdits[editKey] = val;
     }
     const mobInput = $("easy-mobile-prompt");
     if (mobInput && isPrimaryPromptWidget(w)) {
@@ -2050,7 +2113,65 @@
   }
 
   function isEnhancerWidget(w) {
-    return w.kind === "boolean" && (/增强|enhancer|pe\b/i.test(w.label) || w.requestedName === "switch");
+    if (!w || w.kind !== "boolean") return false;
+    const lbl = String(w.label || "");
+    if (/自定义|尺寸|size|\bslg\b/i.test(lbl)) return false;
+    if (/增强|enhancer|refine|\bpe\b/i.test(lbl)) return true;
+    return w.requestedName === "switch" && (!lbl || lbl.toLowerCase() === "switch");
+  }
+
+  function resolveReferenceTagSpec(prof, wf, mediaWidgets) {
+    if (!Array.isArray(mediaWidgets) || mediaWidgets.length === 0) return null;
+    const pid = String(prof?.id || "").toLowerCase();
+    const fam = String(prof?.family || prof?.title || "").toLowerCase();
+    const wid = String(wf?.id || "").toLowerCase();
+    const sig = `${pid} ${fam}`;
+
+    if (/minimax[-_ ]?h3/.test(sig)) {
+      const isImageEdit = pid.includes("image") || (/edit/.test(wid) && !pid.includes("video"));
+      const isRefVideo = /r2v|ref2v/.test(wid);
+      if (!isImageEdit && !isRefVideo) return null;
+      let imgN = 0;
+      let vidN = 0;
+      const slotTags = mediaWidgets.map((mw) => {
+        if (mw.kind === "video") {
+          vidN += 1;
+          return `<Video ${vidN}>`;
+        }
+        imgN += 1;
+        return `<Picture ${imgN}>`;
+      });
+      return {
+        scheme: "minimax-h3",
+        slotTags,
+        firstTag: slotTags[0] || "<Picture 1>",
+        hasTagRegex: /<(Picture|Video)\s*\d+>/i,
+        autoBindOnEnhancerOff: isImageEdit,
+        formatAutoBound(raw) {
+          return `Edit <Picture 1>. ${String(raw || "").trim()}`;
+        },
+      };
+    }
+
+    if (/qwen[-_ ]?image/.test(sig)) {
+      let imgN = 0;
+      const slotTags = mediaWidgets.map(() => {
+        imgN += 1;
+        return `<image${imgN}>`;
+      });
+      return {
+        scheme: "qwen-image",
+        slotTags,
+        firstTag: slotTags[0] || "<image1>",
+        hasTagRegex: /<image\s*\d+>/i,
+        autoBindOnEnhancerOff: true,
+        formatAutoBound(raw) {
+          return `<image1> ${String(raw || "").trim()}`;
+        },
+      };
+    }
+
+    return null;
   }
 
   function isPrimaryPromptWidget(w) {
@@ -2210,13 +2331,37 @@
     );
   }
 
+  function formatEnhancerHintText(enhancerWidget, refTagSpec, promptVal) {
+    if (!refTagSpec || !enhancerWidget) return "";
+    const hasTag = refTagSpec.hasTagRegex.test(String(promptVal || ""));
+    if (enhancerWidget.value) {
+      return isZh()
+        ? "已开启提示词增强：将由扩写模型自动改写详细描述（如遇敏感内容被保留原图，请关闭此开关）。"
+        : "Prompt Enhancer ON: rewrites detailed caption automatically (turn OFF if edits are sanitized to the original image).";
+    }
+    if (hasTag) {
+      return isZh()
+        ? "已关闭提示词增强：指令已包含图片标签，将跳过扩写模型直接按原文编辑。"
+        : "Prompt Enhancer OFF: reference tag detected; your prompt will be sent directly without LLM filtering.";
+    }
+    if (refTagSpec.autoBindOnEnhancerOff) {
+      return isZh()
+        ? `已关闭提示词增强：未写 ${refTagSpec.firstTag} 时，提交将自动绑定第一张参考图（也可点击上方标签插入指定位置）。`
+        : `Prompt Enhancer OFF: ${refTagSpec.firstTag} will be bound automatically on Run if omitted.`;
+    }
+    return "";
+  }
+
   function renderEasyControls() {
     const formEl = $("easy-form-scroll");
     if (!formEl) return;
 
+    const prof = activeProfileObj();
+    const curWf = prof?.workflows?.find((w) => w.id === st.activeWorkflowId) || prof?.workflows?.[0] || null;
     const mediaWidgets = st.widgets.filter((w) => w.kind === "image" || w.kind === "video");
     const enhancerWidget = st.widgets.find(isEnhancerWidget) || null;
     const mainPrompt = st.widgets.find(isPrimaryPromptWidget) || null;
+    const refTagSpec = resolveReferenceTagSpec(prof, curWf, mediaWidgets);
     const otherWidgets = st.widgets.filter(
       (w) => w !== enhancerWidget && w !== mainPrompt && w.kind !== "image" && w.kind !== "video"
     );
@@ -2267,6 +2412,7 @@
             </div>
           `;
         }
+        const slotTag = refTagSpec?.slotTags?.[idx] || "";
         return `
           <div class="easy-ref-slot" data-ref-slot-wrap="${idx}">
             <div class="easy-ref-card ${hasVal ? "filled" : ""} ${isOpen ? "open" : ""}" data-ref-idx="${idx}">
@@ -2285,6 +2431,7 @@
                   <button type="button" class="easy-ref-link muted" data-trigger-upload="${idx}">${isZh() ? "上传本地" : "Upload"}</button>
                 </div>
               </div>
+              ${slotTag ? `<span class="easy-ref-tag-badge" title="${esc(isZh() ? `提示词引用标签 ${slotTag}` : `Prompt tag ${slotTag}`)}">${esc(slotTag)}</span>` : ""}
               <input type="file" accept="${mw.kind === "video" ? "video/*,image/*" : "image/*"}" hidden data-ref-file="${idx}">
             </div>
             ${popoverHtml}
@@ -2302,7 +2449,7 @@
       `);
     }
 
-    // 2. Main Prompt ("提示词") + Optional Prompt Enhancer Switch
+    // 2. Main Prompt ("提示词") + Optional Prompt Enhancer Switch + Reference Quick-Insert Tags
     if (mainPrompt) {
       const enhHtml = enhancerWidget ? `
         <button type="button" class="easy-switch-btn" id="easy-enh-btn" role="switch" aria-checked="${Boolean(enhancerWidget.value)}">
@@ -2310,13 +2457,25 @@
           <span class="easy-switch-track ${enhancerWidget.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
         </button>
       ` : "";
+      const refTagsBarHtml = refTagSpec ? `
+        <div class="easy-ref-tag-bar" id="easy-ref-tag-bar">
+          <span class="easy-ref-tag-lbl">${isZh() ? "点击插入引用：" : "Insert tag:"}</span>
+          ${refTagSpec.slotTags.map((tg) => `<button type="button" class="easy-ref-tag-pill" data-insert-ref-tag="${esc(tg)}">+ ${esc(tg)}</button>`).join("")}
+        </div>
+      ` : "";
+      const hintTxt = formatEnhancerHintText(enhancerWidget, refTagSpec, mainPrompt.value);
+      const enhHintHtml = (refTagSpec && enhancerWidget)
+        ? `<div class="easy-enh-hint" id="easy-enh-hint" ${hintTxt ? "" : "hidden"}>${esc(hintTxt)}</div>`
+        : "";
       htmlParts.push(`
         <div class="easy-field">
           <div class="easy-field-head">
             <label class="easy-lbl" for="easy-main-prompt">${esc(mainPrompt.label || "提示词")}</label>
             ${enhHtml}
           </div>
+          ${refTagsBarHtml}
           <textarea id="easy-main-prompt" class="easy-textarea" rows="4" placeholder="${isZh() ? "输入画面描述…" : "Describe what to generate…"}">${esc(mainPrompt.value ?? "")}</textarea>
+          ${enhHintHtml}
         </div>
       `);
     } else if (enhancerWidget) {
@@ -2455,9 +2614,40 @@
     const findByKey = (k) => st.widgets.find((w) => `${w.nodeId}:${w.widgetName}` === k);
 
     const mainTa = $("easy-main-prompt");
+    const updateEnhHintDom = () => {
+      const hEl = $("easy-enh-hint");
+      if (!hEl || !mainPrompt) return;
+      const txt = formatEnhancerHintText(enhancerWidget, refTagSpec, mainPrompt.value);
+      hEl.textContent = txt;
+      hEl.hidden = !txt;
+    };
     if (mainTa && mainPrompt) {
-      mainTa.oninput = () => setWidgetVal(mainPrompt, mainTa.value, false);
+      mainTa.oninput = () => {
+        setWidgetVal(mainPrompt, mainTa.value, false);
+        updateEnhHintDom();
+      };
     }
+
+    formEl.querySelectorAll("[data-insert-ref-tag]").forEach((btn) => {
+      btn.onclick = () => {
+        if (!mainTa || !mainPrompt) return;
+        const tag = btn.dataset.insertRefTag || "";
+        if (!tag) return;
+        const start = typeof mainTa.selectionStart === "number" ? mainTa.selectionStart : mainTa.value.length;
+        const end = typeof mainTa.selectionEnd === "number" ? mainTa.selectionEnd : mainTa.value.length;
+        const before = mainTa.value.slice(0, start);
+        const after = mainTa.value.slice(end);
+        const padLeft = before && !/\s$/.test(before) ? " " : "";
+        const padRight = after && !/^\s/.test(after) ? " " : "";
+        const nextVal = `${before}${padLeft}${tag}${padRight}${after}`;
+        mainTa.value = nextVal;
+        setWidgetVal(mainPrompt, nextVal, false);
+        updateEnhHintDom();
+        mainTa.focus();
+        const caret = (before + padLeft + tag + padRight).length;
+        try { mainTa.setSelectionRange(caret, caret); } catch (_) { /* ignore */ }
+      };
+    });
 
     const enhBtn = $("easy-enh-btn");
     if (enhBtn && enhancerWidget) {
@@ -2680,6 +2870,7 @@
         if (b) {
           b.onclick = () => {
             setWidgetVal(enhancerWidget, !enhancerWidget.value, true);
+            syncMobileQuickBar();
           };
         }
       } else {
@@ -2701,10 +2892,52 @@
     if (runBtn) { runBtn.disabled = true; runBtn.textContent = isZh() ? "提交中…" : "Queueing…"; }
     if (mobRun) { mobRun.disabled = true; mobRun.textContent = "…"; }
     try {
+      const prof = activeProfileObj();
+      const curWf = prof?.workflows?.find((w) => w.id === st.activeWorkflowId) || prof?.workflows?.[0] || null;
+      const mediaWidgets = st.widgets.filter((w) => w.kind === "image" || w.kind === "video");
+      const enhancerWidget = st.widgets.find(isEnhancerWidget) || null;
+      const mainPrompt = st.widgets.find(isPrimaryPromptWidget) || null;
+      const refTagSpec = resolveReferenceTagSpec(prof, curWf, mediaWidgets);
+
       const seedTargets = st.widgets
         .filter((w) => w.kind === "seed" && !st.seedLocked[`${w.nodeId}:${w.widgetName}`])
         .map((w) => ({ nodeId: w.nodeId, widgetName: w.widgetName }));
-      const res = await bridge.compileAndSubmit({ randomizeSeeds: seedTargets.length > 0, seedTargets });
+      const unlockedSeedKeys = new Set(seedTargets.map((t) => `${t.nodeId}:${t.widgetName}`));
+
+      const widgetValues = [];
+      for (const w of st.widgets) {
+        const wkey = `${w.nodeId}:${w.widgetName}`;
+        if (w.kind === "seed" && unlockedSeedKeys.has(wkey)) continue;
+        let effectiveVal = w.value;
+        let restoreVal;
+        if (
+          w === mainPrompt &&
+          refTagSpec &&
+          refTagSpec.autoBindOnEnhancerOff &&
+          enhancerWidget &&
+          !enhancerWidget.value
+        ) {
+          const rawTxt = String(w.value ?? "");
+          if (rawTxt.trim() && !refTagSpec.hasTagRegex.test(rawTxt)) {
+            effectiveVal = refTagSpec.formatAutoBound(rawTxt);
+            restoreVal = rawTxt;
+          }
+        }
+        widgetValues.push({
+          nodeId: w.nodeId,
+          widgetName: w.widgetName,
+          requestedName: w.requestedName || w.widgetName,
+          kind: w.kind,
+          value: effectiveVal,
+          restoreValue: restoreVal,
+        });
+      }
+
+      const res = await bridge.compileAndSubmit({
+        widgetValues,
+        randomizeSeeds: seedTargets.length > 0,
+        seedTargets,
+      });
       if (Array.isArray(res?.applied_seeds) && res.applied_seeds.length > 0) {
         for (const s of res.applied_seeds) {
           const targetW = st.widgets.find(
@@ -2736,7 +2969,11 @@
   // ── Easy Mode: Hero Preview Stage + Horizontal Output History Filmstrip ──
   async function refreshEasyJobs() {
     try {
-      const res = await gateApi("/_gate/jobs?limit=40");
+      const activePid = currentStatus()?.profile || "";
+      const url = activePid
+        ? `/_gate/jobs?limit=40&profile=${encodeURIComponent(activePid)}`
+        : "/_gate/jobs?limit=40";
+      const res = await gateApi(url);
       st.jobs = Array.isArray(res.jobs) ? res.jobs : [];
       renderStageAndFilmstrip();
     } catch (_) { /* transient */ }
@@ -2823,6 +3060,12 @@
     return { stageLabel, detailLabel, stepPct, overallPct };
   }
 
+  function isEnhancerRelatedFailure(job) {
+    if (!job || job.status !== "failed") return false;
+    const sig = `${job.error_node || ""} ${job.error_message || ""}`.toLowerCase();
+    return /jsonextract|textgenerate|expanded_caption|jsondecodeerror|prompt.*enhanc|qwen3\.?5/.test(sig);
+  }
+
   function renderStageAndFilmstrip() {
     const heroEl = $("easy-hero-viewport");
     const stripEl = $("easy-filmstrip");
@@ -2832,14 +3075,17 @@
     if (!heroEl || !stripEl) return;
 
     const activeJobs = st.jobs.filter((j) => ["running", "archiving", "queued"].includes(j.status));
-    const completedJobs = st.jobs.filter((j) => j.status === "completed" && Array.isArray(j.outputs) && j.outputs.length > 0);
-    const allDisplay = [...activeJobs, ...completedJobs];
+    const historyJobs = st.jobs.filter((j) =>
+      (j.status === "completed" && Array.isArray(j.outputs) && j.outputs.length > 0) ||
+      j.status === "failed"
+    );
+    const allDisplay = [...activeJobs, ...historyJobs];
 
     const matchedSel = st.selectedJobId
       ? allDisplay.find((j) => j.id === st.selectedJobId || j.client_prompt_id === st.selectedJobId)
       : null;
     if (!matchedSel) {
-      const preferred = activeJobs[0] || completedJobs[0] || null;
+      const preferred = activeJobs[0] || historyJobs.find((j) => j.status === "completed") || historyJobs[0] || null;
       st.selectedJobId = preferred ? preferred.id : "";
       st.selectedOutIdx = 0;
     } else if (st.selectedJobId !== matchedSel.id) {
@@ -2867,18 +3113,26 @@
         </button>
       `);
     });
-    if (activeJobs.length > 0 && completedJobs.length > 0) {
+    if (activeJobs.length > 0 && historyJobs.length > 0) {
       filmParts.push('<div class="easy-film-divider"></div>');
     }
-    completedJobs.forEach((cj) => {
-      const outs = cj.outputs || [];
+    historyJobs.forEach((hj) => {
+      const isSel = curJob?.id === hj.id;
+      if (hj.status === "failed") {
+        filmParts.push(`
+          <button type="button" class="easy-thumb-btn is-failed ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(hj.error_message || hj.prompt_text || hj.id)}">
+            <div class="easy-thumb-failed"><span>${isZh() ? "失败" : "ERR"}</span></div>
+          </button>
+        `);
+        return;
+      }
+      const outs = hj.outputs || [];
       const out0 = outs[0];
       if (!out0) return;
       const isVid = isVideoMimeOrName(out0.mime, out0.filename);
       const thumbSrc = out0.thumb_url || (out0.has_thumb ? `/_gate/archive/thumbs/${encodeURIComponent(out0.id)}` : `/_gate/archive/assets/${encodeURIComponent(out0.id)}`);
-      const isSel = curJob?.id === cj.id;
       filmParts.push(`
-        <button type="button" class="easy-thumb-btn ${isSel ? "active" : ""}" data-job-id="${esc(cj.id)}" data-out-idx="0" title="${esc(out0.filename || "")}">
+        <button type="button" class="easy-thumb-btn ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(out0.filename || "")}">
           ${isVid && !out0.has_thumb
             ? `<video src="${esc(thumbSrc)}" muted preload="metadata"></video>`
             : `<img src="${esc(thumbSrc)}" alt="" loading="lazy">`}
@@ -2950,6 +3204,103 @@
           </div>
         </div>
       `;
+      return;
+    }
+
+    if (curJob.status === "failed") {
+      const enhWidget = st.widgets.find(isEnhancerWidget) || null;
+      const isEnhErr = isEnhancerRelatedFailure(curJob);
+      const nodeInfo = curJob.error_node
+        ? (isZh() ? ` · 节点 ${curJob.error_node}` : ` · Node ${curJob.error_node}`)
+        : "";
+      if (fnameEl) fnameEl.textContent = (isZh() ? "生成失败" : "Generation Failed") + nodeInfo;
+      if (metaEl) {
+        const mParts = [];
+        if (curJob.accelerator) mParts.push(curJob.accelerator);
+        if (curJob.elapsed_s != null) mParts.push(`${Number(curJob.elapsed_s).toFixed(1)}s`);
+        metaEl.textContent = mParts.join(" · ");
+      }
+      if (actsEl) {
+        actsEl.innerHTML = `<button type="button" class="arch-btn" id="easy-open-lb-btn">${isZh() ? "详情" : "Details"}</button>`;
+        const lbBtn = $("easy-open-lb-btn");
+        if (lbBtn) {
+          lbBtn.onclick = () => {
+            if (typeof window.openLightbox === "function") window.openLightbox(curJob.id, curJob);
+          };
+        }
+      }
+      const errTitle = isEnhErr
+        ? (isZh() ? "提示词增强模型未返回有效描述（可能触发了扩写模型的内容限制）" : "Prompt Enhancer failed to return valid caption (likely triggered LLM content limit)")
+        : (isZh() ? `执行中断${curJob.error_node ? ` · ${curJob.error_node}` : ""}` : `Execution Error${curJob.error_node ? ` · ${curJob.error_node}` : ""}`);
+      const isOom = /outofmemory|cuda out of memory/i.test(curJob.error_message || "");
+      const errSub = isEnhErr
+        ? (isZh() ? "关闭「提示词增强」后可直接将你的提示词送入生图模型，绕过扩写审查。" : "Turn off Prompt Enhancer to send your prompt straight to the image model without LLM filtering.")
+        : (isOom
+          ? (isZh() ? "当前分辨率超出显卡可用显存，建议在左侧调低「画面清晰度」后点击「运行」。" : "Current resolution exceeded VRAM; lower Megapixels on the left and click Run.")
+          : "");
+      const errDetail = curJob.error_message || (isZh() ? "节点运行异常，请点击右上角「详情」查看记录。" : "Execution failed.");
+
+      heroEl.innerHTML = `
+        <div class="easy-error-stage">
+          <div class="easy-error-card">
+            <div class="easy-error-title">${esc(errTitle)}</div>
+            ${errSub ? `<div class="easy-error-sub">${esc(errSub)}</div>` : ""}
+            <div class="easy-error-detail">${esc(errDetail)}</div>
+            <div class="easy-error-actions">
+              ${isEnhErr ? `
+                <button type="button" class="easy-err-primary-btn" id="easy-err-disable-retry">
+                  ${isZh() ? "关闭提示词增强并重新运行" : "Disable Enhancer & Retry"}
+                </button>
+              ` : ""}
+              <button type="button" class="${isEnhErr ? "arch-btn" : "easy-err-primary-btn"}" id="easy-err-plain-retry">
+                ${isEnhErr ? (isZh() ? "直接重试" : "Retry As-Is") : (isZh() ? "按原参数重试" : "Re-run")}
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+      const disRetryBtn = $("easy-err-disable-retry");
+      if (disRetryBtn) {
+        disRetryBtn.onclick = async () => {
+          disRetryBtn.disabled = true;
+          st.enhancerPref = false;
+          saveEnhancerPref(false);
+          if (enhWidget) {
+            setWidgetVal(enhWidget, false, true);
+            syncMobileQuickBar();
+          }
+          try {
+            const retried = await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/retry`, {
+              method: "POST",
+              body: JSON.stringify({ disable_enhancer: true }),
+            });
+            if (retried?.id) st.selectedJobId = retried.id;
+            await refreshEasyJobs();
+          } catch (e) {
+            alert(e.message);
+          } finally {
+            disRetryBtn.disabled = false;
+          }
+        };
+      }
+      const plainRetryBtn = $("easy-err-plain-retry");
+      if (plainRetryBtn) {
+        plainRetryBtn.onclick = async () => {
+          plainRetryBtn.disabled = true;
+          try {
+            const retried = await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/retry`, {
+              method: "POST",
+              body: JSON.stringify({ disable_enhancer: false }),
+            });
+            if (retried?.id) st.selectedJobId = retried.id;
+            await refreshEasyJobs();
+          } catch (e) {
+            alert(e.message);
+          } finally {
+            plainRetryBtn.disabled = false;
+          }
+        };
+      }
       return;
     }
 
@@ -3749,15 +4100,28 @@
       renderGpuQueueChecklist();
       renderHuntPanel(serverNow);
       syncHeaderAndViewport();
-      if (s && s.state === "ready" && st.mode === "easy") {
-        if (!st.widgets.length) syncEasyFormFromBridge();
-        if (!st.jobs.length && !st._initialJobsFetched) {
-          st._initialJobsFetched = true;
-          refreshEasyJobs();
-          refreshAssetLibrary();
+      if (s && s.state === "ready") {
+        if (s.profile && st.loadedProfileId && s.profile !== st.loadedProfileId) {
+          st.activeWorkflowId = "";
+          st.widgets = [];
+          st.preBridgeEdits = {};
+          st._initialJobsFetched = false;
         }
-      } else if (!s || s.state !== "ready") {
+        st.loadedProfileId = s.profile || st.loadedProfileId;
+        if (st.mode === "easy") {
+          if (!st.widgets.length) syncEasyFormFromBridge();
+          if (!st.jobs.length && !st._initialJobsFetched) {
+            st._initialJobsFetched = true;
+            refreshEasyJobs();
+            refreshAssetLibrary();
+          }
+        }
+      } else {
         st._initialJobsFetched = false;
+        st.loadedProfileId = "";
+        st.activeWorkflowId = "";
+        st.widgets = [];
+        st.preBridgeEdits = {};
       }
     },
     useAssetAsReference: useCurrentOutputAsReference,

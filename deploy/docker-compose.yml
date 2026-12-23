@@ -4,7 +4,7 @@ name: comfy-colab-kit
 services:
   comfy-gate:
     build: {context: .., dockerfile: deploy/Dockerfile}
-    image: ${GATE_IMAGE:-comfy-colab-kit/gate:local}   # or pre-built: ghcr.io/kukushouhou/comfy-colab-kit:0.7.4
+    image: ${GATE_IMAGE:-comfy-colab-kit/gate:local}   # or pre-built: ghcr.io/kukushouhou/comfy-colab-kit:0.7.5
     container_name: comfy-gate       # Caddy upstream = container_name (stable DNS for reverse proxy upstream, see docs/DEPLOY_VPS.md)
     restart: unless-stopped
     env_file: ../.env

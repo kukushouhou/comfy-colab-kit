@@ -155,7 +155,7 @@ sed -i '' 's/PUBLIC_HOST=comfy.example.com/PUBLIC_HOST=localhost:8080/' .env
 
 # 1. One-time Google Colab login & directories setup
 mkdir -p data secrets && chmod 777 data
-docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.4 colab sessions
+docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.5 colab sessions
 
 # 2. Start the gateway locally
 docker compose -f deploy/docker-compose.local.yml up -d
@@ -182,7 +182,7 @@ docker compose -f deploy/docker-compose.yml up -d
 # add deploy/Caddyfile.snippet to Caddy, reload, open https://$PUBLIC_HOST
 ```
 
-Pre-built multi-arch (`linux/amd64`, `linux/arm64`) container images are published on GHCR (`docker pull ghcr.io/kukushouhou/comfy-colab-kit:0.7.4`), and the operator CLI / MCP client can be installed standalone via `uv tool install git+https://github.com/kukushouhou/comfy-colab-kit.git` (or from the `.whl` attached to [GitHub Releases](https://github.com/kukushouhou/comfy-colab-kit/releases)).
+Pre-built multi-arch (`linux/amd64`, `linux/arm64`) container images are published on GHCR (`docker pull ghcr.io/kukushouhou/comfy-colab-kit:0.7.5`), and the operator CLI / MCP client can be installed standalone via `uv tool install git+https://github.com/kukushouhou/comfy-colab-kit.git` (or from the `.whl` attached to [GitHub Releases](https://github.com/kukushouhou/comfy-colab-kit/releases)).
 
 Full walkthroughs: [docs/DEPLOY_LOCAL.md](docs/DEPLOY_LOCAL.md) (local standalone), [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md) (VPS), [docs/ACCESS.md](docs/ACCESS.md) (browser, guest link, LAN & agent access), [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md), and [docs/AGENT.md](docs/AGENT.md) (comprehensive credential guide).
 

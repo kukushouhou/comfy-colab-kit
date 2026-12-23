@@ -372,3 +372,402 @@ def test_prepare_extender_latent_workflow(monkeypatch):
     assert by_id[3]["widgets_values"][0] == "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors"
     assert by_id[13]["mode"] == 4
     assert all("widgets" not in n for n in g["nodes"])
+
+
+def test_decorate_app_nodes_preserves_primitive_boolean_and_int_types(monkeypatch):
+    from gate.config import Settings
+    from gate.plan import build_plan
+    from gate.profiles import load_profile
+
+    h3_prof = load_profile(ROOT / "profiles/examples/minimax-h3-image")
+    h3_plan = build_plan(h3_prof, Settings.from_env({"AUTH_DISABLED": "true"}), ["h3-t2i", "h3-edit"], actual_accelerator="L4")
+    monkeypatch.setattr(setup, "PLAN", h3_plan)
+    wf_edit = next(w for w in h3_plan["workflows"] if w["id"] == "h3-edit")
+    g_edit = setup.prepare_workflow(wf_edit, wf_edit["inline"].encode(), "app")
+    by_id = {n["id"]: n for n in g_edit["nodes"]}
+
+    # Node 61 is PrimitiveBoolean (value = True): backing slot MUST be BOOLEAN, never STRING
+    slot_61 = next(s for s in by_id[61]["inputs"] if s.get("name") == "value")
+    assert slot_61["type"] == "BOOLEAN"
+    assert slot_61["label"] == "提示词增强"
+    assert slot_61["widget"] == {"name": "value"}
+
+    # Node 43 is PrimitiveStringMultiline: backing slot stays STRING
+    slot_43 = next(s for s in by_id[43]["inputs"] if s.get("name") == "value")
+    assert slot_43["type"] == "STRING"
+    assert slot_43["label"] == "提示词"
+
+    # Node 56 (ResizeImageMaskNode) resize_type.megapixels MUST stay FLOAT (not INT even though default is 4)
+    slot_56 = next(s for s in by_id[56]["inputs"] if s.get("name") == "resize_type.megapixels")
+    assert slot_56["type"] == "FLOAT"
+
+    # Node 45 (LoadImage) image MUST stay IMAGE (not STRING)
+    slot_45 = next(s for s in by_id[45]["inputs"] if s.get("name") == "image")
+    assert slot_45["type"] == "IMAGE"
+
+    # h3-t2i Node 14 (ResolutionSelector): aspect_ratio -> COMBO, megapixels -> FLOAT
+    wf_t2i = next(w for w in h3_plan["workflows"] if w["id"] == "h3-t2i")
+    g_t2i = setup.prepare_workflow(wf_t2i, wf_t2i["inline"].encode(), "app")
+    t2i_by_id = {n["id"]: n for n in g_t2i["nodes"]}
+    assert next(s for s in t2i_by_id[14]["inputs"] if s.get("name") == "aspect_ratio")["type"] == "COMBO"
+    assert next(s for s in t2i_by_id[14]["inputs"] if s.get("name") == "megapixels")["type"] == "FLOAT"
+
+    # Flux2-Klein node 75 (PrimitiveInt / multi-int width & height): backing slots are INT
+    fk_prof = load_profile(ROOT / "profiles/examples/flux-klein")
+    fk_plan = build_plan(fk_prof, Settings.from_env({"AUTH_DISABLED": "true"}), ["flux2-klein-t2i"], actual_accelerator="L4")
+    monkeypatch.setattr(setup, "PLAN", fk_plan)
+    wf_fk = next(w for w in fk_plan["workflows"] if w["id"] == "flux2-klein-t2i")
+    g_fk = setup.prepare_workflow(wf_fk, wf_fk["inline"].encode(), "app")
+    fk_by_id = {n["id"]: n for n in g_fk["nodes"]}
+    for s in fk_by_id[75].get("inputs") or []:
+        if s.get("name") in ("value", "value_1"):
+            assert s["type"] == "INT"
+
+    # KIT_JS must check window.__kitLoadedWf + graph nodes so F5 reload never skips loadGraphData
+    assert "window.__kitLoadedWf === info.default_workflow" in setup.KIT_JS
+
+
+def test_overlay_bridge_subgraph_penetration_f5_reload_and_legacy_vm_sanitization(tmp_path):
+    import shutil
+    import subprocess
+
+    if not shutil.which("node"):
+        pytest.skip("node binary not available")
+
+    overlay_path = ROOT / "apps/gate/web/overlay.js"
+    t2i_path = ROOT / "profiles/examples/minimax-h3-image/workflows/official_minimax_h3_image_t2i.json"
+    edit_path = ROOT / "profiles/examples/minimax-h3-image/workflows/official_minimax_h3_image_edit.json"
+
+    node_script = r"""
+const fs = require("fs");
+const [overlayPath, t2iPath, editPath] = process.argv.slice(2);
+const rawT2i = JSON.parse(fs.readFileSync(t2iPath, "utf8"));
+const legacyEdit = JSON.parse(fs.readFileSync(editPath, "utf8"));
+// Simulate an already-running pre-0.7.5 Colab VM where node 61 had a mis-typed STRING slot injected
+const n61 = legacyEdit.nodes.find((n) => n.id === 61);
+n61.inputs = [{ name: "value", type: "STRING", widget: { name: "value" }, label: "提示词增强", link: null }];
+
+const postedBodies = [];
+const sessionStore = new Map([["kit.loaded_wf", "h3-t2i.json"]]); // Simulate stale sessionStorage across F5 reload!
+
+function hydrateFakeLiteGraph(wfJson) {
+  const sgDefs = new Map();
+  for (const sg of (wfJson.definitions?.subgraphs || [])) {
+    sgDefs.set(sg.id, sg);
+  }
+  const makeWidgets = (n, isSg) => {
+    const named = n.widgets_values_named || {};
+    const out = [];
+    for (const [k, v] of Object.entries(named)) {
+      if (isSg && (k === "width" || k === "height")) continue; // Linked slots omitted from outer widgets!
+      const w = {
+        name: k,
+        type: typeof v === "boolean" ? "toggle" : (typeof v === "number" ? "number" : "customtext"),
+        value: v,
+        storeValue: v,
+        setValue(next) {
+          this.storeValue = next;
+          this.value = next;
+        },
+      };
+      out.push(w);
+      if (k === "seed") {
+        // Virtual control_after_generate widget shifts node.widgets indices relative to widgets_values!
+        out.push({ name: "control_after_generate", type: "combo", value: "randomize" });
+      }
+    }
+    return out;
+  };
+  const buildGraph = (nodesArr, linksArr) => {
+    const liveNodes = nodesArr.map((raw) => {
+      const n = JSON.parse(JSON.stringify(raw));
+      const sgDef = sgDefs.get(n.type);
+      n.widgets = makeWidgets(n, Boolean(sgDef));
+      if (sgDef) {
+        const innerG = buildGraph(sgDef.nodes, sgDef.links);
+        innerG.inputs = JSON.parse(JSON.stringify(sgDef.inputs));
+        innerG.links = JSON.parse(JSON.stringify(sgDef.links));
+        n.subgraph = innerG;
+      }
+      return n;
+    });
+    return {
+      _nodes: liveNodes,
+      nodes: liveNodes,
+      links: linksArr || [],
+      setDirtyCanvas() {},
+      getNodeById(id) {
+        return liveNodes.find((x) => String(x.id) === String(id)) || null;
+      },
+    };
+  };
+  return buildGraph(wfJson.nodes || [], wfJson.links || []);
+}
+
+let loadCount = 0;
+// Pre-populate graph with a stale localStorage-restored sibling workflow (same outer node IDs!)
+const fakeApp = {
+  canvas: {},
+  graph: hydrateFakeLiteGraph(rawT2i),
+  api: { clientId: "cid-test", addEventListener() {} },
+  async loadGraphData(wf) {
+    loadCount += 1;
+    this.graph = hydrateFakeLiteGraph(wf);
+  },
+  async graphToPrompt() {
+    // Simulate ComfyUI 1.59 store-backed compilation: reads inner subgraph node storeValue (NOT outer w.value!)
+    const out = {};
+    for (const n of this.graph._nodes) {
+      if (n.subgraph) {
+        for (const innerN of n.subgraph._nodes) {
+          const inpObj = {};
+          for (const iw of innerN.widgets) {
+            if (iw.name !== "control_after_generate") inpObj[iw.name] = iw.storeValue;
+          }
+          out[`${n.id}:${innerN.id}`] = { class_type: innerN.type, inputs: inpObj };
+        }
+      } else {
+        const inpObj = {};
+        for (const w of n.widgets) {
+          if (w.name !== "control_after_generate") inpObj[w.name] = w.storeValue;
+        }
+        out[String(n.id)] = { class_type: n.type, inputs: inpObj };
+      }
+    }
+    return { output: out, workflow: {} };
+  },
+};
+
+global.window = global;
+global.self = global;
+global.top = global;
+global.document = { querySelector: () => null, querySelectorAll: () => [] };
+global.sessionStorage = {
+  getItem: (k) => sessionStore.has(k) ? sessionStore.get(k) : null,
+  setItem: (k, v) => sessionStore.set(k, String(v)),
+};
+global.app = fakeApp;
+global.fetch = async (url, opts) => {
+  if (url.startsWith("/kit/info")) {
+    return { ok: true, json: async () => ({ default_workflow: "h3-t2i.json", default_view: "app" }) };
+  }
+  if (url.includes("h3-t2i")) {
+    return { ok: true, json: async () => JSON.parse(JSON.stringify(rawT2i)) };
+  }
+  if (url.includes("h3-edit")) {
+    return { ok: true, json: async () => JSON.parse(JSON.stringify(legacyEdit)) };
+  }
+  if (url === "/prompt") {
+    const parsed = JSON.parse(opts.body);
+    postedBodies.push(parsed);
+    return { ok: true, status: 200, json: async () => ({ prompt_id: "pid-1", job_id: "job-1" }) };
+  }
+  return { ok: false, status: 404, json: async () => ({}) };
+};
+
+// Intercept initial 800ms openDefault timer so we can await it deterministically
+let openDefaultFn = null;
+const origSetTimeout = global.setTimeout;
+global.setTimeout = (fn, ms) => {
+  if (ms === 800 && !openDefaultFn) {
+    openDefaultFn = fn;
+    return 0;
+  }
+  return origSetTimeout(fn, ms);
+};
+
+require(overlayPath);
+
+(async () => {
+  const bridge = global.window.__kitBridge;
+  // Before openDefault completes, bridge.isReady() MUST be false even though fakeApp.graph has localStorage nodes!
+  if (bridge.isReady() !== false) {
+    throw new Error("Expected bridge.isReady() to be false before openDefault workflowReady");
+  }
+  // 1. Verify F5 reload loads fresh h3-t2i even when sessionStorage had "h3-t2i.json" and localStorage had stale nodes!
+  await openDefaultFn();
+  if (loadCount !== 1) throw new Error("Expected openDefault to load workflow on F5 graph, got " + loadCount);
+  if (bridge.isReady() !== true) throw new Error("Expected bridge.isReady() to be true after openDefault");
+  const n23 = fakeApp.graph.getNodeById(23);
+  const origModelSlot = n23.widgets_values[7]; // Must never be corrupted by index-shifted writes!
+
+  // 2. Turn OFF Prompt Enhancer on SubgraphNode 23 and compile!
+  await bridge.compileAndSubmit({
+    widgetValues: [
+      { nodeId: 23, widgetName: "replace", requestedName: "replace", value: "A red sports car" },
+      { nodeId: 23, widgetName: "switch", requestedName: "switch", value: false },
+    ],
+    randomizeSeeds: true,
+    seedTargets: [{ nodeId: 23, widgetName: "seed" }],
+  });
+
+  if (n23.widgets_values[7] !== origModelSlot) {
+    throw new Error("widgets_values model slot corrupted: " + n23.widgets_values[7]);
+  }
+  const subPrompt = postedBodies[0].prompt;
+  if (subPrompt["23:22"].inputs.switch !== false) {
+    throw new Error("Inner ComfySwitchNode 23:22 switch was NOT false: " + JSON.stringify(subPrompt["23:22"]));
+  }
+  if (subPrompt["23:24"].inputs.value !== "A red sports car") {
+    throw new Error("Inner user_prompt 23:24 value mismatch: " + JSON.stringify(subPrompt["23:24"]));
+  }
+
+  // 3. Load legacy VM's h3-edit.json: verify PrimitiveBoolean slot sanitization & auto-bound restoreValue!
+  await bridge.loadWorkflow("h3-edit");
+  const live61 = fakeApp.graph.getNodeById(61);
+  if (live61.inputs[0].type !== "BOOLEAN") {
+    throw new Error("Legacy VM PrimitiveBoolean slot was NOT sanitized to BOOLEAN: " + live61.inputs[0].type);
+  }
+
+  await bridge.compileAndSubmit({
+    widgetValues: [
+      {
+        nodeId: 43,
+        widgetName: "value",
+        requestedName: "value",
+        value: "Edit <Picture 1>. 换成浅米色针织开衫",
+        restoreValue: "换成浅米色针织开衫",
+      },
+      { nodeId: 61, widgetName: "value", requestedName: "value", value: false },
+    ],
+    randomizeSeeds: false,
+    seedTargets: [],
+  });
+
+  const editPrompt = postedBodies[1].prompt;
+  if (editPrompt["61"].inputs.value !== false) {
+    throw new Error("h3-edit node 61 switch was NOT false: " + JSON.stringify(editPrompt["61"]));
+  }
+  if (editPrompt["43"].inputs.value !== "Edit <Picture 1>. 换成浅米色针织开衫") {
+    throw new Error("h3-edit node 43 compiled prompt mismatch: " + JSON.stringify(editPrompt["43"]));
+  }
+  const live43 = fakeApp.graph.getNodeById(43);
+  const w43 = live43.widgets.find((w) => w.name === "value");
+  if (w43.value !== "换成浅米色针织开衫") {
+    throw new Error("restoreValue did NOT restore clean user text on live widget: " + w43.value);
+  }
+  console.log("OVERLAY_BRIDGE_OK");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    script_file = tmp_path / "run_overlay_test.js"
+    script_file.write_text(node_script, encoding="utf-8")
+    res = subprocess.run(
+        ["node", str(script_file), str(overlay_path), str(t2i_path), str(edit_path)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert res.returncode == 0, f"overlay bridge test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "OVERLAY_BRIDGE_OK" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_job_manager_records_node_type_and_exception_type_on_execution_error(tmp_path):
+    from aiohttp import web
+    from gate.config import Settings
+    from gate.db import GateDB
+    from gate.profiles import load_all
+    from gate.proxy import Proxy
+    from gate.queue import JobManager
+    from gate.session import Session
+    from gate.state import State
+    from gate.storage import LocalArchiveStore
+    from tests.fakes import FakeColab
+
+    async def fake_comfy_prompt(request):
+        body = await request.json()
+        return web.json_response({"prompt_id": body.get("prompt_id") or "pid-err"})
+
+    async def fake_comfy_history(request):
+        pid = request.match_info["pid"]
+        return web.json_response({
+            pid: {
+                "outputs": {},
+                "status": {
+                    "status_str": "error",
+                    "completed": False,
+                    "messages": [
+                        [
+                            "execution_error",
+                            {
+                                "node_id": "44",
+                                "node_type": "JsonExtractString",
+                                "exception_type": "JSONDecodeError",
+                                "exception_message": "Expecting value: line 1 column 1 (char 0)",
+                            },
+                        ]
+                    ],
+                },
+            }
+        })
+
+    backend_app = web.Application()
+    backend_app.router.add_post("/prompt", fake_comfy_prompt)
+    backend_app.router.add_get("/history/{pid}", fake_comfy_history)
+    runner = web.AppRunner(backend_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        settings = Settings.from_env({
+            "AUTH_DISABLED": "true",
+            "STATE_DIR": str(tmp_path / "state"),
+            "COLAB_TUNNEL_HOST": f"http://127.0.0.1:{port}",
+        })
+        profs = load_all(settings.profiles, ROOT)
+        sess = Session(settings, FakeColab(), profs)
+        sess.machine.profile = "minimax-h3-image"
+        sess.machine.to(State.ALLOCATING)
+        sess.machine.to(State.INSTALLING)
+        sess.machine.to(State.READY)
+
+        proxy = Proxy(f"http://127.0.0.1:{port}", "", lambda: None, lambda: None, lambda: None)
+        db = GateDB(tmp_path / "state" / "gate.db")
+        store = LocalArchiveStore(tmp_path / "archive")
+        jm = JobManager(settings, sess, proxy, db, store, thumbs_dir=tmp_path / "thumbs", poll_interval_s=0.05)
+
+        job = await jm.enqueue_prompt(
+            {"43": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "Edit <Picture 1>. 换装"}}},
+            profile_id="minimax-h3-image",
+            workflow_id="h3-edit",
+        )
+        assert job["prompt_text"] == "Edit <Picture 1>. 换装"
+        await jm._execute_job(job)
+
+        failed = db.get_job(job["id"])
+        assert failed is not None
+        assert failed["status"] == "failed"
+        assert failed["error_node"] == "44 (JsonExtractString)"
+        assert failed["error_message"] == "JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
+
+        # Now test retry_job(..., disable_enhancer=True) on an h3-edit-shaped graph with an unrelated custom_size switch!
+        edit_job = await jm.enqueue_prompt(
+            {
+                "45": {"class_type": "LoadImage", "inputs": {"image": "portrait.png"}},
+                "43": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "换成深色西装"}},
+                "61": {"class_type": "PrimitiveBoolean", "inputs": {"value": True}},
+                "34": {"class_type": "TextGenerateV2", "inputs": {"prompt": ["43", 0]}},
+                "44": {"class_type": "JsonExtractString", "inputs": {"json_string": ["34", 0]}},
+                "41": {"class_type": "ComfySwitchNode", "inputs": {"on_false": ["43", 0], "on_true": ["44", 0], "switch": ["61", 0]}},
+                "99": {"class_type": "ComfySwitchNode", "inputs": {"on_false": 1024, "on_true": 2048, "switch": True}},
+            },
+            profile_id="minimax-h3-image",
+            workflow_id="h3-edit",
+        )
+        db.update_job_status(edit_job["id"], "failed", error_node="44 (JsonExtractString)", error_message="JSONDecodeError")
+        retried, code = await jm.retry_job(edit_job["id"], disable_enhancer=True)
+        assert code == "" and retried is not None and retried["status"] == "queued"
+        rp = db.get_job(edit_job["id"], include_prompt=True)["prompt"]
+        assert rp["61"]["inputs"]["value"] is False
+        assert rp["43"]["inputs"]["value"] == "Edit <Picture 1>. 换成深色西装"
+        # Unrelated non-enhancer switch 99 must stay untouched!
+        assert rp["99"]["inputs"]["switch"] is True
+        await proxy.close()
+    finally:
+        await runner.cleanup()
+

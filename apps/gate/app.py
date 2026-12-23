@@ -1218,7 +1218,9 @@ async def sync_jobs_route(request: web.Request) -> web.Response:
 
 async def retry_job_route(request: web.Request) -> web.Response:
     job_id = request.match_info["job_id"]
-    job, code = await request.app[JOBS].retry_job(job_id)
+    body = await _body(request)
+    disable_enh = bool(body.get("disable_enhancer")) if isinstance(body, dict) else False
+    job, code = await request.app[JOBS].retry_job(job_id, disable_enhancer=disable_enh)
     if not job:
         return err(404, "not_found", f"job {job_id!r} not found")
     if code == "already_active":

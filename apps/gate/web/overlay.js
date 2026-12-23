@@ -8,6 +8,7 @@
 
   let activeWorkflowId = "";
   let defaultOpened = false;
+  let workflowReady = false;
   let apiBound = false;
   let currentExecNodeId = "";
 
@@ -288,17 +289,270 @@
     for (const u of urls) {
       try {
         const r = await fetch(u, { cache: "no-store" });
-        if (r.ok) return await r.json();
+        if (r.ok) return sanitizeWorkflowJson(await r.json());
       } catch (_) { /* try next */ }
     }
     return null;
+  }
+
+  function sanitizeWorkflowJson(wf) {
+    if (!wf || typeof wf !== "object") return wf;
+    const fixNodes = (nodes) => {
+      if (!Array.isArray(nodes)) return;
+      for (const n of nodes) {
+        if (!n || typeof n !== "object" || !Array.isArray(n.inputs)) continue;
+        const ntype = String(n.type || "");
+        const expectedPrimitiveType =
+          ntype === "PrimitiveBoolean" ? "BOOLEAN"
+            : ntype === "PrimitiveInt" ? "INT"
+            : ntype === "PrimitiveFloat" ? "FLOAT"
+            : "";
+        for (const slot of n.inputs) {
+          if (!slot || typeof slot !== "object") continue;
+          if (expectedPrimitiveType && slot.link == null && slot.type !== expectedPrimitiveType) {
+            slot.type = expectedPrimitiveType;
+          } else if (
+            slot.link == null &&
+            slot.type === "STRING" &&
+            (slot.name === "value" || slot.name === "value_1") &&
+            n.widgets_values_named &&
+            typeof n.widgets_values_named === "object" &&
+            typeof n.widgets_values_named[slot.name] === "boolean"
+          ) {
+            slot.type = "BOOLEAN";
+          }
+        }
+      }
+    };
+    fixNodes(wf.nodes);
+    const sgs = wf.definitions?.subgraphs;
+    if (Array.isArray(sgs)) {
+      for (const sg of sgs) {
+        if (sg && typeof sg === "object") fixNodes(sg.nodes);
+      }
+    }
+    return wf;
+  }
+
+  function hasCleanLoadedGraph(graph, wf) {
+    if (!graph || !wf || !Array.isArray(wf.nodes) || wf.nodes.length === 0) return false;
+    for (const wn of wf.nodes) {
+      if (!wn || wn.id == null) continue;
+      const live = findNode(graph, wn.id);
+      if (!live) return false;
+      if (wn.type && String(live.type || "") !== String(wn.type)) return false;
+      const ltype = String(live.type || "");
+      const expectPrim =
+        ltype === "PrimitiveBoolean" ? "BOOLEAN"
+          : ltype === "PrimitiveInt" ? "INT"
+          : ltype === "PrimitiveFloat" ? "FLOAT"
+          : "";
+      if (expectPrim && Array.isArray(live.inputs)) {
+        if (live.inputs.some((inp) => inp && inp.link == null && inp.type !== expectPrim)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function coerceWidgetValue(node, w, rawVal) {
+    const ntype = String(node?.type || "");
+    const wtype = String(w?.type || "").toLowerCase();
+    if (ntype === "PrimitiveBoolean" || typeof w?.value === "boolean" || wtype === "toggle") {
+      if (typeof rawVal === "string") {
+        const s = rawVal.trim().toLowerCase();
+        if (s === "false" || s === "0" || s === "off" || s === "no" || s === "") return false;
+        if (s === "true" || s === "1" || s === "on" || s === "yes") return true;
+      }
+      return Boolean(rawVal);
+    }
+    if (ntype === "PrimitiveInt" || ntype === "PrimitiveFloat" || typeof w?.value === "number" || wtype === "number") {
+      const num = Number(rawVal);
+      if (Number.isFinite(num)) {
+        return ntype === "PrimitiveInt" ? Math.trunc(num) : num;
+      }
+    }
+    return rawVal;
+  }
+
+  function applyDirectWidgetMutation(a, node, w, rawVal) {
+    if (!node || !w) return undefined;
+    const val = coerceWidgetValue(node, w, rawVal);
+    let setViaMethod = false;
+    if (typeof w.setValue === "function") {
+      try {
+        w.setValue(val, { node, canvas: a?.canvas });
+        setViaMethod = true;
+      } catch (_) {
+        try {
+          w.setValue(val);
+          setViaMethod = true;
+        } catch (_2) { /* fall back to direct assignment */ }
+      }
+    }
+    w.value = val;
+    if (!setViaMethod && typeof w.callback === "function") {
+      try { w.callback(val, a?.canvas, node); } catch (_) { /* ignore */ }
+    }
+    if (node.widgets_values_named && typeof node.widgets_values_named === "object") {
+      if (w.name) node.widgets_values_named[w.name] = val;
+    }
+    // Never index-write widgets_values on SubgraphNodes or nodes where linked/virtual slots shifted array length!
+    const isSubgraphNode = Boolean(node.subgraph || node.innerGraph);
+    if (
+      !isSubgraphNode &&
+      Array.isArray(node.widgets_values) &&
+      Array.isArray(node.widgets) &&
+      node.widgets.length === node.widgets_values.length
+    ) {
+      const idx = node.widgets.indexOf(w);
+      if (idx >= 0) node.widgets_values[idx] = val;
+    }
+    return val;
+  }
+
+  function lookupSubgraphLink(sgLinks, linkId) {
+    if (!sgLinks || linkId == null) return null;
+    if (sgLinks instanceof Map) {
+      return sgLinks.get(linkId) || sgLinks.get(Number(linkId)) || sgLinks.get(String(linkId)) || null;
+    }
+    if (Array.isArray(sgLinks)) {
+      for (const entry of sgLinks) {
+        if (!entry) continue;
+        if (Array.isArray(entry) && String(entry[0]) === String(linkId)) {
+          return {
+            id: entry[0],
+            origin_id: entry[1],
+            origin_slot: entry[2],
+            target_id: entry[3],
+            target_slot: entry[4],
+          };
+        }
+        if (typeof entry === "object" && String(entry.id) === String(linkId)) {
+          return entry;
+        }
+      }
+      return null;
+    }
+    if (typeof sgLinks === "object") {
+      const direct = sgLinks[linkId] || sgLinks[String(linkId)];
+      if (direct) return direct;
+      for (const v of Object.values(sgLinks)) {
+        if (v && typeof v === "object" && String(v.id) === String(linkId)) return v;
+      }
+    }
+    return null;
+  }
+
+  function resolveSubgraphTargets(node, widgetName, actualWName, prefix = "") {
+    const sg = node?.subgraph || node?.innerGraph;
+    if (!sg || !Array.isArray(sg.inputs)) return [];
+    const basePrefix = prefix ? `${prefix}:${node.id}` : String(node.id);
+    const targets = [];
+    for (const sgInp of sg.inputs) {
+      if (!sgInp) continue;
+      const matchesName =
+        sgInp.name === widgetName ||
+        (actualWName && sgInp.name === actualWName) ||
+        sgInp.label === widgetName;
+      if (!matchesName) continue;
+      const backingW = sgInp._widget || sgInp.widget;
+      if (backingW && typeof backingW === "object" && ("value" in backingW || typeof backingW.setValue === "function")) {
+        targets.push({ kind: "backing", backingW, sgInp });
+      }
+      const linkIds = Array.isArray(sgInp.linkIds)
+        ? sgInp.linkIds
+        : (Array.isArray(sgInp.links) ? sgInp.links : []);
+      for (const lid of linkIds) {
+        const lk = lookupSubgraphLink(sg.links, lid);
+        if (!lk || lk.target_id == null) continue;
+        const innerNode = findNode(sg, lk.target_id);
+        if (!innerNode) continue;
+        const tSlot = Array.isArray(innerNode.inputs) ? innerNode.inputs[lk.target_slot] : null;
+        const innerWName = tSlot?.widget?.name || tSlot?.name || sgInp.name || widgetName;
+        const innerW = findWidget(innerNode, innerWName);
+        targets.push({
+          kind: "inner",
+          sg,
+          innerNode,
+          innerW,
+          innerFieldName: tSlot?.name || innerW?.name || innerWName,
+          flatNodeId: `${basePrefix}:${innerNode.id}`,
+        });
+        if (innerNode.subgraph || innerNode.innerGraph) {
+          targets.push(...resolveSubgraphTargets(innerNode, innerWName, innerW?.name, basePrefix));
+        }
+      }
+    }
+    return targets;
+  }
+
+  function enforceOverridesOnCompiledOutput(graph, compiledOut, overrides) {
+    if (!graph || !compiledOut || typeof compiledOut !== "object" || !Array.isArray(overrides)) return;
+    for (const ov of overrides) {
+      if (!ov || ov.nodeId == null || !ov.widgetName || ov.value === undefined) continue;
+      const node = findNode(graph, ov.nodeId);
+      const w = node ? findWidget(node, ov.widgetName) : null;
+      const coerced = coerceWidgetValue(node, w, ov.value);
+      const topEntry = compiledOut[String(ov.nodeId)];
+      if (topEntry && typeof topEntry === "object" && topEntry.inputs && typeof topEntry.inputs === "object") {
+        const candKeys = [w?.name, ov.widgetName, ov.requestedName].filter(Boolean);
+        let patchedKey = "";
+        for (const k of candKeys) {
+          if (k in topEntry.inputs && !Array.isArray(topEntry.inputs[k])) {
+            topEntry.inputs[k] = coerced;
+            patchedKey = k;
+            break;
+          }
+        }
+        if (!patchedKey && node && /^Primitive(Boolean|Int|Float|String|StringMultiline)$/i.test(String(node.type || ""))) {
+          if (!Array.isArray(topEntry.inputs.value)) {
+            topEntry.inputs.value = coerced;
+          }
+        }
+      }
+      if (node && (node.subgraph || node.innerGraph)) {
+        const targets = resolveSubgraphTargets(node, ov.requestedName || ov.widgetName, w?.name);
+        for (const tgt of targets) {
+          if (tgt.kind !== "inner") continue;
+          const subEntry = compiledOut[tgt.flatNodeId];
+          if (!subEntry || typeof subEntry !== "object" || !subEntry.inputs || typeof subEntry.inputs !== "object") continue;
+          const innerVal = coerceWidgetValue(tgt.innerNode, tgt.innerW, ov.value);
+          const fKeys = [tgt.innerFieldName, tgt.innerW?.name].filter(Boolean);
+          for (const fk of fKeys) {
+            if (fk in subEntry.inputs) {
+              const cur = subEntry.inputs[fk];
+              if (!Array.isArray(cur)) {
+                subEntry.inputs[fk] = innerVal;
+              } else if (cur.length >= 1) {
+                const upstream = compiledOut[String(cur[0])];
+                const upClass = String(upstream?.class_type || "");
+                if (upstream && /^Primitive(Boolean|Int|Float|String|StringMultiline)$/i.test(upClass) && upstream.inputs && !Array.isArray(upstream.inputs.value)) {
+                  upstream.inputs.value = innerVal;
+                }
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
   }
 
   const bridge = {
     isReady() {
       const a = comfy();
       bindApiEvents();
-      return Boolean(a && typeof a.loadGraphData === "function" && a.graph && typeof a.graphToPrompt === "function");
+      const liveNodes = a?.graph?._nodes || a?.graph?.nodes || [];
+      return Boolean(
+        workflowReady &&
+        a &&
+        typeof a.loadGraphData === "function" &&
+        a.graph &&
+        liveNodes.length > 0 &&
+        typeof a.graphToPrompt === "function"
+      );
     },
     getActiveWorkflowId() {
       return activeWorkflowId;
@@ -315,6 +569,8 @@
       const fname = wfId.endsWith(".json") ? wfId : `${wfId}.json`;
       await a.loadGraphData(wf, true, true, fname);
       activeWorkflowId = wfId.replace(/\.json$/i, "");
+      workflowReady = true;
+      window.__kitLoadedWf = fname;
       sessionStorage.setItem("kit.loaded_wf", fname);
       notifyParent("workflow_loaded", { workflowId: activeWorkflowId });
       return true;
@@ -411,17 +667,30 @@
       const node = findNode(a.graph, nodeId);
       if (!node) return false;
       const w = findWidget(node, widgetName);
-      if (!w) return false;
-      w.value = newValue;
-      if (typeof w.callback === "function") {
-        try { w.callback(newValue, a.canvas, node); } catch (_) { /* ignore */ }
+      let wroteAny = false;
+      if (w) {
+        applyDirectWidgetMutation(a, node, w, newValue);
+        wroteAny = true;
       }
-      if (Array.isArray(node.widgets_values)) {
-        const idx = node.widgets.indexOf(w);
-        if (idx >= 0 && idx < node.widgets_values.length) {
-          node.widgets_values[idx] = newValue;
+      if (node.subgraph || node.innerGraph) {
+        const targets = resolveSubgraphTargets(node, widgetName, w?.name);
+        for (const tgt of targets) {
+          if (tgt.kind === "backing") {
+            const coerced = coerceWidgetValue(node, w || tgt.backingW, newValue);
+            if (typeof tgt.backingW.setValue === "function") {
+              try { tgt.backingW.setValue(coerced); } catch (_) { tgt.backingW.value = coerced; }
+            } else {
+              tgt.backingW.value = coerced;
+            }
+            wroteAny = true;
+          } else if (tgt.kind === "inner" && tgt.innerNode && tgt.innerW) {
+            applyDirectWidgetMutation(a, tgt.innerNode, tgt.innerW, newValue);
+            tgt.sg?.setDirtyCanvas?.(true, true);
+            wroteAny = true;
+          }
         }
       }
+      if (!wroteAny) return false;
       a.graph.setDirtyCanvas?.(true, true);
       return true;
     },
@@ -431,6 +700,29 @@
         throw new Error("ComfyUI 引擎尚未就绪");
       }
       bindApiEvents();
+
+      const effectiveOverrides = [];
+      const postCompileRestores = [];
+      if (Array.isArray(options.widgetValues)) {
+        for (const item of options.widgetValues) {
+          if (!item || item.nodeId == null || !item.widgetName || item.value === undefined) continue;
+          bridge.writeWidgetValue(item.nodeId, item.widgetName, item.value);
+          effectiveOverrides.push({
+            nodeId: item.nodeId,
+            widgetName: item.widgetName,
+            requestedName: item.requestedName || item.widgetName,
+            value: item.value,
+          });
+          if (item.restoreValue !== undefined && item.restoreValue !== item.value) {
+            postCompileRestores.push({
+              nodeId: item.nodeId,
+              widgetName: item.widgetName,
+              value: item.restoreValue,
+            });
+          }
+        }
+      }
+
       const COMFY_MAX_SEED = 1125899906842624; // 2^50 (15-16 digits, matching ComfyUI native seed range)
       const genSeed = (minOpt, maxOpt) => {
         const lo = (typeof minOpt === "number" && Number.isFinite(minOpt) && minOpt >= 0) ? Math.floor(minOpt) : 0;
@@ -459,12 +751,29 @@
             widgetName: w ? w.name : t.widgetName,
             value: nextSeed,
           });
+          effectiveOverrides.push({
+            nodeId: t.nodeId,
+            widgetName: w ? w.name : t.widgetName,
+            requestedName: t.widgetName,
+            value: nextSeed,
+          });
         }
       }
-      const compiled = await a.graphToPrompt();
+
+      let compiled;
+      try {
+        compiled = await a.graphToPrompt();
+      } finally {
+        for (const r of postCompileRestores) {
+          bridge.writeWidgetValue(r.nodeId, r.widgetName, r.value);
+        }
+      }
+      enforceOverridesOnCompiledOutput(a.graph, compiled?.output, effectiveOverrides);
+
       const api = comfyApi();
       const body = {
         client_id: api?.clientId || sessionStorage.getItem("kit.client_id") || undefined,
+        workflow_id: activeWorkflowId || undefined,
         prompt: compiled.output,
         extra_data: {
           extra_pnginfo: { workflow: compiled.workflow },
@@ -499,22 +808,34 @@
       const info = await (await fetch("/kit/info", { cache: "no-store" })).json();
       if (info?.default_workflow) {
         const wfId = String(info.default_workflow).replace(/\.json$/i, "");
-        if (sessionStorage.getItem("kit.loaded_wf") !== info.default_workflow) {
-          let res = await fetch("/kit/workflow", { cache: "no-store" });
-          if (!res.ok) res = await fetch("/kit/workflows/" + encodeURIComponent(info.default_workflow), { cache: "no-store" });
-          if (!res.ok) res = await fetch("/default_workflow", { cache: "no-store" });
-          if (!res.ok) res = await fetch("/api/userdata/workflows/" + encodeURIComponent(info.default_workflow), { cache: "no-store" });
-          if (res.ok) {
-            const wf = await res.json();
-            await a.loadGraphData(wf, true, true, info.default_workflow);
-            sessionStorage.setItem("kit.loaded_wf", info.default_workflow);
+        let wf = await fetchWorkflowJson(info.default_workflow);
+        if (!wf) {
+          for (const fallbackUrl of ["/kit/workflow", "/default_workflow"]) {
+            try {
+              const r = await fetch(fallbackUrl, { cache: "no-store" });
+              if (r.ok) {
+                wf = sanitizeWorkflowJson(await r.json());
+                break;
+              }
+            } catch (_) { /* ignore */ }
           }
+        }
+        const alreadyLoadedByKitJs =
+          window.__kitLoadedWf === info.default_workflow &&
+          hasCleanLoadedGraph(a.graph, wf);
+        if (wf && !alreadyLoadedByKitJs) {
+          await a.loadGraphData(wf, true, true, info.default_workflow);
+          window.__kitLoadedWf = info.default_workflow;
+          sessionStorage.setItem("kit.loaded_wf", info.default_workflow);
+        } else if (wf) {
+          window.__kitLoadedWf = info.default_workflow;
         }
         activeWorkflowId = wfId;
       }
     } catch (e) {
       console.warn("[kit] default workflow", e);
     }
+    workflowReady = true;
     notifyParent("bridge_ready", { workflowId: activeWorkflowId });
   }
 

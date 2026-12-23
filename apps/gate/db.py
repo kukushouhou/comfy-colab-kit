@@ -811,6 +811,7 @@ class GateDB:
         *,
         comfy_prompt_id: Any = _UNSET,
         accelerator: Any = _UNSET,
+        prompt_json: Any = _UNSET,
         prompt_text: Any = _UNSET,
         enhanced_prompt: Any = _UNSET,
         error_message: Any = _UNSET,
@@ -824,9 +825,15 @@ class GateDB:
     ) -> dict[str, Any] | None:
         fields: list[str] = ["status = ?"]
         vals: list[Any] = [status]
+        serialized_prompt = (
+            (json.dumps(prompt_json) if not isinstance(prompt_json, str) else prompt_json)
+            if prompt_json is not self._UNSET
+            else self._UNSET
+        )
         mapping = {
             "comfy_prompt_id": comfy_prompt_id,
             "accelerator": accelerator,
+            "prompt_json": serialized_prompt,
             "prompt_text": prompt_text,
             "enhanced_prompt": enhanced_prompt,
             "error_message": error_message,
