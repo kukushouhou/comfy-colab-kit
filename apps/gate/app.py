@@ -1203,6 +1203,7 @@ async def create_job_route(request: web.Request) -> web.Response:
         extra_data=extra_data,
         extra_input_filenames=[str(x) for x in extra_inputs] if extra_inputs else None,
         input_asset_ids=[str(x) for x in input_asset_ids] if input_asset_ids else None,
+        disable_enhancer=bool(body.get("disable_enhancer")),
     )
     return web.json_response(job, status=202)
 
@@ -1282,7 +1283,7 @@ async def archive_asset_route(request: web.Request) -> web.StreamResponse:
         headers = {
             "Accept-Ranges": "bytes",
             "Content-Type": asset["mime"] or "application/octet-stream",
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": "private, max-age=86400, immutable",
         }
         if download:
             headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
@@ -1307,6 +1308,7 @@ async def archive_asset_route(request: web.Request) -> web.StreamResponse:
     headers = {k: v for k, v in out_headers.items() if k.lower() not in ("transfer-encoding", "connection")}
     headers.setdefault("Accept-Ranges", "bytes")
     headers.setdefault("Content-Type", asset["mime"] or "application/octet-stream")
+    headers.setdefault("Cache-Control", "private, max-age=86400, immutable")
     if download:
         headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
     resp = web.StreamResponse(status=status_code, headers=headers)
@@ -1320,13 +1322,19 @@ async def archive_asset_route(request: web.Request) -> web.StreamResponse:
 async def archive_thumb_route(request: web.Request) -> web.StreamResponse:
     asset_id = request.match_info["asset_id"]
     asset = request.app[DB_KEY].get_asset(asset_id)
-    if not asset or not asset.get("thumb_relpath"):
+    if not asset:
         return err(404, "not_found", f"thumbnail for {asset_id!r} not found")
     thumbs_root = request.app[JOBS].thumbs_dir.resolve()
-    thumb_path = (thumbs_root / asset["thumb_relpath"]).resolve()
-    if not thumb_path.is_relative_to(thumbs_root) or not thumb_path.is_file():
-        return err(404, "not_found", f"thumbnail file for {asset_id!r} missing")
-    return web.FileResponse(thumb_path, headers={"Cache-Control": "public, max-age=86400"})
+    thumb_rel = asset.get("thumb_relpath") or ""
+    if thumb_rel:
+        thumb_path = (thumbs_root / thumb_rel).resolve()
+        if thumb_path.is_relative_to(thumbs_root) and thumb_path.is_file():
+            return web.FileResponse(thumb_path, headers={"Cache-Control": "public, max-age=86400, immutable"})
+    if str(asset.get("mime") or "").lower().startswith("image/"):
+        generated = await request.app[JOBS].ensure_asset_thumbnail(asset)
+        if generated is not None and generated.is_relative_to(thumbs_root) and generated.is_file():
+            return web.FileResponse(generated, headers={"Cache-Control": "public, max-age=86400, immutable"})
+    return err(404, "not_found", f"thumbnail for {asset_id!r} not found")
 
 
 async def archive_library_route(request: web.Request) -> web.Response:

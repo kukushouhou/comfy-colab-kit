@@ -882,3 +882,124 @@ async def test_sync_backend_history_archives_untracked_job(tmp_path: Path) -> No
             assert await sync2.json() == {"ok": True, "ingested": 0}
         finally:
             await client.close()
+
+
+@pytest.mark.asyncio
+async def test_pillow_large_png_thumbnail_lazy_backfill_and_enhancer_empty_warning(tmp_path: Path) -> None:
+    from io import BytesIO
+    import os
+    from PIL import Image
+    from gate.app import DB_KEY
+
+    # Build a real >600 KiB noisy 1024x1024 PNG so raw <=512 KiB fallback cannot mask missing Pillow!
+    noise_rgb = os.urandom(1024 * 1024 * 3)
+    big_img = Image.frombytes("RGB", (1024, 1024), noise_rgb)
+    png_buf = BytesIO()
+    big_img.save(png_buf, format="PNG", compress_level=0)
+    large_png_bytes = png_buf.getvalue()
+    assert len(large_png_bytes) > 600 * 1024
+
+    async with FakeComfyBackend() as comfy:
+        comfy.default_output_bytes = large_png_bytes
+        app, client = _make_gate_client(tmp_path, comfy.base_url)
+        await client.start_server()
+        try:
+            await client.post("/_gate/wake", json={"profile": "tiny"})
+            await _wait_for(lambda: app[SESSION].machine.state == State.READY)
+
+            # 1. Submit with enhancer ON + seed=0: verify seed=0 is randomized away from 0,
+            #    and verify silent empty PreviewAny output sets warning_message!
+            enh_prompt = {
+                "43": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "柔和暖光肖像"}},
+                "61": {"class_type": "PrimitiveBoolean", "inputs": {"value": True}},
+                "34": {"class_type": "TextGenerateV2", "inputs": {"prompt": ["43", 0], "sampling_mode.seed": 0}},
+                "44": {"class_type": "JsonExtractString", "inputs": {"json_string": ["34", 0]}},
+                "41": {"class_type": "ComfySwitchNode", "inputs": {"on_false": ["43", 0], "on_true": ["44", 0], "switch": ["61", 0]}},
+                "37": {"class_type": "PreviewAny", "inputs": {"source": ["41", 0]}},
+                "9": {"class_type": "SaveImage", "inputs": {"filename_prefix": "t", "images": ["37", 0]}},
+            }
+            comfy.hold_event = asyncio.Event()
+            p_res = await client.post("/prompt", json={"prompt": enh_prompt, "workflow_id": "h3-edit"})
+            assert p_res.status == 200
+            jid = (await p_res.json())["job_id"]
+
+            await _wait_for(lambda: len(comfy.submitted_prompts) == 1)
+            dispatched = comfy.submitted_prompts[0]
+            assert dispatched["prompt"]["34"]["inputs"]["sampling_mode.seed"] > 0
+
+            # Inject silent empty PreviewAny output ("") into FakeComfyBackend history before completion
+            pid = dispatched["prompt_id"]
+            out_name = f"out_{pid[:8]}.png"
+            comfy.outputs[out_name] = large_png_bytes
+            comfy.history[pid] = {
+                "prompt": [0, pid, dispatched["prompt"], {}, []],
+                "outputs": {
+                    "37": {"text": [""]},
+                    "9": {"images": [{"filename": out_name, "subfolder": "", "type": "output"}]},
+                },
+                "status": {"status_str": "success", "completed": True, "messages": []},
+            }
+            comfy.active_prompts.discard(pid)
+            comfy.hold_event.set()
+
+            await _wait_for(lambda: (app[DB_KEY].get_job(jid) or {}).get("status") == "completed")
+            job = await (await client.get(f"/_gate/jobs/{jid}")).json()
+            assert "提示词增强模型未返回有效描述" in job["warning_message"]
+            out0 = job["outputs"][0]
+            assert out0["has_thumb"] is True
+            assert out0["thumb_relpath"].endswith(".webp")
+
+            # Verify immutable Cache-Control on full asset stream and <100 KiB WebP thumbnail
+            ar = await client.get(out0["url"])
+            assert ar.status == 200
+            assert "immutable" in ar.headers.get("Cache-Control", "")
+            await ar.read()
+
+            tr = await client.get(out0["thumb_url"])
+            assert tr.status == 200
+            thumb_bytes = await tr.read()
+            assert 0 < len(thumb_bytes) < 100 * 1024
+
+            # 2. Simulate a legacy pre-Pillow DB row whose thumb_relpath='' and file on disk is absent:
+            #    GET /_gate/archive/thumbs/{id} must lazily generate & persist the WebP thumbnail!
+            db = app[DB_KEY]
+            old_thumb_file = tmp_path / "thumbs" / out0["thumb_relpath"]
+            old_thumb_file.unlink(missing_ok=True)
+            with db._get_conn() as conn:
+                conn.execute("UPDATE assets SET thumb_relpath = '' WHERE id = ?", (out0["id"],))
+            legacy_asset = db.get_asset(out0["id"])
+            assert legacy_asset is not None and legacy_asset["has_thumb"] is False
+            assert legacy_asset["thumb_url"] == f"/_gate/archive/thumbs/{out0['id']}"
+
+            lazy_tr = await client.get(legacy_asset["thumb_url"])
+            assert lazy_tr.status == 200
+            lazy_bytes = await lazy_tr.read()
+            assert 0 < len(lazy_bytes) < 100 * 1024
+            repaired_asset = db.get_asset(out0["id"])
+            assert repaired_asset is not None and repaired_asset["has_thumb"] is True
+
+            # Reverse/failure assertion: >512 KiB corrupt image asset with empty thumb_relpath returns 404 cleanly
+            bad_bytes = b"not-an-image-" * 50000
+            corrupt_blob = await app[JOBS].store.put_input("deadbeef" * 8, ".png", bad_bytes, "image/png")
+            corrupt_ast = db.upsert_input_asset(
+                sha256="deadbeef" * 8,
+                filename="corrupt.png",
+                mime="image/png",
+                size_bytes=len(bad_bytes),
+                storage_backend=corrupt_blob.storage_backend,
+                storage_key=corrupt_blob.storage_key,
+                thumb_relpath="",
+            )
+            bad_tr = await client.get(f"/_gate/archive/thumbs/{corrupt_ast['id']}")
+            assert bad_tr.status == 404
+            assert db.get_asset(corrupt_ast["id"])["has_thumb"] is False
+
+            # 3. POST /prompt with disable_enhancer=True forces switch False server-side
+            comfy.hold_event = None
+            dis_res = await client.post("/prompt", json={"prompt": enh_prompt, "disable_enhancer": True})
+            assert dis_res.status == 200
+            dis_jid = (await dis_res.json())["job_id"]
+            saved_dis = db.get_job(dis_jid, include_prompt=True)
+            assert saved_dis["prompt"]["61"]["inputs"]["value"] is False
+        finally:
+            await client.close()

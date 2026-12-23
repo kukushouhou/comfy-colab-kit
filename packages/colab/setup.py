@@ -172,10 +172,33 @@ def fetch_range(url, total, out_path):
             except OSError:
                 pass
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    fd = os.open(out_path, os.O_RDWR | os.O_CREAT, 0o644)
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    fd = os.open(out_path, open_flags, 0o644)
     os.ftruncate(fd, total)
     state = {"done": sum(bounds[i][1] - bounds[i][0] + 1 for i in done), "inflight": 0}
     lock = threading.Lock()
+    io_lock = threading.Lock()
+
+    def _pwrite_all(data, offset):
+        if hasattr(os, "pwrite"):
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.pwrite(fd, view[written:], offset + written)
+                if n <= 0:
+                    raise OSError("short pwrite")
+                written += n
+        else:
+            with io_lock:
+                os.lseek(fd, offset, os.SEEK_SET)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write")
+                    written += n
+
     q = queue.Queue()
     for i, b in enumerate(bounds):
         if i not in done:
@@ -212,7 +235,7 @@ def fetch_range(url, total, out_path):
                             if len(buf) >= (8 << 20):
                                 if have + len(buf) > need:
                                     raise RuntimeError("chunk {} overflow ({} > {})".format(i, have + len(buf), need))
-                                os.pwrite(fd, buf, start_b + have)
+                                _pwrite_all(buf, start_b + have)
                                 have += len(buf)
                                 with lock:
                                     state["inflight"] += len(buf)
@@ -220,7 +243,7 @@ def fetch_range(url, total, out_path):
                         if buf:
                             if have + len(buf) > need:
                                 raise RuntimeError("chunk {} overflow ({} > {})".format(i, have + len(buf), need))
-                            os.pwrite(fd, buf, start_b + have)
+                            _pwrite_all(buf, start_b + have)
                             have += len(buf)
                             with lock:
                                 state["inflight"] += len(buf)
@@ -242,22 +265,25 @@ def fetch_range(url, total, out_path):
                     if not any(err.startswith("chunk {}:".format(i)) for err in errors):
                         errors.append("chunk {}: incomplete ({}/{})".format(i, have, need))
 
+    stop_mon = threading.Event()
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(CONNS, max(1, nchunks)))]
     for t in threads:
         t.start()
 
     def report():
-        while any(t.is_alive() for t in threads):
-            time.sleep(1)
+        while not stop_mon.wait(1.0) and any(t.is_alive() for t in threads):
             with lock:
                 n = state["done"] + state["inflight"]
             print("DL_PROGRESS {} {}".format(n, total), flush=True)
     mon = threading.Thread(target=report, daemon=True)
     mon.start()
-    for t in threads:
-        t.join()
-    mon.join(2)
-    os.close(fd)
+    try:
+        for t in threads:
+            t.join()
+        stop_mon.set()
+        mon.join(2)
+    finally:
+        os.close(fd)
     if errors:
         raise RuntimeError("; ".join(errors[:3]))
     if os.path.getsize(out_path) != total:
@@ -395,6 +421,7 @@ class Downloads:
         self.pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
         self.bg_pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
         self.core_done = threading.Event()
+        self._stopped = threading.Event()
         self.futures = {}
         self.t0 = time.time()
 
@@ -421,16 +448,40 @@ class Downloads:
         threading.Thread(target=self._pauser, daemon=True).start()
 
     def all_done(self):
-        return self.files_done >= len(self.models) or bool(self.errors)
+        return self._stopped.is_set() or self.files_done >= len(self.models) or bool(self.errors)
+
+    def stop(self):
+        self._stopped.set()
+        self.core_done.set()
+        with self.lock:
+            procs = list(self.procs.values())
+            self.procs.clear()
+        for p, _ in procs:
+            if p.poll() is None:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        self.bg_pool.shutdown(wait=False, cancel_futures=True)
 
     def _after_core(self, m):
         self.core_done.wait()
-        while self.paused:
-            time.sleep(1)
+        if self._stopped.is_set():
+            return
+        while self.paused and not self._stopped.is_set():
+            if self._stopped.wait(1):
+                return
+        if self._stopped.is_set():
+            return
         return self._one(m)
 
     def _link_after(self, first_id, m):
+        if self._stopped.is_set():
+            return
         self.futures[first_id].result()
+        if self._stopped.is_set():
+            return
         src = next(x for x in self.models if x["id"] == first_id)
         src_target = self._ram_target(src) or f"{COMFY}/models/{src['dest']}"
         dst = f"{COMFY}/models/{m['dest']}"
@@ -448,7 +499,8 @@ class Downloads:
 
     def _pauser(self):
         while not self.all_done():
-            time.sleep(2)
+            if self._stopped.wait(2):
+                return
             want = self.busy()
             if want == self.paused:
                 continue
@@ -465,10 +517,14 @@ class Downloads:
         tmp = f"{HF_TMP}/{m['id']}"
         pausable = not m.get("core")
         attempt = 0
-        while True:
+        while not self._stopped.is_set():
             p = subprocess.Popen([sys.executable, "-c", HF_DL_SCRIPT, repo, fname, rev, tmp, m.get("sha256") or ""],
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
             with self.lock:
+                if self._stopped.is_set():
+                    p.kill()
+                    p.wait()
+                    return
                 self.live[m["id"]] = tmp
                 self.procs[m["id"]] = (p, pausable)
             if pausable and self.paused:
@@ -490,7 +546,12 @@ class Downloads:
             reader.start()
             last, last_t, stalled = -1, time.time(), False
             while p.poll() is None:
-                time.sleep(3)
+                if self._stopped.wait(3):
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+                    break
                 if pausable and self.paused:
                     last_t = time.time()  # paused time is not a stall
                     continue
@@ -511,6 +572,8 @@ class Downloads:
             reader.join(5)
             with self.lock:
                 self.procs.pop(m["id"], None)
+            if self._stopped.is_set():
+                return
             text = "".join(out).strip()
             if p.returncode == 0 and not stalled and text:
                 path = text.splitlines()[-1].strip()
@@ -523,7 +586,10 @@ class Downloads:
             wait = 2 if stalled else min(120, 10 * 2 ** (attempt - 1))
             if not stalled:
                 print(f"  retry {m['id']} in {wait}s ({text[-120:]})", flush=True)
-            time.sleep(wait)
+            if self._stopped.wait(wait):
+                return
+        if self._stopped.is_set():
+            return
         shutil.move(path, dst)  # local_dir keeps repo subfolders; the file always lands flat at models/<dest>
         with self.lock:
             self.live[m["id"]] = dst
@@ -567,6 +633,8 @@ class Downloads:
                 pass
 
     def _one(self, m):
+        if self._stopped.is_set():
+            return
         dst = f"{COMFY}/models/{m['dest']}"
         target = self._ram_target(m) or dst
         os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -645,7 +713,8 @@ class Downloads:
     def _report(self):
         last_b, last_t, rate = self.snapshot()[0], time.time(), 0.0
         while not self.all_done():
-            time.sleep(5)
+            if self._stopped.wait(5):
+                return
             b, now = self.snapshot()[0], time.time()
             inst = max(0.0, (b - last_b) / max(1e-6, now - last_t))
             rate = inst if rate == 0 else 0.6 * rate + 0.4 * inst  # smoothed for a steady ETA
@@ -654,8 +723,10 @@ class Downloads:
             effective_eta_rate = max(rate, 0.4 * avg_rate)
             left = max(0, self.total - b)
             eta = int(left / effective_eta_rate) if effective_eta_rate > 1e5 and not self.paused else None
-            print("KIT_PROGRESS download " + json.dumps(self.progress(rate, eta=eta)), flush=True)
-        print("KIT_PROGRESS download " + json.dumps(self.progress(0, eta=0)), flush=True)
+            if not self._stopped.is_set():
+                print("KIT_PROGRESS download " + json.dumps(self.progress(rate, eta=eta)), flush=True)
+        if not self._stopped.is_set():
+            print("KIT_PROGRESS download " + json.dumps(self.progress(0, eta=0)), flush=True)
 
     def wait(self, ids):
         for i in ids:
@@ -705,6 +776,8 @@ def _slot_type_for(wname, node=None):
     if wname in ("seed", "noise_seed", "width", "height", "batch_size", "length", "steps"):
         return "INT"
     if wname == "image":
+        if isinstance(node, dict) and str(node.get("type") or "") in ("LoadImage", "LoadImageMask", "LoadImageOutput"):
+            return "COMBO"
         return "IMAGE"
     if wname in ("switch", "switch_1"):
         return "BOOLEAN"

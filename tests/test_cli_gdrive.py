@@ -1,5 +1,6 @@
 import http.server
 import json
+import os
 import stat
 import sys
 import threading
@@ -157,8 +158,9 @@ def test_cli_gdrive_auth_loopback_and_permissions(tmp_path, monkeypatch, capsys)
         assert secret_str not in captured.err
 
     assert out_file.is_file()
-    mode = stat.S_IMODE(out_file.stat().st_mode)
-    assert mode == 0o600
+    if os.name != "nt":
+        mode = stat.S_IMODE(out_file.stat().st_mode)
+        assert mode == 0o600
     data = json.loads(out_file.read_text(encoding="utf-8"))
     assert data["client_id"] == "cid-loopback"
     assert data["client_secret"] == secret_val
@@ -217,7 +219,8 @@ def test_cli_gdrive_auth_no_browser_code_fallback(tmp_path, monkeypatch, capsys)
     assert captured.out.strip() == str(out_file)
     assert secret_val not in captured.out
     assert refresh_val not in captured.out
-    assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
 
 
 def test_cli_jobs_table_and_json(monkeypatch, capsys):

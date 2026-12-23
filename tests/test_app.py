@@ -126,7 +126,10 @@ async def test_client_deduplication_by_cid(tmp_path):
         assert sess.open_clients == 2
         r2.close()
         import asyncio
-        await asyncio.sleep(0.05)
+        for _ in range(75):
+            if sess.open_clients == 1:
+                break
+            await asyncio.sleep(0.02)
         assert sess.open_clients == 1
     finally:
         await c.close()

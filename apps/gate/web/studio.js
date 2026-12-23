@@ -72,6 +72,11 @@
     liveProgress: null, // { value, max, overallPct, doneNodes, totalNodes, stage }
     liveStage: null,
     livePreviewUrl: "",
+    _progRaf: 0,
+    _filmstripSig: "",
+    _heroRunningJobId: "",
+    _pendingTextWrites: new Map(),
+    _textDebounceTimer: null,
     openAssetSlotIdx: -1,
     mobilePickerSlotIdx: -1,
     assetFilterSrc: "all", // 'all' | 'comfy' | 'archive'
@@ -938,6 +943,7 @@
 
   // ── Header Mode Switch, Timer & Stop Controls ────────────────────────────
   function setMode(nextMode) {
+    flushPendingBridgeWrites(false);
     st.mode = nextMode === "pro" ? "pro" : "easy";
     try { localStorage.setItem("kit.view_mode", st.mode); } catch (_) { /* ignore */ }
     syncHeaderAndViewport();
@@ -1999,6 +2005,7 @@
 
   async function selectEasyWorkflow(wfId, pendingUpload = null) {
     if (!wfId) return;
+    flushPendingBridgeWrites(st.mode === "easy");
     st.activeWorkflowId = wfId;
     if (pendingUpload) st.pendingRefUpload = pendingUpload;
     renderWorkflowTabs();
@@ -2080,34 +2087,71 @@
     renderEasyControls();
   }
 
-  function writeWidgetToBridge(bridge, w, val) {
+  function writeWidgetToBridge(bridge, w, val, skipRedraw = false) {
     if (!bridge || !w) return false;
-    let ok = bridge.writeWidgetValue(w.nodeId, w.widgetName, val);
+    let ok = bridge.writeWidgetValue(w.nodeId, w.widgetName, val, skipRedraw);
     if (!ok && w.requestedName && w.requestedName !== w.widgetName) {
-      ok = bridge.writeWidgetValue(w.nodeId, w.requestedName, val);
+      ok = bridge.writeWidgetValue(w.nodeId, w.requestedName, val, skipRedraw);
     }
     return ok;
   }
 
-  function setWidgetVal(w, val, rerender = false) {
+  function cancelPendingBridgeWrites() {
+    if (st._textDebounceTimer) {
+      clearTimeout(st._textDebounceTimer);
+      st._textDebounceTimer = null;
+    }
+    st._pendingTextWrites.clear();
+  }
+
+  function flushPendingBridgeWrites(skipRedraw = true) {
+    if (st._textDebounceTimer) {
+      clearTimeout(st._textDebounceTimer);
+      st._textDebounceTimer = null;
+    }
+    if (!st._pendingTextWrites.size) return;
+    const entries = Array.from(st._pendingTextWrites.values());
+    st._pendingTextWrites.clear();
+    const bridge = getBridge();
+    const ready = Boolean(bridge && bridge.isReady());
+    const bridgeWf = ready ? (bridge.getActiveWorkflowId() || st.activeWorkflowId || "") : "";
+    for (const { wfId, w, val, editKey } of entries) {
+      const sameWf = !bridgeWf || !wfId || bridgeWf === wfId;
+      if (ready && sameWf && writeWidgetToBridge(bridge, w, val, skipRedraw)) {
+        delete st.preBridgeEdits[editKey];
+      } else {
+        st.preBridgeEdits[editKey] = val;
+      }
+    }
+  }
+
+  function setWidgetVal(w, val, rerender = false, debounceText = false) {
     w.value = val;
     if (isEnhancerWidget(w)) {
       st.enhancerPref = Boolean(val);
       saveEnhancerPref(st.enhancerPref);
     }
-    const bridge = getBridge();
     const prof = activeProfileObj();
     const wf = prof?.workflows?.find((x) => x.id === st.activeWorkflowId) || prof?.workflows?.[0];
     const wfId = wf?.id || st.activeWorkflowId || "default";
     const editKey = `${wfId}:${w.nodeId}:${w.requestedName || w.widgetName}`;
-    if (bridge && bridge.isReady() && writeWidgetToBridge(bridge, w, val)) {
-      delete st.preBridgeEdits[editKey];
-    } else {
-      st.preBridgeEdits[editKey] = val;
-    }
     const mobInput = $("easy-mobile-prompt");
     if (mobInput && isPrimaryPromptWidget(w)) {
       mobInput.value = String(val || "");
+    }
+    if (debounceText && !rerender) {
+      st.preBridgeEdits[editKey] = val;
+      st._pendingTextWrites.set(editKey, { wfId, w, val, editKey });
+      if (st._textDebounceTimer) clearTimeout(st._textDebounceTimer);
+      st._textDebounceTimer = setTimeout(() => flushPendingBridgeWrites(st.mode === "easy"), 160);
+      return;
+    }
+    st._pendingTextWrites.delete(editKey);
+    const bridge = getBridge();
+    if (bridge && bridge.isReady() && writeWidgetToBridge(bridge, w, val, st.mode === "easy")) {
+      delete st.preBridgeEdits[editKey];
+    } else {
+      st.preBridgeEdits[editKey] = val;
     }
     if (rerender) renderEasyControls();
   }
@@ -2146,10 +2190,7 @@
         slotTags,
         firstTag: slotTags[0] || "<Picture 1>",
         hasTagRegex: /<(Picture|Video)\s*\d+>/i,
-        autoBindOnEnhancerOff: isImageEdit,
-        formatAutoBound(raw) {
-          return `Edit <Picture 1>. ${String(raw || "").trim()}`;
-        },
+        autoBindOnEnhancerOff: false,
       };
     }
 
@@ -2293,7 +2334,7 @@
           return `
             <button type="button" class="easy-asset-item ${isAct ? "active" : ""}" data-pick-slot="${slotIdx}" data-pick-idx="${i}" title="${esc(it.filename)}">
               <div class="easy-asset-thumb-box">
-                <img src="${esc(it.thumbUrl)}" alt="" loading="lazy">
+                <img src="${esc(it.thumbUrl)}" data-fallback-src="${esc(it.assetUrl || it.url || it.thumbUrl)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy">
                 <span class="easy-asset-badge">${it.src === "comfy" ? (isZh() ? "实例" : "VM") : (isZh() ? "归档" : "Arch")}</span>
               </div>
               <div class="easy-asset-fname">${esc(it.filename)}</div>
@@ -2336,20 +2377,22 @@
     const hasTag = refTagSpec.hasTagRegex.test(String(promptVal || ""));
     if (enhancerWidget.value) {
       return isZh()
-        ? "已开启提示词增强：将由扩写模型自动改写详细描述（如遇敏感内容被保留原图，请关闭此开关）。"
-        : "Prompt Enhancer ON: rewrites detailed caption automatically (turn OFF if edits are sanitized to the original image).";
+        ? "已开启提示词增强：自动将简短指令改写为详细英文视觉描述（每次随机种子，避免扩写缓存锁死）。"
+        : "Prompt Enhancer ON: expands short instructions into detailed English captions with fresh random seed.";
     }
     if (hasTag) {
       return isZh()
-        ? "已关闭提示词增强：指令已包含图片标签，将跳过扩写模型直接按原文编辑。"
-        : "Prompt Enhancer OFF: reference tag detected; your prompt will be sent directly without LLM filtering.";
+        ? "已关闭提示词增强：已包含图片引用标签，将跳过扩写模型直接送入生图底模。"
+        : "Prompt Enhancer OFF: reference tag detected; prompt will be sent directly to the image model.";
     }
     if (refTagSpec.autoBindOnEnhancerOff) {
       return isZh()
-        ? `已关闭提示词增强：未写 ${refTagSpec.firstTag} 时，提交将自动绑定第一张参考图（也可点击上方标签插入指定位置）。`
+        ? `已关闭提示词增强：未写 ${refTagSpec.firstTag} 时，提交将自动绑定第一张参考图。`
         : `Prompt Enhancer OFF: ${refTagSpec.firstTag} will be bound automatically on Run if omitted.`;
     }
-    return "";
+    return isZh()
+      ? `已关闭提示词增强：提示词将原样直通生图底模（多图编辑可点击上方 + ${refTagSpec.firstTag} 指定目标图）。`
+      : `Prompt Enhancer OFF: prompt passes straight to the base model (use + ${refTagSpec.firstTag} for multi-ref).`;
   }
 
   function renderEasyControls() {
@@ -2622,8 +2665,20 @@
       hEl.hidden = !txt;
     };
     if (mainTa && mainPrompt) {
+      let composing = false;
+      mainTa.addEventListener("compositionstart", () => { composing = true; });
+      mainTa.addEventListener("compositionend", () => {
+        composing = false;
+        setWidgetVal(mainPrompt, mainTa.value, false, true);
+        updateEnhHintDom();
+      });
       mainTa.oninput = () => {
-        setWidgetVal(mainPrompt, mainTa.value, false);
+        mainPrompt.value = mainTa.value;
+        const mobInput = $("easy-mobile-prompt");
+        if (mobInput) mobInput.value = mainTa.value;
+        if (!composing) {
+          setWidgetVal(mainPrompt, mainTa.value, false, true);
+        }
         updateEnhHintDom();
       };
     }
@@ -2738,9 +2793,18 @@
     });
 
     formEl.querySelectorAll("[data-text-key]").forEach((inp) => {
+      let composing = false;
+      inp.addEventListener("compositionstart", () => { composing = true; });
+      inp.addEventListener("compositionend", () => {
+        composing = false;
+        const w = findByKey(inp.dataset.textKey);
+        if (w) setWidgetVal(w, inp.value, false, true);
+      });
       inp.oninput = () => {
         const w = findByKey(inp.dataset.textKey);
-        if (w) setWidgetVal(w, inp.value, false);
+        if (!w) return;
+        w.value = inp.value;
+        if (!composing) setWidgetVal(w, inp.value, false, true);
       };
     });
 
@@ -2881,6 +2945,7 @@
 
   async function runEasyGeneration() {
     if (st.submitting) return;
+    flushPendingBridgeWrites(true);
     const bridge = getBridge();
     if (!bridge || !bridge.isReady()) {
       alert(isZh() ? "ComfyUI 引擎正在完成初始化，请稍候 1~2 秒再试" : "ComfyUI engine is still initializing, please retry in a moment.");
@@ -2935,7 +3000,9 @@
 
       const res = await bridge.compileAndSubmit({
         widgetValues,
+        disableEnhancer: Boolean(enhancerWidget && !enhancerWidget.value),
         randomizeSeeds: seedTargets.length > 0,
+        randomizeEnhancerSeed: !(enhancerWidget && !enhancerWidget.value),
         seedTargets,
       });
       if (Array.isArray(res?.applied_seeds) && res.applied_seeds.length > 0) {
@@ -3066,7 +3133,15 @@
     return /jsonextract|textgenerate|expanded_caption|jsondecodeerror|prompt.*enhanc|qwen3\.?5/.test(sig);
   }
 
-  function renderStageAndFilmstrip() {
+  function scheduleProgressRender() {
+    if (st._progRaf) return;
+    st._progRaf = requestAnimationFrame(() => {
+      st._progRaf = 0;
+      renderStageAndFilmstrip(true);
+    });
+  }
+
+  function renderStageAndFilmstrip(progressOnly = false) {
     const heroEl = $("easy-hero-viewport");
     const stripEl = $("easy-filmstrip");
     const fnameEl = $("easy-stage-fname");
@@ -3094,63 +3169,98 @@
 
     const curJob = allDisplay.find((j) => j.id === st.selectedJobId) || null;
 
-    // Render Filmstrip
-    const filmParts = [];
-    activeJobs.forEach((aj) => {
-      const pInfo = aj.status === "running" ? formatStageProgress(aj) : null;
-      const pctNum = pInfo && typeof pInfo.stepPct === "number" ? pInfo.stepPct : (pInfo && typeof pInfo.overallPct === "number" ? pInfo.overallPct : null);
-      const pctTxt = pctNum != null
-        ? `${pctNum}%`
-        : (aj.status === "queued" ? (isZh() ? "排队" : "Q") : "…");
-      const barWidth = pctNum != null ? pctNum : (aj.status === "running" ? 28 : 0);
-      filmParts.push(`
-        <button type="button" class="easy-thumb-btn ${curJob?.id === aj.id ? "active" : ""}" data-job-id="${esc(aj.id)}" data-out-idx="0" title="${esc(aj.prompt_text || aj.id)}">
-          <div class="easy-thumb-running">
-            ${aj.status === "running" && st.livePreviewUrl ? `<img class="easy-thumb-latent" src="${esc(st.livePreviewUrl)}" alt="">` : ""}
-            <span>${esc(pctTxt)}</span>
-            <div class="easy-thumb-pbar"><span style="width:${barWidth}%"></span></div>
-          </div>
-        </button>
-      `);
-    });
-    if (activeJobs.length > 0 && historyJobs.length > 0) {
-      filmParts.push('<div class="easy-film-divider"></div>');
-    }
-    historyJobs.forEach((hj) => {
-      const isSel = curJob?.id === hj.id;
-      if (hj.status === "failed") {
+    // Build structural signature for filmstrip so 40 <img> thumbnails are NOT destroyed 100x/sec during progress!
+    const filmSig = allDisplay.map((j) => {
+      const o0 = (j.outputs && j.outputs[0]) || null;
+      return `${j.id}:${j.status}:${curJob?.id === j.id ? 1 : 0}:${o0 ? `${o0.id}:${o0.thumb_url || ""}` : ""}:${j.warning_message ? 1 : 0}`;
+    }).join("|") + `|${isZh() ? "zh" : "en"}`;
+
+    if (st._filmstripSig !== filmSig) {
+      st._filmstripSig = filmSig;
+      const filmParts = [];
+      activeJobs.forEach((aj) => {
+        const pInfo = aj.status === "running" ? formatStageProgress(aj) : null;
+        const pctNum = pInfo && typeof pInfo.stepPct === "number" ? pInfo.stepPct : (pInfo && typeof pInfo.overallPct === "number" ? pInfo.overallPct : null);
+        const pctTxt = pctNum != null
+          ? `${pctNum}%`
+          : (aj.status === "queued" ? (isZh() ? "排队" : "Q") : "…");
+        const barWidth = pctNum != null ? pctNum : (aj.status === "running" ? 28 : 0);
         filmParts.push(`
-          <button type="button" class="easy-thumb-btn is-failed ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(hj.error_message || hj.prompt_text || hj.id)}">
-            <div class="easy-thumb-failed"><span>${isZh() ? "失败" : "ERR"}</span></div>
+          <button type="button" class="easy-thumb-btn ${curJob?.id === aj.id ? "active" : ""}" data-job-id="${esc(aj.id)}" data-running-pill="${esc(aj.id)}" data-out-idx="0" title="${esc(aj.prompt_text || aj.id)}">
+            <div class="easy-thumb-running">
+              <img class="easy-thumb-latent" src="${aj.status === "running" && st.livePreviewUrl ? esc(st.livePreviewUrl) : ""}" alt="" ${aj.status === "running" && st.livePreviewUrl ? "" : "hidden"}>
+              <span class="easy-thumb-pct-txt">${esc(pctTxt)}</span>
+              <div class="easy-thumb-pbar"><span class="easy-thumb-pbar-fill" style="width:${barWidth}%"></span></div>
+            </div>
           </button>
         `);
-        return;
+      });
+      if (activeJobs.length > 0 && historyJobs.length > 0) {
+        filmParts.push('<div class="easy-film-divider"></div>');
       }
-      const outs = hj.outputs || [];
-      const out0 = outs[0];
-      if (!out0) return;
-      const isVid = isVideoMimeOrName(out0.mime, out0.filename);
-      const thumbSrc = out0.thumb_url || (out0.has_thumb ? `/_gate/archive/thumbs/${encodeURIComponent(out0.id)}` : `/_gate/archive/assets/${encodeURIComponent(out0.id)}`);
-      filmParts.push(`
-        <button type="button" class="easy-thumb-btn ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(out0.filename || "")}">
-          ${isVid && !out0.has_thumb
-            ? `<video src="${esc(thumbSrc)}" muted preload="metadata"></video>`
-            : `<img src="${esc(thumbSrc)}" alt="" loading="lazy">`}
-          ${isVid ? '<span class="easy-thumb-tag">▶</span>' : (outs.length > 1 ? `<span class="easy-thumb-tag">×${outs.length}</span>` : "")}
-        </button>
-      `);
-    });
-    stripEl.innerHTML = filmParts.join("");
-    stripEl.querySelectorAll(".easy-thumb-btn").forEach((b) => {
-      b.onclick = () => {
-        st.selectedJobId = b.dataset.jobId;
-        st.selectedOutIdx = Number(b.dataset.outIdx || 0);
-        renderStageAndFilmstrip();
-      };
-    });
+      historyJobs.forEach((hj) => {
+        const isSel = curJob?.id === hj.id;
+        if (hj.status === "failed") {
+          filmParts.push(`
+            <button type="button" class="easy-thumb-btn is-failed ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(hj.error_message || hj.prompt_text || hj.id)}">
+              <div class="easy-thumb-failed"><span>${isZh() ? "失败" : "ERR"}</span></div>
+            </button>
+          `);
+          return;
+        }
+        const outs = hj.outputs || [];
+        const out0 = outs[0];
+        if (!out0) return;
+        const isVid = isVideoMimeOrName(out0.mime, out0.filename);
+        const fullSrc = out0.url || `/_gate/archive/assets/${encodeURIComponent(out0.id)}`;
+        const thumbSrc = out0.thumb_url || (out0.has_thumb ? `/_gate/archive/thumbs/${encodeURIComponent(out0.id)}` : fullSrc);
+        filmParts.push(`
+          <button type="button" class="easy-thumb-btn ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(out0.filename || "")}">
+            ${isVid && !out0.thumb_url && !out0.has_thumb
+              ? `<video src="${esc(thumbSrc)}" muted preload="metadata"></video>`
+              : `<img src="${esc(thumbSrc)}" data-fallback-src="${esc(fullSrc)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy" decoding="async">`}
+            ${isVid ? '<span class="easy-thumb-tag">▶</span>' : (outs.length > 1 ? `<span class="easy-thumb-tag">×${outs.length}</span>` : "")}
+          </button>
+        `);
+      });
+      stripEl.innerHTML = filmParts.join("");
+      stripEl.querySelectorAll(".easy-thumb-btn").forEach((b) => {
+        b.onclick = () => {
+          st.selectedJobId = b.dataset.jobId;
+          st.selectedOutIdx = Number(b.dataset.outIdx || 0);
+          renderStageAndFilmstrip(false);
+        };
+      });
+    } else if (activeJobs.length > 0) {
+      // Update active running pill progress in-place without touching any historical <img> nodes!
+      activeJobs.forEach((aj) => {
+        const pill = stripEl.querySelector(`[data-running-pill="${CSS.escape ? CSS.escape(aj.id) : aj.id}"]`);
+        if (!pill) return;
+        const pInfo = aj.status === "running" ? formatStageProgress(aj) : null;
+        const pctNum = pInfo && typeof pInfo.stepPct === "number" ? pInfo.stepPct : (pInfo && typeof pInfo.overallPct === "number" ? pInfo.overallPct : null);
+        const pctTxt = pctNum != null
+          ? `${pctNum}%`
+          : (aj.status === "queued" ? (isZh() ? "排队" : "Q") : "…");
+        const barWidth = pctNum != null ? pctNum : (aj.status === "running" ? 28 : 0);
+        const txtEl = pill.querySelector(".easy-thumb-pct-txt");
+        if (txtEl && txtEl.textContent !== pctTxt) txtEl.textContent = pctTxt;
+        const fillEl = pill.querySelector(".easy-thumb-pbar-fill");
+        if (fillEl) fillEl.style.width = `${barWidth}%`;
+        const latImg = pill.querySelector(".easy-thumb-latent");
+        if (latImg) {
+          if (aj.status === "running" && st.livePreviewUrl) {
+            if (latImg.getAttribute("src") !== st.livePreviewUrl) latImg.src = st.livePreviewUrl;
+            latImg.hidden = false;
+          } else {
+            latImg.hidden = true;
+          }
+        }
+      });
+    }
 
     // Render Hero Stage
     if (!curJob) {
+      st._heroRunningJobId = "";
       if (fnameEl) fnameEl.textContent = isZh() ? "准备就绪" : "Ready";
       if (metaEl) metaEl.textContent = "";
       if (actsEl) actsEl.innerHTML = "";
@@ -3165,8 +3275,48 @@
       const headerTxt = pctVal != null
         ? `${pInfo.stageLabel}${pInfo.detailLabel ? ` · ${pInfo.detailLabel}` : ""} (${pctVal}%)`
         : pInfo.stageLabel;
-      if (fnameEl) fnameEl.textContent = headerTxt;
+      if (fnameEl && fnameEl.textContent !== headerTxt) fnameEl.textContent = headerTxt;
       if (metaEl) metaEl.textContent = curJob.accelerator || "";
+      const isIndet = pctVal == null;
+      const subLeft = pInfo.detailLabel || (curJob.accelerator ? `实例 ${curJob.accelerator}` : "");
+      const subRight = typeof pInfo.overallPct === "number" ? (isZh() ? `总进度 ${pInfo.overallPct}%` : `Total ${pInfo.overallPct}%`) : "";
+
+      // Fast path: update progress widths & labels in-place without destroying Cancel button or stage DOM!
+      if (st._heroRunningJobId === curJob.id && heroEl.querySelector(".easy-progress-stage")) {
+        const ovFill = heroEl.querySelector(".overall-fill");
+        if (ovFill) ovFill.style.width = `${overallVal}%`;
+        const stFill = heroEl.querySelector(".stage-fill");
+        if (stFill) {
+          stFill.classList.toggle("indeterminate", isIndet);
+          stFill.style.width = `${pctVal ?? 35}%`;
+        }
+        const titleSpan = heroEl.querySelector(".easy-progress-stage-txt");
+        if (titleSpan && titleSpan.textContent !== pInfo.stageLabel) titleSpan.textContent = pInfo.stageLabel;
+        const pctSpan = heroEl.querySelector(".easy-progress-pct");
+        const pctStr = pctVal != null ? `${pctVal}%` : "…";
+        if (pctSpan && pctSpan.textContent !== pctStr) pctSpan.textContent = pctStr;
+        const barFill = heroEl.querySelector(".easy-progress-fill");
+        if (barFill) {
+          barFill.classList.toggle("indeterminate", isIndet);
+          barFill.style.width = `${pctVal ?? 38}%`;
+        }
+        const subL = heroEl.querySelector(".easy-progress-sub-l");
+        if (subL && subL.textContent !== subLeft) subL.textContent = subLeft;
+        const subR = heroEl.querySelector(".easy-progress-sub-r");
+        if (subR && subR.textContent !== subRight) subR.textContent = subRight;
+        const heroLat = heroEl.querySelector(".easy-latent-preview");
+        if (heroLat) {
+          if (curJob.status === "running" && st.livePreviewUrl) {
+            if (heroLat.getAttribute("src") !== st.livePreviewUrl) heroLat.src = st.livePreviewUrl;
+            heroLat.hidden = false;
+          } else {
+            heroLat.hidden = true;
+          }
+        }
+        return;
+      }
+
+      st._heroRunningJobId = curJob.id;
       if (actsEl) {
         actsEl.innerHTML = `<button type="button" class="arch-btn" id="easy-cancel-job-btn" style="color:var(--bad);border-color:rgba(255,107,74,.4)">${isZh() ? "取消" : "Cancel"}</button>`;
         const cb = $("easy-cancel-job-btn");
@@ -3179,31 +3329,39 @@
           };
         }
       }
-      const isIndet = pctVal == null;
       heroEl.innerHTML = `
         <div class="easy-top-progress">
           <div class="overall-fill" style="width:${overallVal}%"></div>
           <div class="stage-fill ${isIndet ? "indeterminate" : ""}" style="width:${pctVal ?? 35}%"></div>
         </div>
         <div class="easy-progress-stage">
-          ${curJob.status === "running" && st.livePreviewUrl
-            ? `<img class="easy-latent-preview" src="${esc(st.livePreviewUrl)}" alt="实时采样预览">`
-            : ""}
+          <img class="easy-latent-preview" src="${curJob.status === "running" && st.livePreviewUrl ? esc(st.livePreviewUrl) : ""}" alt="实时采样预览" ${curJob.status === "running" && st.livePreviewUrl ? "" : "hidden"}>
           <div class="easy-progress-card">
             <div class="easy-progress-head">
-              <span class="easy-progress-title"><span class="hunt-pulse"></span><span>${esc(pInfo.stageLabel)}</span></span>
+              <span class="easy-progress-title"><span class="hunt-pulse"></span><span class="easy-progress-stage-txt">${esc(pInfo.stageLabel)}</span></span>
               <span class="easy-progress-pct">${pctVal != null ? `${pctVal}%` : "…"}</span>
             </div>
             <div class="easy-progress-track">
               <div class="easy-progress-fill ${isIndet ? "indeterminate" : ""}" style="width:${pctVal ?? 38}%"></div>
             </div>
             <div class="easy-progress-sub">
-              <span>${esc(pInfo.detailLabel || (curJob.accelerator ? `实例 ${curJob.accelerator}` : ""))}</span>
-              <span>${typeof pInfo.overallPct === "number" ? (isZh() ? `总进度 ${pInfo.overallPct}%` : `Total ${pInfo.overallPct}%`) : ""}</span>
+              <span class="easy-progress-sub-l">${esc(subLeft)}</span>
+              <span class="easy-progress-sub-r">${esc(subRight)}</span>
             </div>
           </div>
         </div>
       `;
+      return;
+    }
+
+    st._heroRunningJobId = "";
+    if (progressOnly) {
+      const liveBannerSpan = heroEl.querySelector(".easy-live-overlay-txt");
+      if (liveBannerSpan && activeJobs.length > 0) {
+        liveBannerSpan.textContent = st.liveProgress && st.liveProgress.max > 0
+          ? (isZh() ? `后台生成中 ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%` : `Running ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%`)
+          : (isZh() ? `队列中有 ${activeJobs.length} 个任务` : `${activeJobs.length} active`);
+      }
       return;
     }
 
@@ -3234,7 +3392,7 @@
         : (isZh() ? `执行中断${curJob.error_node ? ` · ${curJob.error_node}` : ""}` : `Execution Error${curJob.error_node ? ` · ${curJob.error_node}` : ""}`);
       const isOom = /outofmemory|cuda out of memory/i.test(curJob.error_message || "");
       const errSub = isEnhErr
-        ? (isZh() ? "关闭「提示词增强」后可直接将你的提示词送入生图模型，绕过扩写审查。" : "Turn off Prompt Enhancer to send your prompt straight to the image model without LLM filtering.")
+        ? (isZh() ? "可点击「换种子重试」重新抽样扩写，或关闭「提示词增强」将提示词直接送入生图底模。" : "Retry with a new enhancer seed, or turn off Prompt Enhancer to send your prompt straight to the image model.")
         : (isOom
           ? (isZh() ? "当前分辨率超出显卡可用显存，建议在左侧调低「画面清晰度」后点击「运行」。" : "Current resolution exceeded VRAM; lower Megapixels on the left and click Run.")
           : "");
@@ -3332,16 +3490,72 @@
     }
 
     const liveBanner = activeJobs.length > 0
-      ? `<div class="easy-live-overlay"><span class="hunt-pulse"></span><span>${
+      ? `<div class="easy-live-overlay"><span class="hunt-pulse"></span><span class="easy-live-overlay-txt">${
           st.liveProgress && st.liveProgress.max > 0
             ? (isZh() ? `后台生成中 ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%` : `Running ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%`)
             : (isZh() ? `队列中有 ${activeJobs.length} 个任务` : `${activeJobs.length} active`)
         }</span></div>`
       : "";
 
+    const warnBanner = curJob.warning_message
+      ? `
+        <div class="easy-warn-overlay">
+          <div class="easy-warn-txt">${esc(curJob.warning_message)}</div>
+          <div class="easy-warn-acts">
+            <button type="button" class="arch-btn primary" id="easy-warn-reseed-btn">${isZh() ? "换种子重新扩写" : "Re-expand (New Seed)"}</button>
+            <button type="button" class="arch-btn" id="easy-warn-disable-btn">${isZh() ? "关闭增强重试" : "Retry Without Enhancer"}</button>
+          </div>
+        </div>
+      `
+      : "";
+
     heroEl.innerHTML = (isVid
       ? `<video src="${esc(assetUrl)}" controls playsinline loop></video>`
-      : `<img src="${esc(assetUrl)}" alt="${esc(out.filename || "")}">`) + liveBanner;
+      : `<img src="${esc(assetUrl)}" alt="${esc(out.filename || "")}">`) + warnBanner + liveBanner;
+
+    const warnReseedBtn = $("easy-warn-reseed-btn");
+    if (warnReseedBtn) {
+      warnReseedBtn.onclick = async () => {
+        warnReseedBtn.disabled = true;
+        try {
+          const retried = await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/retry`, {
+            method: "POST",
+            body: JSON.stringify({ disable_enhancer: false }),
+          });
+          if (retried?.id) st.selectedJobId = retried.id;
+          await refreshEasyJobs();
+        } catch (e) {
+          alert(e.message);
+        } finally {
+          warnReseedBtn.disabled = false;
+        }
+      };
+    }
+    const warnDisableBtn = $("easy-warn-disable-btn");
+    if (warnDisableBtn) {
+      warnDisableBtn.onclick = async () => {
+        warnDisableBtn.disabled = true;
+        st.enhancerPref = false;
+        saveEnhancerPref(false);
+        const enhW = st.widgets.find(isEnhancerWidget) || null;
+        if (enhW) {
+          setWidgetVal(enhW, false, true);
+          syncMobileQuickBar();
+        }
+        try {
+          const retried = await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/retry`, {
+            method: "POST",
+            body: JSON.stringify({ disable_enhancer: true }),
+          });
+          if (retried?.id) st.selectedJobId = retried.id;
+          await refreshEasyJobs();
+        } catch (e) {
+          alert(e.message);
+        } finally {
+          warnDisableBtn.disabled = false;
+        }
+      };
+    }
   }
 
   // ── 10-Provider Notification Settings Modal ──────────────────────────────
@@ -3888,7 +4102,7 @@
           }
           st.livePreviewUrl = URL.createObjectURL(blob);
           if (d.detail?.stage) st.liveStage = d.detail.stage;
-          renderStageAndFilmstrip();
+          scheduleProgressRender();
         }
       } else if (d.type === "comfy_event") {
         const { event, data } = d.detail || {};
@@ -3898,17 +4112,17 @@
           }
           st.livePreviewUrl = "";
           st.liveProgress = { value: 0, max: 0, overallPct: 0 };
-          renderStageAndFilmstrip();
+          scheduleProgressRender();
         } else if (event === "executing" && data) {
           st.liveStage = data.stage || null;
-          renderStageAndFilmstrip();
+          scheduleProgressRender();
         } else if (event === "progress" && data) {
           st.liveProgress = Object.assign({}, st.liveProgress || {}, {
             value: data.value || 0,
             max: data.max || 0,
             stage: data.stage || st.liveStage || null,
           });
-          renderStageAndFilmstrip();
+          scheduleProgressRender();
         } else if (event === "progress_state" && data) {
           if (data.stage) st.liveStage = data.stage;
           st.liveProgress = Object.assign({}, st.liveProgress || {}, {
@@ -3919,7 +4133,7 @@
             max: data.max != null ? data.max : (st.liveProgress?.max || 0),
             stage: data.stage || st.liveStage || null,
           });
-          renderStageAndFilmstrip();
+          scheduleProgressRender();
         } else if (event === "executed" || event === "execution_error") {
           st.liveProgress = null;
           st.liveStage = null;
@@ -4102,6 +4316,7 @@
       syncHeaderAndViewport();
       if (s && s.state === "ready") {
         if (s.profile && st.loadedProfileId && s.profile !== st.loadedProfileId) {
+          cancelPendingBridgeWrites();
           st.activeWorkflowId = "";
           st.widgets = [];
           st.preBridgeEdits = {};
@@ -4117,6 +4332,7 @@
           }
         }
       } else {
+        cancelPendingBridgeWrites();
         st._initialJobsFetched = false;
         st.loadedProfileId = "";
         st.activeWorkflowId = "";

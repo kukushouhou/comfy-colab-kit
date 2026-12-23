@@ -25,13 +25,29 @@
   const U = n => gl.getUniformLocation(pr, n), hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
   const pal = () => { const cs = getComputedStyle(document.documentElement);
     ["c0", "c1", "c2"].forEach((k, i) => gl.uniform3fv(U(k), hex(cs.getPropertyValue("--a" + i).trim() || "#F9AB00"))); };
-  let amp = 1; window.kitBg = { set(o) { if (o.amp != null) amp = o.amp; pal(); } };
+  let amp = 1, paused = false, rafId = 0;
   const rm = matchMedia("(prefers-reduced-motion: reduce)");
   const size = () => { const d = Math.min(devicePixelRatio || 1, 1.5) * .5; c.width = innerWidth * d; c.height = innerHeight * d;
     gl.viewport(0, 0, c.width, c.height); gl.uniform2f(U("r"), c.width, c.height); };
-  addEventListener("resize", () => { size(); if (rm.matches) frame(8000); }); size(); pal();
   const frame = ms => { gl.uniform1f(U("t"), ms * .001); gl.uniform1f(U("amp"), amp); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3); };
-  const loop = ms => { if (!document.hidden) frame(ms); if (!rm.matches) requestAnimationFrame(loop); };
-  if (rm.matches) frame(8000); else requestAnimationFrame(loop);
-  rm.addEventListener?.("change", () => { if (!rm.matches) requestAnimationFrame(loop); });
+  const shouldRun = () => !paused && !rm.matches && c.style.display !== "none" && !document.body.classList.contains("app-ready");
+  const loop = ms => {
+    rafId = 0;
+    if (!shouldRun()) return;
+    if (!document.hidden) frame(ms);
+    rafId = requestAnimationFrame(loop);
+  };
+  const kick = () => { if (!rafId && shouldRun()) rafId = requestAnimationFrame(loop); };
+  window.kitBg = {
+    set(o) { if (o.amp != null) amp = o.amp; pal(); if (rm.matches && !paused && c.style.display !== "none") frame(8000); else kick(); },
+    setPaused(p) {
+      paused = Boolean(p);
+      if (paused && rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      else if (!paused) { size(); if (rm.matches) frame(8000); else kick(); }
+    }
+  };
+  addEventListener("resize", () => { if (paused || c.style.display === "none") return; size(); if (rm.matches) frame(8000); });
+  size(); pal();
+  if (rm.matches) frame(8000); else kick();
+  rm.addEventListener?.("change", () => { if (rm.matches) { if (!paused && c.style.display !== "none") frame(8000); } else kick(); });
 })();

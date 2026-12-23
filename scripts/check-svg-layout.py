@@ -66,8 +66,14 @@ MIN_ITEM_GAP = 4.0
 MEASURE_JS = r"""
 (() => {
   const svg = document.querySelector('svg');
+  if (!svg || !svg.viewBox || !svg.viewBox.baseVal) {
+    throw new Error('SVG root or viewBox not ready');
+  }
   const vb = svg.viewBox.baseVal;
   const svgR = svg.getBoundingClientRect();
+  if (!vb.width || !vb.height || svgR.width <= 0 || svgR.height <= 0) {
+    throw new Error(`SVG layout box not ready (svgR=${svgR.width}x${svgR.height}, vb=${vb.width}x${vb.height})`);
+  }
   const sx = svgR.width / vb.width, sy = svgR.height / vb.height;
   const u = bb => ({x: (bb.x !== undefined ? bb.x : bb.left) / sx,
                     y: (bb.y !== undefined ? bb.y : bb.top) / sy,
@@ -188,15 +194,15 @@ MEASURE_JS = r"""
     if (el.closest('symbol, defs, marker')) return;
     if (parseFloat(el.getAttribute('opacity') || '1') < 0.5) return;
     if (el.tagName.toLowerCase() === 'path' && el.getAttribute('fill') === 'none') return;
-    const b = el.getBoundingClientRect();
-    if (b.width < 12 || b.height < 8) return;
+    const b = u(el.getBoundingClientRect());
+    if (b.w < 12 || b.h < 8) return;
     const parent = el.parentNode;
     if (!parentIds.has(parent)) parentIds.set(parent, parentIds.size);
     // a list of items carries labels; a drawing's parts do not
     const labelled = !!parent.querySelector('text');
     siblings.push({group: parentIds.get(parent), labelled,
-                   x: +b.left.toFixed(2), y: +b.top.toFixed(2),
-                   w: +b.width.toFixed(2), h: +b.height.toFixed(2)});
+                   x: +b.x.toFixed(2), y: +b.y.toFixed(2),
+                   w: +b.w.toFixed(2), h: +b.h.toFixed(2)});
   });
   const symbols = [];
   document.querySelectorAll('symbol').forEach(sym => {
@@ -490,7 +496,19 @@ class MeasurementError(RuntimeError):
     """The browser ran but the measurement itself failed."""
 
 
-def check(svg: Path, port: int) -> list[str] | None:
+def _measure_on_cdp(cdp: CDP, svg: Path, navigate: bool = False) -> list[str]:
+    uri = svg.resolve().as_uri()
+    try:
+        if navigate:
+            cdp.navigate(uri, expected_url=uri)
+        else:
+            cdp.wait_for_svg_ready(expected_url=uri)
+        return defects(cdp.evaluate(MEASURE_JS))
+    except Exception as exc:
+        raise MeasurementError(f"{svg.name}: measurement failed: {exc}") from exc
+
+
+def check(svg: Path, port: int = 0) -> list[str] | None:
     """Measure one SVG. ``None`` means the browser could not be driven.
 
     A browser that will not start is an environment problem and must not
@@ -503,16 +521,13 @@ def check(svg: Path, port: int) -> list[str] | None:
         print(f"  (browser unavailable: {exc})")
         return None
     try:
-        cdp.call("Runtime.enable")
-        return defects(cdp.evaluate(MEASURE_JS))
-    except Exception as exc:
-        raise MeasurementError(f"{svg.name}: measurement failed: {exc}") from exc
+        return _measure_on_cdp(cdp, svg, navigate=False)
     finally:
         cdp.close()
 
 
 def main(argv: list[str]) -> int:
-    if not Path(CHROME).is_file():
+    if not CHROME or not Path(CHROME).is_file():
         print(f"layout check skipped: Chrome not found at {CHROME}")
         return 0
     quiet = "--quiet" in argv
@@ -527,31 +542,31 @@ def main(argv: list[str]) -> int:
         if not t.is_file():
             print(f"{t}: no such file")
             return 1
-    failed = False
-    skipped = False
-    for n, svg in enumerate(targets):
-        try:
-            found = check(svg, port=9510 + n)
-        except MeasurementError as exc:
-            print(f"  {exc}")
-            failed = True
-            continue
-        if found is None:
-            # A machine without a usable browser cannot be measured. That is an
-            # environment problem, not a defect in the drawing, so it must not
-            # turn the build red.
-            skipped = True
-            continue
-        if found:
-            failed = True
-            if not quiet:
-                print(f"{svg.name}: {len(found)} layout defect(s)")
-                for line in found:
-                    print(f"  {line}")
-        elif not quiet:
-            print(f"{svg.name}: layout ok")
-    if skipped:
+    try:
+        cdp = CDP(targets[0].resolve().as_uri(), port=0)
+    except Exception as exc:
+        print(f"  (browser unavailable: {exc})")
         print("layout check skipped: no usable browser on this machine")
+        return 0
+    failed = False
+    try:
+        for n, svg in enumerate(targets):
+            try:
+                found = _measure_on_cdp(cdp, svg, navigate=(n > 0))
+            except MeasurementError as exc:
+                print(f"  {exc}")
+                failed = True
+                continue
+            if found:
+                failed = True
+                if not quiet:
+                    print(f"{svg.name}: {len(found)} layout defect(s)")
+                    for line in found:
+                        print(f"  {line}")
+            elif not quiet:
+                print(f"{svg.name}: layout ok")
+    finally:
+        cdp.close()
     return 1 if failed else 0
 
 

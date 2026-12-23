@@ -148,12 +148,15 @@ p = os.path.join(d, 'a.bin'); open(p, 'wb').write(b'x' * 1000); print(p)
 """
     models = _fake_models(tmp_path, monkeypatch, script)
     dl = setup.Downloads(models, 2, busy=lambda: False, stall_s=4)
-    dl.start()
-    dl.wait(["a"])
-    assert dl.restarts == 1 and dl.files_done == 1
-    assert (tmp_path / "ComfyUI/models/x/a.bin").exists()
-    p = dl.progress(0)
-    assert p["bytes_total"] == 1000 and p["core_done"] is True
+    try:
+        dl.start()
+        dl.wait(["a"])
+        assert dl.restarts == 1 and dl.files_done == 1
+        assert (tmp_path / "ComfyUI/models/x/a.bin").exists()
+        p = dl.progress(0)
+        assert p["bytes_total"] == 1000 and p["core_done"] is True
+    finally:
+        dl.stop()
 
 
 def test_prepare_controlnet_workflow_attaches_ref_image():
@@ -401,9 +404,9 @@ def test_decorate_app_nodes_preserves_primitive_boolean_and_int_types(monkeypatc
     slot_56 = next(s for s in by_id[56]["inputs"] if s.get("name") == "resize_type.megapixels")
     assert slot_56["type"] == "FLOAT"
 
-    # Node 45 (LoadImage) image MUST stay IMAGE (not STRING)
+    # Node 45 (LoadImage) image filename picker slot MUST be COMBO (not STRING or IMAGE tensor link)
     slot_45 = next(s for s in by_id[45]["inputs"] if s.get("name") == "image")
-    assert slot_45["type"] == "IMAGE"
+    assert slot_45["type"] == "COMBO"
 
     # h3-t2i Node 14 (ResolutionSelector): aspect_ratio -> COMBO, megapixels -> FLOAT
     wf_t2i = next(w for w in h3_plan["workflows"] if w["id"] == "h3-t2i")
@@ -591,12 +594,31 @@ require(overlayPath);
   const n23 = fakeApp.graph.getNodeById(23);
   const origModelSlot = n23.widgets_values[7]; // Must never be corrupted by index-shifted writes!
 
+  // 1b. With Enhancer ON and randomizeSeeds=true, inner TextGenerateV2 sampling_mode.seed MUST escape 0!
+  await bridge.compileAndSubmit({
+    widgetValues: [
+      { nodeId: 23, widgetName: "replace", requestedName: "replace", value: "A golden dragon" },
+      { nodeId: 23, widgetName: "switch", requestedName: "switch", value: true },
+    ],
+    disableEnhancer: false,
+    randomizeSeeds: true,
+    seedTargets: [{ nodeId: 23, widgetName: "seed" }],
+  });
+  const enhOnBody = postedBodies.shift();
+  if (!enhOnBody.prompt["23:15"] || !(enhOnBody.prompt["23:15"].inputs["sampling_mode.seed"] > 0)) {
+    throw new Error("Expected inner TextGenerateV2 23:15 sampling_mode.seed > 0, got " + JSON.stringify(enhOnBody.prompt["23:15"]));
+  }
+  if (enhOnBody.disable_enhancer) {
+    throw new Error("Expected disable_enhancer to be falsy when enhancer is ON");
+  }
+
   // 2. Turn OFF Prompt Enhancer on SubgraphNode 23 and compile!
   await bridge.compileAndSubmit({
     widgetValues: [
       { nodeId: 23, widgetName: "replace", requestedName: "replace", value: "A red sports car" },
       { nodeId: 23, widgetName: "switch", requestedName: "switch", value: false },
     ],
+    disableEnhancer: true,
     randomizeSeeds: true,
     seedTargets: [{ nodeId: 23, widgetName: "seed" }],
   });
@@ -630,10 +652,14 @@ require(overlayPath);
       },
       { nodeId: 61, widgetName: "value", requestedName: "value", value: false },
     ],
+    disableEnhancer: true,
     randomizeSeeds: false,
     seedTargets: [],
   });
 
+  if (postedBodies[1].disable_enhancer !== true) {
+    throw new Error("Expected disable_enhancer: true in /prompt body when enhancer OFF");
+  }
   const editPrompt = postedBodies[1].prompt;
   if (editPrompt["61"].inputs.value !== false) {
     throw new Error("h3-edit node 61 switch was NOT false: " + JSON.stringify(editPrompt["61"]));
@@ -764,9 +790,33 @@ async def test_job_manager_records_node_type_and_exception_type_on_execution_err
         assert code == "" and retried is not None and retried["status"] == "queued"
         rp = db.get_job(edit_job["id"], include_prompt=True)["prompt"]
         assert rp["61"]["inputs"]["value"] is False
-        assert rp["43"]["inputs"]["value"] == "Edit <Picture 1>. 换成深色西装"
+        # MiniMax-H3-Image prompt must remain clean without bogus 4B 'Edit <Picture 1>. ' prefix!
+        assert rp["43"]["inputs"]["value"] == "换成深色西装"
         # Unrelated non-enhancer switch 99 must stay untouched!
         assert rp["99"]["inputs"]["switch"] is True
+
+        # Qwen-Image disable_enhancer DOES auto-bind <image1> when missing
+        qwen_job = await jm.enqueue_prompt(
+            {
+                "45": {"class_type": "LoadImage", "inputs": {"image": "portrait.png"}},
+                "43": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "换成深色西装"}},
+                "34": {"class_type": "TextGenerateV2", "inputs": {"prompt": ["43", 0], "sampling_mode.seed": 0}},
+                "41": {"class_type": "ComfySwitchNode", "inputs": {"on_false": ["43", 0], "on_true": ["34", 0], "switch": True}},
+            },
+            profile_id="qwen-image",
+            workflow_id="qwen-edit",
+        )
+        db.update_job_status(qwen_job["id"], "failed", error_message="err")
+        await jm.retry_job(qwen_job["id"], disable_enhancer=True)
+        qp = db.get_job(qwen_job["id"], include_prompt=True)["prompt"]
+        assert qp["41"]["inputs"]["switch"] is False
+        assert qp["43"]["inputs"]["value"] == "<image1> 换成深色西装"
+
+        # Retrying with disable_enhancer=False randomizes TextGenerateV2 sampling_mode.seed away from 0!
+        db.update_job_status(qwen_job["id"], "failed", error_message="err")
+        await jm.retry_job(qwen_job["id"], disable_enhancer=False)
+        qp2 = db.get_job(qwen_job["id"], include_prompt=True)["prompt"]
+        assert qp2["34"]["inputs"]["sampling_mode.seed"] > 0
         await proxy.close()
     finally:
         await runner.cleanup()

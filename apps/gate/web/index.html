@@ -2110,16 +2110,21 @@ function render(){
  const frame=$("comfy-frame"),mainGate=$("gate-main"),footerEl=$("footer-txt"),hBadge=$("h-badge");
  if(st==="ready"){
   document.body.classList.add("app-ready");
+  if(window.kitBg&&typeof window.kitBg.setPaused==="function")window.kitBg.setPaused(true);
   if(!render.readyMounted){
    render.readyMounted=true;
    card.classList.add("out");
-   setTimeout(()=>{
+   if(render.readyHideTimer)clearTimeout(render.readyHideTimer);
+   render.readyHideTimer=setTimeout(()=>{
+    render.readyHideTimer=0;
+    if(!S||S.state!=="ready")return;
     if(mainGate)mainGate.style.display="none";
     if(footerEl)footerEl.style.display="none";
     const b=$("bg"),g=document.querySelector(".grid");
     if(b)b.style.display="none";if(g)g.style.display="none";
+    if(window.kitBg&&typeof window.kitBg.setPaused==="function")window.kitBg.setPaused(true);
    },350);
-  }else{
+  }else if(!render.readyHideTimer){
    if(mainGate)mainGate.style.display="none";
    if(footerEl)footerEl.style.display="none";
    const b=$("bg"),g=document.querySelector(".grid");
@@ -2133,6 +2138,7 @@ function render(){
 
   if(hBadge){hBadge.className="badge ready";$("h-btext").textContent=t("badge_ready");hBadge.style.display="inline-flex";}
  }else{
+  if(render.readyHideTimer){clearTimeout(render.readyHideTimer);render.readyHideTimer=0;}
   document.body.classList.remove("app-ready");
   render.readyMounted=false;
   card.classList.remove("out");
@@ -2140,6 +2146,7 @@ function render(){
   if(footerEl)footerEl.style.display="";
   const b=$("bg"),g=document.querySelector(".grid");
   if(b)b.style.display="";if(g)g.style.display="";
+  if(window.kitBg&&typeof window.kitBg.setPaused==="function")window.kitBg.setPaused(false);
   if(frame){frame.style.display="none";if(frame.src&&frame.src!=="about:blank")frame.src="about:blank";}
   if(hBadge){hBadge.style.display="none";}
  }
@@ -2693,7 +2700,16 @@ function renderLightbox(){
  const errEl=$("lb-err");
  if(job.error_message){
   errEl.hidden=false;
+  errEl.style.color="";
+  errEl.style.borderColor="";
+  errEl.style.background="";
   errEl.textContent=(job.error_node?`[${job.error_node}] `:"")+job.error_message;
+ }else if(job.warning_message){
+  errEl.hidden=false;
+  errEl.style.color="var(--y)";
+  errEl.style.borderColor="rgba(249,171,0,.45)";
+  errEl.style.background="rgba(249,171,0,.09)";
+  errEl.textContent=job.warning_message;
  }else{
   errEl.hidden=true;
   errEl.textContent="";
@@ -2866,7 +2882,7 @@ updateArchiveLanguageUI();
 loadProfiles();
 connect();
 checkArchiveHash();
-setInterval(render,1000);
+setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
 setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
 </script>
 <script src="/_gate/static/studio.js?v=0.7.5"></script>

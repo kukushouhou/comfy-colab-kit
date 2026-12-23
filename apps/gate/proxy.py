@@ -67,7 +67,9 @@ class Proxy:
             await self._client.close()
 
     def _headers(self, req: web.Request) -> dict[str, str]:
-        h = {k: v for k, v in req.headers.items() if k.lower() not in HOP_BY_HOP | STRIP_REQ}
+        is_root_doc = req.rel_url.path in ("/", "/index.html")
+        cond_hdrs = {"if-none-match", "if-modified-since"} if is_root_doc else set()
+        h = {k: v for k, v in req.headers.items() if k.lower() not in (HOP_BY_HOP | STRIP_REQ | cond_hdrs)}
         backend_host = self.backend.split("://", 1)[1]
         h["Host"] = backend_host
         h["Origin"] = self.backend  # ComfyUI rejects Host/Origin mismatches
@@ -151,8 +153,13 @@ class Proxy:
             headers = self._clean_resp_headers(r.headers, req.host)
             if req.rel_url.path in ("/", "/index.html") and "text/html" in ctype:
                 html = inject_overlay(await r.text())
-                return web.Response(status=r.status, text=html, content_type="text/html", headers={
-                    k: v for k, v in headers.items() if k.lower() not in ("content-type",)})
+                out_hdrs = {
+                    k: v
+                    for k, v in headers.items()
+                    if k.lower() not in ("content-type", "etag", "last-modified", "cache-control")
+                }
+                out_hdrs["Cache-Control"] = "no-store"
+                return web.Response(status=r.status, text=html, content_type="text/html", headers=out_hdrs)
             resp = web.StreamResponse(status=r.status, headers=headers)
             await resp.prepare(req)
             async for chunk in r.content.iter_chunked(64 * 1024):

@@ -128,6 +128,7 @@ class GateDB:
                         extra_data_json TEXT NOT NULL DEFAULT '{}',
                         prompt_text TEXT NOT NULL DEFAULT '',
                         enhanced_prompt TEXT NOT NULL DEFAULT '',
+                        warning_message TEXT NOT NULL DEFAULT '',
                         seed INTEGER,
                         error_message TEXT NOT NULL DEFAULT '',
                         error_node TEXT NOT NULL DEFAULT '',
@@ -197,6 +198,10 @@ class GateDB:
                     pass
                 try:
                     conn.execute("ALTER TABLE jobs ADD COLUMN enhanced_prompt TEXT NOT NULL DEFAULT '';")
+                except Exception:
+                    pass
+                try:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN warning_message TEXT NOT NULL DEFAULT '';")
                 except Exception:
                     pass
         finally:
@@ -449,6 +454,8 @@ class GateDB:
     def _asset_dict(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str, Any]:
         aid = row["id"]
         thumb_rel = row["thumb_relpath"] or ""
+        mime_low = str(row["mime"] or "").lower()
+        is_raster_img = mime_low.startswith("image/") and "svg" not in mime_low
         d = {
             "id": aid,
             "asset_id": aid,
@@ -464,7 +471,7 @@ class GateDB:
             "created_at": float(row["created_at"]),
             "has_thumb": bool(thumb_rel),
             "url": f"/_gate/archive/assets/{aid}",
-            "thumb_url": f"/_gate/archive/thumbs/{aid}" if thumb_rel else "",
+            "thumb_url": f"/_gate/archive/thumbs/{aid}" if (thumb_rel or is_raster_img) else "",
         }
         if extra:
             d.update(extra)
@@ -518,6 +525,7 @@ class GateDB:
             "accelerator": row["accelerator"] or "",
             "prompt_text": row["prompt_text"] or "",
             "enhanced_prompt": (row["enhanced_prompt"] or "") if "enhanced_prompt" in row.keys() else "",
+            "warning_message": (row["warning_message"] or "") if "warning_message" in row.keys() else "",
             "seed": row["seed"],
             "error_message": row["error_message"] or "",
             "error_node": row["error_node"] or "",
@@ -664,6 +672,12 @@ class GateDB:
             row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
             return self._asset_dict(row) if row else None
 
+    def update_asset_thumb(self, asset_id: str, thumb_relpath: str) -> None:
+        if not asset_id or not thumb_relpath:
+            return
+        with self._get_conn() as conn:
+            conn.execute("UPDATE assets SET thumb_relpath = ? WHERE id = ?", (thumb_relpath, asset_id))
+
     def create_job(
         self,
         client_prompt_id: str,
@@ -678,6 +692,7 @@ class GateDB:
         extra_data_json: dict | str = "{}",
         prompt_text: str = "",
         enhanced_prompt: str = "",
+        warning_message: str = "",
         seed: int | None = None,
         max_retries: int = 2,
         pinned: int | bool = 0,
@@ -691,10 +706,10 @@ class GateDB:
             conn.execute(
                 """INSERT INTO jobs
                    (id, client_prompt_id, comfy_prompt_id, profile_id, workflow_id, status, submitted_by,
-                    accelerator, prompt_json, extra_data_json, prompt_text, enhanced_prompt, seed, retries, max_retries, pinned, created_at)
-                   VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+                    accelerator, prompt_json, extra_data_json, prompt_text, enhanced_prompt, warning_message, seed, retries, max_retries, pinned, created_at)
+                   VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
                 (jid, client_prompt_id, profile_id, workflow_id, status, submitted_by,
-                 accelerator, p_str, e_str, prompt_text, enhanced_prompt, seed, int(max_retries), 1 if pinned else 0, now),
+                 accelerator, p_str, e_str, prompt_text, enhanced_prompt, warning_message, seed, int(max_retries), 1 if pinned else 0, now),
             )
         job = self.get_job(jid, include_prompt=True)
         assert job is not None
@@ -814,6 +829,7 @@ class GateDB:
         prompt_json: Any = _UNSET,
         prompt_text: Any = _UNSET,
         enhanced_prompt: Any = _UNSET,
+        warning_message: Any = _UNSET,
         error_message: Any = _UNSET,
         error_node: Any = _UNSET,
         retries: Any = _UNSET,
@@ -836,6 +852,7 @@ class GateDB:
             "prompt_json": serialized_prompt,
             "prompt_text": prompt_text,
             "enhanced_prompt": enhanced_prompt,
+            "warning_message": warning_message,
             "error_message": error_message,
             "error_node": error_node,
             "retries": retries,

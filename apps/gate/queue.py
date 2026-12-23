@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 import re
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -329,6 +330,53 @@ def _clean_enhanced_candidate(raw: str) -> str:
     return s
 
 
+def _resolve_linked_bool(prompt_dict: dict[str, Any], val: Any, depth: int = 0) -> bool | None:
+    if depth > 6:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    if isinstance(val, list) and len(val) >= 1:
+        node = prompt_dict.get(str(val[0]))
+        if isinstance(node, dict):
+            inputs = node.get("inputs") or {}
+            if isinstance(inputs, dict):
+                for k in ("value", "switch", "boolean", "bool"):
+                    if k in inputs:
+                        res = _resolve_linked_bool(prompt_dict, inputs[k], depth + 1)
+                        if res is not None:
+                            return res
+    return None
+
+
+def _traces_to_enhancer_llm(prompt_dict: dict[str, Any], val: Any, depth: int = 0) -> bool:
+    if depth > 8 or not (isinstance(val, list) and len(val) >= 1):
+        return False
+    node = prompt_dict.get(str(val[0]))
+    if not isinstance(node, dict):
+        return False
+    ct = str(node.get("class_type") or "").lower()
+    if "textgenerate" in ct or "jsonextract" in ct:
+        return True
+    inps = node.get("inputs") or {}
+    if isinstance(inps, dict):
+        for child_v in inps.values():
+            if _traces_to_enhancer_llm(prompt_dict, child_v, depth + 1):
+                return True
+    return False
+
+
+ENHANCER_EMPTY_WARNING = (
+    "提示词增强模型未返回有效描述（可能触发了扩写审查或思考超长截断），"
+    "本次生图收到空提示词并直接输出了原图或默认画面。建议关闭「提示词增强」后重新运行。"
+)
+
+
 def extract_enhanced_prompt(
     prompt_dict: dict[str, Any],
     history_item: dict[str, Any],
@@ -340,17 +388,23 @@ def extract_enhanced_prompt(
     outputs = history_item.get("outputs")
     if not isinstance(outputs, dict) or not outputs:
         return ""
-    # If the workflow contains switch nodes and ALL of them have switch == False, enhancer was disabled
+    # If the workflow contains enhancer switch nodes and ALL of them resolved to False, enhancer was disabled
     if isinstance(prompt_dict, dict) and prompt_dict:
-        switches: list[bool] = []
+        enh_switches: list[bool] = []
+        all_switches: list[bool] = []
         for node in prompt_dict.values():
             if not isinstance(node, dict):
                 continue
             ct = str(node.get("class_type") or "").lower()
             inputs = node.get("inputs") or {}
-            if "switch" in ct and isinstance(inputs, dict) and isinstance(inputs.get("switch"), bool):
-                switches.append(bool(inputs["switch"]))
-        if switches and not any(switches):
+            if "switch" in ct and isinstance(inputs, dict) and "switch" in inputs:
+                resolved = _resolve_linked_bool(prompt_dict, inputs.get("switch"))
+                if resolved is not None:
+                    all_switches.append(resolved)
+                    if _traces_to_enhancer_llm(prompt_dict, inputs.get("on_true")):
+                        enh_switches.append(resolved)
+        target_switches = enh_switches if enh_switches else all_switches
+        if target_switches and not any(target_switches):
             return ""
 
     raw_norm = (raw_prompt or "").strip()
@@ -384,6 +438,85 @@ def extract_enhanced_prompt(
 
     chosen = prioritized[0] if prioritized else (fallback[0] if fallback else "")
     return chosen[:4000] if chosen else ""
+
+
+def detect_enhancer_empty_output(
+    prompt_dict: dict[str, Any],
+    history_item: dict[str, Any],
+    raw_prompt: str = "",
+) -> bool:
+    """Return True when Prompt Enhancer was active (`switch=True`) for a non-empty user prompt,
+    yet `JsonExtractString` / `PreviewAny` silently output an empty string `""` (LLM refusal or `<think>` truncation).
+    """
+    if not (raw_prompt or "").strip():
+        return False
+    if not isinstance(prompt_dict, dict) or not prompt_dict or not isinstance(history_item, dict):
+        return False
+    outputs = history_item.get("outputs")
+    if not isinstance(outputs, dict) or not outputs:
+        return False
+
+    has_active_enhancer_switch = False
+    for node in prompt_dict.values():
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "").lower()
+        inps = node.get("inputs") or {}
+        if "switch" not in ct or not isinstance(inps, dict):
+            continue
+        if not _traces_to_enhancer_llm(prompt_dict, inps.get("on_true")):
+            continue
+        resolved = _resolve_linked_bool(prompt_dict, inps.get("switch"))
+        if resolved is None or resolved is True:
+            has_active_enhancer_switch = True
+            break
+
+    if not has_active_enhancer_switch:
+        return False
+
+    if extract_enhanced_prompt(prompt_dict, history_item, raw_prompt=raw_prompt):
+        return False
+
+    saw_enhancer_output_slot = False
+    for nid, node_out in outputs.items():
+        if not isinstance(node_out, dict):
+            continue
+        node = prompt_dict.get(str(nid))
+        ct = str(node.get("class_type") or "").lower() if isinstance(node, dict) else ""
+        if not any(tag in ct for tag in _ENHANCED_OUTPUT_NODES):
+            continue
+        for field_key in ("text", "string", "strings", "result", "value"):
+            if field_key not in node_out:
+                continue
+            vals = node_out.get(field_key)
+            vals_iter = [vals] if isinstance(vals, str) else ([x for x in vals if isinstance(x, str)] if isinstance(vals, list) else [])
+            saw_enhancer_output_slot = True
+            for v in vals_iter:
+                if _clean_enhanced_candidate(v).strip():
+                    return False
+    return saw_enhancer_output_slot
+
+
+def _randomize_zero_textgen_seeds(prompt_dict: dict[str, Any], *, force_new: bool = False) -> None:
+    """Prevent `TextGenerateV2` / `TextGenerate` from locking onto hardcoded `seed=0` ComfyUI cache."""
+    if not isinstance(prompt_dict, dict):
+        return
+    for node in prompt_dict.values():
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "").lower()
+        if "textgenerate" not in ct:
+            continue
+        inps = node.get("inputs")
+        if not isinstance(inps, dict):
+            continue
+        if "sampling_mode.seed" in inps and not isinstance(inps["sampling_mode.seed"], list):
+            if force_new or inps["sampling_mode.seed"] == 0:
+                inps["sampling_mode.seed"] = secrets.randbelow((1 << 50) - 1) + 1
+        sm = inps.get("sampling_mode")
+        if isinstance(sm, dict) and "seed" in sm and not isinstance(sm["seed"], list):
+            if force_new or sm["seed"] == 0:
+                sm["seed"] = secrets.randbelow((1 << 50) - 1) + 1
 
 
 def extract_seed(prompt_dict: dict[str, Any]) -> int | None:
@@ -634,7 +767,9 @@ class JobManager:
         sha256 = hashlib.sha256(data).hexdigest()
         ext = Path(clean_name).suffix.lower() or _ext_from_mime(resolved_mime)
         blob = await self.store.put_input(sha256, ext, data, resolved_mime)
-        thumb_rel = save_thumbnail(self.thumbs_dir, "_inputs", sha256[:16], 0, data, resolved_mime)
+        thumb_rel = await asyncio.to_thread(
+            save_thumbnail, self.thumbs_dir, "_inputs", sha256[:16], 0, data, resolved_mime
+        )
         asset = self.db.upsert_input_asset(
             sha256=sha256,
             filename=clean_name,
@@ -778,6 +913,25 @@ class JobManager:
             return web.Response(status=resp.status, body=raw, content_type="application/json")
 
     # ── Enqueue & Proxy Interception ──────────────────────────────────────────
+    async def ensure_asset_thumbnail(self, asset: dict[str, Any]) -> Path | None:
+        """Lazily generate and persist a <=384px WebP thumbnail for historical image assets lacking one."""
+        if not asset or not asset.get("id"):
+            return None
+        mime = str(asset.get("mime") or "")
+        if not mime.lower().startswith("image/"):
+            return None
+        data = await self.read_asset_bytes(asset)
+        if not data:
+            return None
+        rel = await asyncio.to_thread(
+            save_thumbnail, self.thumbs_dir, "_backfill", asset["id"], 0, data, mime
+        )
+        if not rel:
+            return None
+        self.db.update_asset_thumb(asset["id"], rel)
+        self.mark_db_dirty()
+        return (self.thumbs_dir / rel).resolve()
+
     async def read_asset_bytes(self, asset: dict[str, Any]) -> bytes | None:
         """Read raw bytes for either an `input` or `output` archived asset from `self.store`."""
         if asset.get("kind") == "input":
@@ -890,9 +1044,25 @@ class JobManager:
         extra_input_filenames: list[str] | None = None,
         input_asset_ids: list[str] | None = None,
         client_prompt_id: str | None = None,
+        disable_enhancer: bool = False,
     ) -> dict[str, Any]:
         if not isinstance(prompt_dict, dict) or not prompt_dict:
             raise ValueError("prompt must be a non-empty JSON object")
+
+        prompt_payload = copy.deepcopy(prompt_dict)
+        has_ref = bool(
+            extra_input_filenames
+            or input_asset_ids
+            or any(self._match_input_asset(v) for _, _, v in iter_input_string_values(prompt_payload))
+        )
+        if disable_enhancer:
+            prompt_payload = self._patch_prompt_disable_enhancer(
+                prompt_payload,
+                profile_id=profile_id,
+                has_ref_inputs=has_ref,
+            )
+        else:
+            _randomize_zero_textgen_seeds(prompt_payload, force_new=False)
 
         raw_cpid = (client_prompt_id or "").strip()
         if raw_cpid:
@@ -902,12 +1072,12 @@ class JobManager:
                 cpid = raw_cpid
         else:
             cpid = str(uuid4())
-        prompt_text = extract_prompt_text(prompt_dict)
-        seed = extract_seed(prompt_dict)
+        prompt_text = extract_prompt_text(prompt_payload)
+        seed = extract_seed(prompt_payload)
         job = self.db.create_job(
             client_prompt_id=cpid,
             profile_id=profile_id,
-            prompt_json=prompt_dict,
+            prompt_json=prompt_payload,
             workflow_id=workflow_id,
             status="queued",
             submitted_by=submitted_by,
@@ -920,7 +1090,7 @@ class JobManager:
 
         linked_ids: set[str] = set()
         link_idx = 0
-        for nid, field_name, val in iter_input_string_values(prompt_dict):
+        for nid, field_name, val in iter_input_string_values(prompt_payload):
             asset = self._match_input_asset(val)
             if asset and asset["id"] not in linked_ids:
                 self.db.link_job_asset(job["id"], asset["id"], "input", node_id=nid, field_name=field_name, idx=link_idx)
@@ -973,6 +1143,7 @@ class JobManager:
             workflow_id=wf_id,
             extra_data=extra_data,
             client_prompt_id=body.get("prompt_id") if isinstance(body.get("prompt_id"), str) else None,
+            disable_enhancer=bool(body.get("disable_enhancer")),
         )
         return web.json_response({
             "prompt_id": job["client_prompt_id"],
@@ -1087,29 +1258,12 @@ class JobManager:
         if not isinstance(patched, dict) or not patched:
             return patched
 
-        def _traces_to_enhancer_llm(val: Any, depth: int = 0) -> bool:
-            if depth > 8 or not (isinstance(val, list) and len(val) >= 1):
-                return False
-            node = patched.get(str(val[0]))
-            if not isinstance(node, dict):
-                return False
-            ct = str(node.get("class_type") or "").lower()
-            if "textgenerate" in ct or "jsonextract" in ct:
-                return True
-            inps = node.get("inputs") or {}
-            if isinstance(inps, dict):
-                for child_v in inps.values():
-                    if _traces_to_enhancer_llm(child_v, depth + 1):
-                        return True
-            return False
-
         def _auto_bind_raw_branch(val: Any, depth: int = 0) -> None:
             if not has_ref_inputs or depth > 6:
                 return
             pid_low = (profile_id or "").lower()
-            is_h3_img = "minimax-h3" in pid_low and "image" in pid_low
             is_qwen_img = "qwen" in pid_low and "image" in pid_low
-            if not is_h3_img and not is_qwen_img:
+            if not is_qwen_img:
                 return
             if not (isinstance(val, list) and len(val) >= 1):
                 return
@@ -1122,9 +1276,7 @@ class JobManager:
             for key in ("value", "text", "prompt", "string"):
                 cur_s = inps.get(key)
                 if isinstance(cur_s, str) and cur_s.strip():
-                    if is_h3_img and not re.search(r"<(Picture|Video)\s*\d+>", cur_s, re.IGNORECASE):
-                        inps[key] = f"Edit <Picture 1>. {cur_s.strip()}"
-                    elif is_qwen_img and not re.search(r"<image\s*\d+>", cur_s, re.IGNORECASE):
+                    if not re.search(r"<image\s*\d+>", cur_s, re.IGNORECASE):
                         inps[key] = f"<image1> {cur_s.strip()}"
                     return
                 if isinstance(cur_s, list):
@@ -1143,7 +1295,7 @@ class JobManager:
             inps = node.get("inputs")
             if "switch" not in ct or not isinstance(inps, dict):
                 continue
-            if not _traces_to_enhancer_llm(inps.get("on_true")):
+            if not _traces_to_enhancer_llm(patched, inps.get("on_true")):
                 continue
             sw_val = inps.get("switch")
             if isinstance(sw_val, list) and len(sw_val) >= 1:
@@ -1158,9 +1310,7 @@ class JobManager:
                 if isinstance(inps["on_false"], str) and inps["on_false"].strip() and has_ref_inputs:
                     pid_low = (profile_id or "").lower()
                     raw_s = inps["on_false"].strip()
-                    if "minimax-h3" in pid_low and "image" in pid_low and not re.search(r"<(Picture|Video)\s*\d+>", raw_s, re.IGNORECASE):
-                        inps["on_false"] = f"Edit <Picture 1>. {raw_s}"
-                    elif "qwen" in pid_low and "image" in pid_low and not re.search(r"<image\s*\d+>", raw_s, re.IGNORECASE):
+                    if "qwen" in pid_low and "image" in pid_low and not re.search(r"<image\s*\d+>", raw_s, re.IGNORECASE):
                         inps["on_false"] = f"<image1> {raw_s}"
                 else:
                     _auto_bind_raw_branch(inps["on_false"])
@@ -1172,17 +1322,22 @@ class JobManager:
             return None, "not_found"
         if job["status"] in ("queued", "running", "archiving"):
             return job, "already_active"
-        prompt_payload = job.get("prompt") or {}
+        prompt_payload = copy.deepcopy(job.get("prompt") or {})
         if disable_enhancer:
             prompt_payload = self._patch_prompt_disable_enhancer(
                 prompt_payload,
                 profile_id=str(job.get("profile_id") or ""),
                 has_ref_inputs=bool(job.get("inputs")),
             )
+        else:
+            _randomize_zero_textgen_seeds(prompt_payload, force_new=True)
         if job["status"] in ("failed", "interrupted", "canceled"):
-            extra_upd: dict[str, Any] = {}
+            extra_upd: dict[str, Any] = {
+                "enhanced_prompt": "",
+                "warning_message": "",
+                "prompt_json": prompt_payload,
+            }
             if disable_enhancer and prompt_payload:
-                extra_upd["prompt_json"] = prompt_payload
                 new_pt = extract_prompt_text(prompt_payload)
                 if new_pt:
                     extra_upd["prompt_text"] = new_pt
@@ -1211,6 +1366,7 @@ class JobManager:
             workflow_id=job.get("workflow_id", ""),
             extra_data=job.get("extra_data") or {},
             input_asset_ids=[inp["id"] for inp in job.get("inputs") or []],
+            disable_enhancer=disable_enhancer,
         )
         return new_job, ""
 
@@ -1388,8 +1544,8 @@ class JobManager:
                 )
                 thumb_rel = ""
                 if not thumb_overflow and thumb_buf:
-                    thumb_rel = save_thumbnail(
-                        self.thumbs_dir, profile_id, job_id, idx, bytes(thumb_buf), mime
+                    thumb_rel = await asyncio.to_thread(
+                        save_thumbnail, self.thumbs_dir, profile_id, job_id, idx, bytes(thumb_buf), mime
                     )
                 asset = self.db.add_output_asset(
                     sha256=blob.sha256,
@@ -1452,6 +1608,8 @@ class JobManager:
                 retries=new_retries,
                 started_at=start_time,
                 accelerator=accel,
+                enhanced_prompt="",
+                warning_message="",
                 error_message="",
                 error_node="",
             )
@@ -1617,14 +1775,21 @@ class JobManager:
                                     return
 
                                 if st.get("completed") or status_str == "success" or item.get("outputs"):
+                                    raw_pt_cur = str(job.get("prompt_text") or "")
                                     enh_txt = extract_enhanced_prompt(
                                         prompt_to_send,
                                         item,
-                                        raw_prompt=str(job.get("prompt_text") or ""),
+                                        raw_prompt=raw_pt_cur,
                                     )
-                                    arch_kwargs: dict[str, Any] = {}
-                                    if enh_txt:
-                                        arch_kwargs["enhanced_prompt"] = enh_txt
+                                    enh_empty = detect_enhancer_empty_output(
+                                        prompt_to_send,
+                                        item,
+                                        raw_prompt=raw_pt_cur,
+                                    )
+                                    arch_kwargs: dict[str, Any] = {
+                                        "enhanced_prompt": enh_txt or "",
+                                        "warning_message": ENHANCER_EMPTY_WARNING if enh_empty else "",
+                                    }
                                     updated = self.db.update_job_status(job_id, "archiving", **arch_kwargs)
                                     self._publish_job_event(updated, "archiving")
                                     try:
@@ -1771,6 +1936,11 @@ class JobManager:
                 accel = self.session.active_accelerator
                 raw_pt = extract_prompt_text(prompt_dict)
                 enh_pt = extract_enhanced_prompt(prompt_dict, item, raw_prompt=raw_pt)
+                warn_msg = (
+                    ENHANCER_EMPTY_WARNING
+                    if detect_enhancer_empty_output(prompt_dict, item, raw_prompt=raw_pt)
+                    else ""
+                )
                 job = self.db.create_job(
                     client_prompt_id=pid,
                     profile_id=profile_id,
@@ -1781,6 +1951,7 @@ class JobManager:
                     extra_data_json=extra_data,
                     prompt_text=raw_pt,
                     enhanced_prompt=enh_pt,
+                    warning_message=warn_msg,
                     seed=extract_seed(prompt_dict),
                     max_retries=0,
                     created_at=now,

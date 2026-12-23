@@ -15,7 +15,7 @@ EXAMPLES_DIR = ROOT / "profiles/examples" if (ROOT / "profiles/examples").is_dir
 EXAMPLES = sorted(EXAMPLES_DIR.glob("*/profile.yaml"))
 ALL = EXAMPLES + sorted((ROOT / "tests/fixtures/profiles").glob("*/profile.yaml"))
 SCHEMA_FILE = ROOT / "packages/schemas/profile.schema.json" if (ROOT / "packages/schemas/profile.schema.json").is_file() else ROOT / "schemas/profile.schema.json"
-SCHEMA = json.loads(SCHEMA_FILE.read_text())
+SCHEMA = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
 
 
 FIXTURES = ROOT / "tests/fixtures/profiles"
@@ -23,12 +23,12 @@ FIXTURES = ROOT / "tests/fixtures/profiles"
 
 def raw(name="moss-image"):
     base = FIXTURES if (FIXTURES / name).is_dir() else EXAMPLES_DIR
-    return yaml.safe_load((base / name / "profile.yaml").read_text())
+    return yaml.safe_load((base / name / "profile.yaml").read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("path", ALL, ids=lambda p: p.parent.name)
 def test_examples_match_json_schema(path):
-    jsonschema.validate(yaml.safe_load(path.read_text()), SCHEMA)
+    jsonschema.validate(yaml.safe_load(path.read_text(encoding="utf-8")), SCHEMA)
 
 
 @pytest.mark.parametrize("path", EXAMPLES, ids=lambda p: p.parent.name)
@@ -162,9 +162,9 @@ def test_scaffold_profile_without_workflows_plans():
 def test_vendored_workflows_match_upstream_hash():
     import hashlib
     for path in EXAMPLES:
-        for w in yaml.safe_load(path.read_text())["workflows"]:
+        for w in yaml.safe_load(path.read_text(encoding="utf-8"))["workflows"]:
             if "file" in w:
-                data = (path.parent / w["file"]).read_bytes()
+                data = (path.parent / w["file"]).read_bytes().replace(b"\r\n", b"\n")
                 assert hashlib.sha256(data).hexdigest() == w["upstream_sha256"], w["id"]
                 assert w["license"].lower().startswith(("apache-2.0", "mit")), w["id"]
 

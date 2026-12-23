@@ -201,3 +201,53 @@ async def test_proxy_multipart_image_upload():
     finally:
         await server.close()
 
+
+async def test_proxy_prevents_304_stale_overlay_on_root_embed_while_preserving_asset_304():
+    backend = web.Application()
+
+    async def handle_root(req: web.Request) -> web.Response:
+        if req.headers.get("If-None-Match") == '"comfy-etag-1"' or req.headers.get("If-Modified-Since"):
+            return web.Response(status=304)
+        return web.Response(
+            text="<html><body><div>ComfyUI</div></body></html>",
+            content_type="text/html",
+            headers={"ETag": '"comfy-etag-1"', "Last-Modified": "Wed, 21 Oct 2026 07:28:00 GMT"},
+        )
+
+    async def handle_js(req: web.Request) -> web.Response:
+        if req.headers.get("If-None-Match") == '"asset-etag"':
+            return web.Response(status=304)
+        return web.Response(text="console.log(1);", content_type="application/javascript", headers={"ETag": '"asset-etag"'})
+
+    backend.router.add_get("/", handle_root)
+    backend.router.add_get("/assets/app.js", handle_js)
+    server = TestServer(backend)
+    await server.start_server()
+
+    try:
+        p = Proxy(f"http://127.0.0.1:{server.port}", "/nonexistent", lambda: None, lambda: None, lambda: None)
+        gate_app = web.Application()
+        gate_app.router.add_get("/", p.handle)
+        gate_app.router.add_get("/assets/app.js", p.handle)
+        client = TestClient(TestServer(gate_app))
+        await client.start_server()
+        try:
+            res = await client.get(
+                "/?embed=1&kv=0.7.5",
+                headers={"If-None-Match": '"comfy-etag-1"', "If-Modified-Since": "Wed, 21 Oct 2026 07:28:00 GMT"},
+            )
+            assert res.status == 200
+            assert OVERLAY_TAG in (await res.text())
+            assert res.headers.get("Cache-Control") == "no-store"
+            assert "ETag" not in res.headers
+            assert "Last-Modified" not in res.headers
+
+            js_res = await client.get("/assets/app.js", headers={"If-None-Match": '"asset-etag"'})
+            assert js_res.status == 304
+        finally:
+            await client.close()
+            await p.close()
+    finally:
+        await server.close()
+
+

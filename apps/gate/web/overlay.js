@@ -302,6 +302,7 @@
       for (const n of nodes) {
         if (!n || typeof n !== "object" || !Array.isArray(n.inputs)) continue;
         const ntype = String(n.type || "");
+        const isLoadImage = ntype === "LoadImage" || ntype === "LoadImageMask" || ntype === "LoadImageOutput";
         const expectedPrimitiveType =
           ntype === "PrimitiveBoolean" ? "BOOLEAN"
             : ntype === "PrimitiveInt" ? "INT"
@@ -311,6 +312,8 @@
           if (!slot || typeof slot !== "object") continue;
           if (expectedPrimitiveType && slot.link == null && slot.type !== expectedPrimitiveType) {
             slot.type = expectedPrimitiveType;
+          } else if (isLoadImage && slot.link == null && slot.name === "image" && slot.type === "IMAGE") {
+            slot.type = "COMBO";
           } else if (
             slot.link == null &&
             slot.type === "STRING" &&
@@ -342,6 +345,7 @@
       if (!live) return false;
       if (wn.type && String(live.type || "") !== String(wn.type)) return false;
       const ltype = String(live.type || "");
+      const isLoadImage = ltype === "LoadImage" || ltype === "LoadImageMask" || ltype === "LoadImageOutput";
       const expectPrim =
         ltype === "PrimitiveBoolean" ? "BOOLEAN"
           : ltype === "PrimitiveInt" ? "INT"
@@ -349,6 +353,10 @@
           : "";
       if (expectPrim && Array.isArray(live.inputs)) {
         if (live.inputs.some((inp) => inp && inp.link == null && inp.type !== expectPrim)) {
+          return false;
+        }
+      } else if (isLoadImage && Array.isArray(live.inputs)) {
+        if (live.inputs.some((inp) => inp && inp.link == null && inp.name === "image" && inp.type === "IMAGE")) {
           return false;
         }
       }
@@ -661,7 +669,7 @@
       }
       return result;
     },
-    writeWidgetValue(nodeId, widgetName, newValue) {
+    writeWidgetValue(nodeId, widgetName, newValue, skipRedraw = false) {
       const a = comfy();
       if (!a || !a.graph) return false;
       const node = findNode(a.graph, nodeId);
@@ -685,13 +693,13 @@
             wroteAny = true;
           } else if (tgt.kind === "inner" && tgt.innerNode && tgt.innerW) {
             applyDirectWidgetMutation(a, tgt.innerNode, tgt.innerW, newValue);
-            tgt.sg?.setDirtyCanvas?.(true, true);
+            if (!skipRedraw) tgt.sg?.setDirtyCanvas?.(true, true);
             wroteAny = true;
           }
         }
       }
       if (!wroteAny) return false;
-      a.graph.setDirtyCanvas?.(true, true);
+      if (!skipRedraw) a.graph.setDirtyCanvas?.(true, true);
       return true;
     },
     async compileAndSubmit(options = {}) {
@@ -760,6 +768,55 @@
         }
       }
 
+      const extraEnhancerSeeds = [];
+      const shouldRandomizeEnhancer =
+        !options.disableEnhancer &&
+        (options.randomizeEnhancerSeed !== undefined
+          ? Boolean(options.randomizeEnhancerSeed)
+          : options.randomizeSeeds !== false);
+      if (shouldRandomizeEnhancer) {
+        const overriddenFlatKeys = new Set();
+        for (const ov of effectiveOverrides) {
+          if (!ov || ov.nodeId == null || !ov.widgetName) continue;
+          overriddenFlatKeys.add(`${ov.nodeId}:${ov.widgetName}`);
+          if (ov.requestedName) overriddenFlatKeys.add(`${ov.nodeId}:${ov.requestedName}`);
+          const topNode = findNode(a.graph, ov.nodeId);
+          if (topNode && (topNode.subgraph || topNode.innerGraph)) {
+            const topW = findWidget(topNode, ov.widgetName);
+            const subTargets = resolveSubgraphTargets(topNode, ov.requestedName || ov.widgetName, topW?.name);
+            for (const tgt of subTargets) {
+              if (tgt.kind === "inner" && tgt.flatNodeId) {
+                if (tgt.innerFieldName) overriddenFlatKeys.add(`${tgt.flatNodeId}:${tgt.innerFieldName}`);
+                if (tgt.innerW?.name) overriddenFlatKeys.add(`${tgt.flatNodeId}:${tgt.innerW.name}`);
+              }
+            }
+          }
+        }
+        const scanTextGenNodes = (graphObj, prefix = "") => {
+          const gNodes = graphObj?._nodes || graphObj?.nodes || [];
+          for (const gn of gNodes) {
+            if (!gn) continue;
+            const gType = String(gn.type || gn.comfyClass || "");
+            const flatId = prefix ? `${prefix}:${gn.id}` : String(gn.id);
+            if (/^TextGenerate/i.test(gType)) {
+              const sw = findWidget(gn, "sampling_mode.seed") || findWidget(gn, "seed");
+              if (
+                sw &&
+                !isWidgetSlotLinked(gn, sw, sw.name) &&
+                !overriddenFlatKeys.has(`${flatId}:${sw.name}`)
+              ) {
+                const tgSeed = genSeed(1, COMFY_MAX_SEED);
+                applyDirectWidgetMutation(a, gn, sw, tgSeed);
+                extraEnhancerSeeds.push({ flatId, key: sw.name, value: tgSeed });
+              }
+            }
+            const innerSg = gn.subgraph || gn.innerGraph;
+            if (innerSg) scanTextGenNodes(innerSg, flatId);
+          }
+        };
+        scanTextGenNodes(a.graph, "");
+      }
+
       let compiled;
       try {
         compiled = await a.graphToPrompt();
@@ -769,11 +826,24 @@
         }
       }
       enforceOverridesOnCompiledOutput(a.graph, compiled?.output, effectiveOverrides);
+      if (compiled?.output && extraEnhancerSeeds.length > 0) {
+        for (const es of extraEnhancerSeeds) {
+          const ent = compiled.output[es.flatId];
+          if (ent && ent.inputs && typeof ent.inputs === "object") {
+            if (es.key in ent.inputs && !Array.isArray(ent.inputs[es.key])) {
+              ent.inputs[es.key] = es.value;
+            } else if (ent.inputs.sampling_mode && typeof ent.inputs.sampling_mode === "object" && !Array.isArray(ent.inputs.sampling_mode.seed)) {
+              ent.inputs.sampling_mode.seed = es.value;
+            }
+          }
+        }
+      }
 
       const api = comfyApi();
       const body = {
         client_id: api?.clientId || sessionStorage.getItem("kit.client_id") || undefined,
         workflow_id: activeWorkflowId || undefined,
+        disable_enhancer: Boolean(options.disableEnhancer) || undefined,
         prompt: compiled.output,
         extra_data: {
           extra_pnginfo: { workflow: compiled.workflow },
