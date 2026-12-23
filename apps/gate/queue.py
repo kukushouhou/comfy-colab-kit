@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -32,6 +33,8 @@ _PROMPT_TEXT_NODES = {
     "primitivestringmultiline",
     "primitivestring",
     "stringmultiline",
+    "textencodeqwenimage21",
+    "minimaxh3imageconditioning",
 }
 _SAMPLER_NODES = {
     "ksampler",
@@ -40,8 +43,75 @@ _SAMPLER_NODES = {
     "samplercustomadvanced",
     "minimaxh3sampler",
 }
-_NEGATIVE_HINTS = ("worst quality", "bad anatomy", "low quality", "jpeg artifact", "watermark")
+_NEGATIVE_HINTS = (
+    "worst quality",
+    "bad anatomy",
+    "low quality",
+    "jpeg artifact",
+    "watermark",
+    "blurry, ugly",
+    "overexposed",
+    "extra fingers",
+    "deformed",
+    "低质量",
+    "最差质量",
+    "色调艳丽，过曝",
+    "静态，细节模糊不清",
+    "畸形",
+)
+_SYSTEM_BOILERPLATE_HINTS = (
+    "reason in the thinking section first",
+    "must be exactly one json object",
+    "expanded_caption and aspect_ratio",
+    "every ascii double quotation mark",
+    "do not output text outside that object",
+    "you are a helpful prompt enhancer",
+    "rewrite the user's image prompt",
+    "<<prompt>>",
+    "{prompt}",
+)
+_POISONED_TITLE_HINTS = (
+    "system_prompt",
+    "system prompt",
+    "task_prompt",
+    "task prompt",
+    "negative",
+    "负向",
+    "反向提示词",
+)
+_ENHANCED_OUTPUT_NODES = (
+    "previewany",
+    "showtext",
+    "displayany",
+    "jsonextractstring",
+    "textgenerate",
+)
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _MAX_THUMB_CAPTURE_BYTES = 20 * 1024 * 1024
+
+
+def is_poisoned_prompt_text(text: str, prompt_dict: dict[str, Any] | None = None) -> bool:
+    """Return True if `text` is blank, negative boilerplate, or an LLM enhancer system/template prompt."""
+    s = (text or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if any(h in low for h in _NEGATIVE_HINTS):
+        return True
+    if any(h in low for h in _SYSTEM_BOILERPLATE_HINTS):
+        return True
+    if isinstance(prompt_dict, dict) and prompt_dict:
+        bad_ids = _collect_poisoned_node_ids(prompt_dict)
+        for bid in bad_ids:
+            bnode = prompt_dict.get(bid)
+            if not isinstance(bnode, dict):
+                continue
+            binp = bnode.get("inputs") or {}
+            if isinstance(binp, dict):
+                for v in binp.values():
+                    if isinstance(v, str) and v.strip() == s:
+                        return True
+    return False
 
 
 def _canonical_uuid(raw: str | None = None) -> str:
@@ -67,26 +137,97 @@ def _guess_mime(filename: str, fallback: str = "application/octet-stream") -> st
     return m or fallback
 
 
-def _resolve_linked_text(prompt_dict: dict[str, Any], val: Any, depth: int = 0) -> str:
-    if depth > 4:
+def _collect_poisoned_node_ids(prompt_dict: dict[str, Any]) -> set[str]:
+    poisoned: set[str] = set()
+    for nid, node in prompt_dict.items():
+        if not isinstance(node, dict):
+            continue
+        nid_s = str(nid)
+        ct = str(node.get("class_type") or "").lower()
+        meta = node.get("_meta")
+        title = str(meta.get("title") or "").strip().lower() if isinstance(meta, dict) else ""
+        if title and any(h in title for h in _POISONED_TITLE_HINTS):
+            poisoned.add(nid_s)
+        inputs = node.get("inputs") or {}
+        if not isinstance(inputs, dict):
+            continue
+        for bad_key in ("negative", "system_prompt", "neg_prompt", "negative_prompt"):
+            ref = inputs.get(bad_key)
+            if isinstance(ref, list) and ref:
+                poisoned.add(str(ref[0]))
+        if "replace" in ct or ct == "stringreplace":
+            # In StringReplace, `string` is the LLM template ("User prompt: <<PROMPT>>") and `find` is the token;
+            # `replace` is the actual user prompt!
+            for tmpl_key in ("string", "find"):
+                ref = inputs.get(tmpl_key)
+                if isinstance(ref, list) and ref:
+                    poisoned.add(str(ref[0]))
+    return poisoned
+
+
+def _resolve_linked_text(
+    prompt_dict: dict[str, Any],
+    val: Any,
+    *,
+    poisoned_ids: set[str] | None = None,
+    visited: set[str] | None = None,
+    depth: int = 0,
+) -> str:
+    if depth > 12:
         return ""
     if isinstance(val, str):
-        return val.strip()
-    if isinstance(val, list) and len(val) >= 1:
-        ref_id = str(val[0])
-        node = prompt_dict.get(ref_id)
-        if isinstance(node, dict):
-            inputs = node.get("inputs") or {}
-            for k in ("value", "text", "string", "prompt"):
-                if k in inputs:
-                    res = _resolve_linked_text(prompt_dict, inputs[k], depth + 1)
-                    if res:
-                        return res
+        s = val.strip()
+        return "" if is_poisoned_prompt_text(s) else s
+    if not (isinstance(val, list) and len(val) >= 1):
+        return ""
+    ref_id = str(val[0])
+    if poisoned_ids and ref_id in poisoned_ids:
+        return ""
+    seen = set(visited or ())
+    if ref_id in seen:
+        return ""
+    seen.add(ref_id)
+    node = prompt_dict.get(ref_id)
+    if not isinstance(node, dict):
+        return ""
+    ct = str(node.get("class_type") or "").lower()
+    inputs = node.get("inputs") or {}
+    if not isinstance(inputs, dict):
+        return ""
+
+    # Node-type-aware upstream routing for prompt enhancers, switches, templates, and multi-hop conditioning
+    if "switch" in ct:
+        # Trace raw user branch (`on_false`) first so even when Prompt Enhancer (`switch=True`) is enabled
+        # we always recover the user's original typed prompt; fall back to `on_true` which also traces
+        # upstream through JsonExtractString -> TextGenerate -> StringReplace.replace to the same user prompt.
+        ordered_keys = ("on_false", "on_true", "false", "true", "input_a", "input_b")
+    elif ct == "previewany" or "preview" in ct or "showtext" in ct:
+        ordered_keys = ("source", "text", "value", "input")
+    elif "jsonextract" in ct:
+        ordered_keys = ("json_string", "json", "text", "source")
+    elif "replace" in ct:
+        ordered_keys = ("replace", "replacement")
+    elif "textgenerate" in ct or "llm" in ct or "vlm" in ct or "qwen" in ct and "encode" not in ct:
+        ordered_keys = ("prompt", "user_prompt", "text")
+    else:
+        ordered_keys = ("positive", "conditioning", "text", "value", "prompt", "caption", "t5xxl", "clip_l", "string", "source")
+
+    for k in ordered_keys:
+        if k in inputs:
+            res = _resolve_linked_text(
+                prompt_dict,
+                inputs[k],
+                poisoned_ids=poisoned_ids,
+                visited=seen,
+                depth=depth + 1,
+            )
+            if res:
+                return res
     return ""
 
 
 def _resolve_linked_int(prompt_dict: dict[str, Any], val: Any, depth: int = 0) -> int | None:
-    if depth > 4:
+    if depth > 6:
         return None
     if isinstance(val, int) and not isinstance(val, bool):
         return val
@@ -103,47 +244,146 @@ def _resolve_linked_int(prompt_dict: dict[str, Any], val: Any, depth: int = 0) -
     return None
 
 
-def extract_prompt_text(prompt_dict: dict[str, Any]) -> str:
-    """Extract a readable positive prompt summary from a ComfyUI prompt graph."""
-    if not isinstance(prompt_dict, dict):
+def extract_prompt_text(prompt_dict: dict[str, Any], extra_data: dict[str, Any] | None = None) -> str:
+    """Extract the user's positive prompt from a ComfyUI prompt graph (ignoring LLM system/negative nodes)."""
+    if not isinstance(prompt_dict, dict) or not prompt_dict:
         return ""
-    # 1. Follow sampler 'positive' links first when available
-    for node in prompt_dict.values():
-        if not isinstance(node, dict):
+    poisoned_ids = _collect_poisoned_node_ids(prompt_dict)
+
+    # 1. Follow sampler & conditioning 'positive' links across multi-hop & enhancer graphs
+    for nid, node in prompt_dict.items():
+        if not isinstance(node, dict) or str(nid) in poisoned_ids:
             continue
         ct = str(node.get("class_type") or "").lower()
         inputs = node.get("inputs") or {}
+        if not isinstance(inputs, dict):
+            continue
         if ct in _SAMPLER_NODES or "positive" in inputs:
             pos = inputs.get("positive")
-            if isinstance(pos, list) and pos:
-                pos_node = prompt_dict.get(str(pos[0]))
-                if isinstance(pos_node, dict):
-                    pos_in = pos_node.get("inputs") or {}
-                    for k in ("text", "value", "prompt", "t5xxl", "clip_l"):
-                        if k in pos_in:
-                            txt = _resolve_linked_text(prompt_dict, pos_in[k])
-                            if txt:
-                                return txt[:1000]
+            if pos is not None:
+                txt = _resolve_linked_text(prompt_dict, pos, poisoned_ids=poisoned_ids)
+                if txt:
+                    return txt[:1000]
 
-    # 2. Fallback: scan CLIPTextEncode / PrimitiveString / text inputs, skipping obvious negatives
-    candidates: list[str] = []
-    for node in prompt_dict.values():
-        if not isinstance(node, dict):
+    # 2. Check StringReplace.replace / ComfySwitchNode.on_false directly if sampler uses custom port names
+    for nid, node in prompt_dict.items():
+        if not isinstance(node, dict) or str(nid) in poisoned_ids:
             continue
         ct = str(node.get("class_type") or "").lower()
         inputs = node.get("inputs") or {}
-        if ct in _PROMPT_TEXT_NODES or "clip" in ct or "text" in inputs or "prompt" in inputs:
-            for k in ("text", "prompt", "value", "t5xxl", "clip_l"):
+        if not isinstance(inputs, dict):
+            continue
+        if "switch" in ct and "on_false" in inputs:
+            txt = _resolve_linked_text(prompt_dict, inputs["on_false"], poisoned_ids=poisoned_ids)
+            if txt:
+                return txt[:1000]
+        if "replace" in ct and "replace" in inputs:
+            txt = _resolve_linked_text(prompt_dict, inputs["replace"], poisoned_ids=poisoned_ids)
+            if txt:
+                return txt[:1000]
+
+    # 3. Fallback: scan text/conditioning nodes not in poisoned_ids, preferring nodes explicitly titled Prompt
+    titled_candidates: list[str] = []
+    other_candidates: list[str] = []
+    for nid, node in prompt_dict.items():
+        if not isinstance(node, dict) or str(nid) in poisoned_ids:
+            continue
+        ct = str(node.get("class_type") or "").lower()
+        inputs = node.get("inputs") or {}
+        if not isinstance(inputs, dict):
+            continue
+        meta = node.get("_meta")
+        title = str(meta.get("title") or "").strip().lower() if isinstance(meta, dict) else ""
+        is_prompt_title = title in ("prompt", "positive prompt", "positive", "user prompt", "提示词", "正向提示词")
+        if ct in _PROMPT_TEXT_NODES or "clip" in ct or is_prompt_title or "text" in inputs or "prompt" in inputs:
+            for k in ("text", "prompt", "value", "caption", "t5xxl", "clip_l"):
                 val = inputs.get(k)
-                if isinstance(val, str) and val.strip():
+                if isinstance(val, str) and not is_poisoned_prompt_text(val):
                     s = val.strip()
-                    low = s.lower()
-                    if any(h in low for h in _NEGATIVE_HINTS):
-                        continue
-                    candidates.append(s)
-    if candidates:
-        return candidates[0][:1000]
+                    if is_prompt_title:
+                        titled_candidates.append(s)
+                    else:
+                        other_candidates.append(s)
+    if titled_candidates:
+        return titled_candidates[0][:1000]
+    if other_candidates:
+        return other_candidates[0][:1000]
     return ""
+
+
+def _clean_enhanced_candidate(raw: str) -> str:
+    s = _THINK_TAG_RE.sub("", raw or "").strip()
+    if not s:
+        return ""
+    # Unwrap JSON `{"expanded_caption": "..."}` if present
+    if "expanded_caption" in s:
+        start = s.find("{")
+        end = s.rfind("}")
+        if 0 <= start < end:
+            try:
+                parsed = json.loads(s[start : end + 1])
+                if isinstance(parsed, dict) and isinstance(parsed.get("expanded_caption"), str):
+                    s = parsed["expanded_caption"].strip()
+            except ValueError:
+                pass
+    return s
+
+
+def extract_enhanced_prompt(
+    prompt_dict: dict[str, Any],
+    history_item: dict[str, Any],
+    raw_prompt: str = "",
+) -> str:
+    """Extract LLM-expanded prompt from ComfyUI `/history/{pid}` outputs when Prompt Enhancer ran."""
+    if not isinstance(history_item, dict):
+        return ""
+    outputs = history_item.get("outputs")
+    if not isinstance(outputs, dict) or not outputs:
+        return ""
+    # If the workflow contains switch nodes and ALL of them have switch == False, enhancer was disabled
+    if isinstance(prompt_dict, dict) and prompt_dict:
+        switches: list[bool] = []
+        for node in prompt_dict.values():
+            if not isinstance(node, dict):
+                continue
+            ct = str(node.get("class_type") or "").lower()
+            inputs = node.get("inputs") or {}
+            if "switch" in ct and isinstance(inputs, dict) and isinstance(inputs.get("switch"), bool):
+                switches.append(bool(inputs["switch"]))
+        if switches and not any(switches):
+            return ""
+
+    raw_norm = (raw_prompt or "").strip()
+    prioritized: list[str] = []
+    fallback: list[str] = []
+
+    for nid, node_out in outputs.items():
+        if not isinstance(node_out, dict):
+            continue
+        node = prompt_dict.get(str(nid)) if isinstance(prompt_dict, dict) else None
+        ct = str(node.get("class_type") or "").lower() if isinstance(node, dict) else ""
+        is_enh_node = any(tag in ct for tag in _ENHANCED_OUTPUT_NODES)
+        for field_key in ("text", "string", "strings", "result", "value"):
+            vals = node_out.get(field_key)
+            if isinstance(vals, str):
+                vals_iter = [vals]
+            elif isinstance(vals, list):
+                vals_iter = [x for x in vals if isinstance(x, str)]
+            else:
+                continue
+            for v in vals_iter:
+                cleaned = _clean_enhanced_candidate(v)
+                if not cleaned or len(cleaned) < 8 or is_poisoned_prompt_text(cleaned):
+                    continue
+                if raw_norm and cleaned == raw_norm:
+                    continue
+                if is_enh_node:
+                    prioritized.append(cleaned)
+                else:
+                    fallback.append(cleaned)
+
+    chosen = prioritized[0] if prioritized else (fallback[0] if fallback else "")
+    return chosen[:4000] if chosen else ""
 
 
 def extract_seed(prompt_dict: dict[str, Any]) -> int | None:
@@ -202,10 +442,13 @@ def _replace_filename_in_prompt(prompt_dict: dict[str, Any], old_name: str, new_
 
 
 async def startup_restore(settings: Settings, store: ArchiveStore, db_path: Path) -> GateDB:
-    """Restore gate.db from remote archive if missing locally, then mark interrupted jobs."""
+    """Restore gate.db from remote archive if missing locally, then mark interrupted jobs and repair prompt texts."""
     await store.restore_db_if_missing(db_path)
     db = GateDB(db_path)
     db.mark_all_running_interrupted("gate restarted")
+    repaired = db.repair_historical_job_prompts(extract_prompt_text, is_poisoned_prompt_text)
+    if repaired:
+        log.info("auto-repaired %d historical job prompt_text entries", repaired)
     return db
 
 
@@ -233,6 +476,7 @@ class JobManager:
         self._vm_uploaded_files: set[str] = set()
         self._filename_aliases: dict[str, str] = {}
         self._staging_tasks: dict[str, asyncio.Task] = {}
+        self._vm_epoch: int = 0
         self._active_job_id: str | None = None
         self._canceled_jobs: set[str] = set()
         self._wake_event = asyncio.Event()
@@ -243,27 +487,48 @@ class JobManager:
         self._db_dirty: bool = False
         self._stopped: bool = False
         self._last_state: State = session.machine.state
+        # Only run eager prompt repair if SQLite is already initialized on disk; when defer_init=True
+        # (cold DB restore from remote archive), `on_startup` restores gate.db first and then repairs.
+        if getattr(self.db, "_initialized", False):
+            try:
+                self.db.repair_historical_job_prompts(extract_prompt_text, is_poisoned_prompt_text)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("historical prompt repair skipped: %s", exc)
         session.machine.listeners.append(self._on_session_event)
 
     @property
     def db_dirty(self) -> bool:
         return self._db_dirty
 
+    def _cancel_and_clear_staging_tasks(self) -> None:
+        for t in self._staging_tasks.values():
+            if not t.done():
+                t.cancel()
+        self._staging_tasks.clear()
+
     def _on_session_event(self, ev: Event) -> None:
         prev = self._last_state
         self._last_state = ev.state
-        if prev == State.READY and ev.state != State.READY:
+        is_vm_switch = bool(ev.note and ev.note.startswith("vm_switched:"))
+        if (prev == State.READY and ev.state != State.READY) or is_vm_switch:
+            self._vm_epoch += 1
             self._vm_uploaded_files.clear()
-            self._staging_tasks.clear()
-            cnt = self.db.mark_all_running_interrupted(
-                f"VM transitioned from ready to {ev.state.value}: {ev.note}"
+            self._cancel_and_clear_staging_tasks()
+            note_msg = (
+                f"Active GPU switched ({ev.note})"
+                if is_vm_switch
+                else f"VM transitioned from ready to {ev.state.value}: {ev.note}"
             )
+            cnt = self.db.mark_all_running_interrupted(note_msg)
             if cnt > 0:
                 self.mark_db_dirty()
                 self.session.bus.publish("job", {"event": "interrupted", "count": cnt})
+            if ev.state == State.READY:
+                self._wake_event.set()
         elif ev.state == State.READY:
+            self._vm_epoch += 1
             self._vm_uploaded_files.clear()
-            self._staging_tasks.clear()
+            self._cancel_and_clear_staging_tasks()
             self._wake_event.set()
 
     def _backend_headers(self) -> dict[str, str]:
@@ -874,20 +1139,26 @@ class JobManager:
     async def run(self) -> None:
         try:
             while not self._stopped:
-                if self.session.machine.state == State.READY and self._active_job_id is None:
-                    pid = self.session.machine.profile
-                    if pid:
-                        job = self.db.next_dispatchable_job(
-                            pid, include_interrupted_retry=self.settings.queue_auto_retry
-                        )
-                        if job:
-                            await self._execute_job(job)
-                            continue
-                self._wake_event.clear()
                 try:
-                    await asyncio.wait_for(self._wake_event.wait(), timeout=1.0)
-                except asyncio.TimeoutError:
-                    pass
+                    if self.session.machine.state == State.READY and self._active_job_id is None:
+                        pid = self.session.machine.profile
+                        if pid:
+                            job = self.db.next_dispatchable_job(
+                                pid, include_interrupted_retry=self.settings.queue_auto_retry
+                            )
+                            if job:
+                                await self._execute_job(job)
+                                continue
+                    self._wake_event.clear()
+                    try:
+                        await asyncio.wait_for(self._wake_event.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("unexpected error in JobManager.run loop: %s", exc)
+                    await asyncio.sleep(1.0)
         except asyncio.CancelledError:
             raise
 
@@ -947,7 +1218,7 @@ class JobManager:
                     self._vm_uploaded_files.add(uploaded_name)
                     if uploaded_name != fname:
                         _replace_filename_in_prompt(prompt_to_send, fname, uploaded_name)
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
                 return False, True, f"input rehydrate connection error: {exc}"
         return True, False, ""
 
@@ -1037,6 +1308,7 @@ class JobManager:
             "submitted_by": refreshed.get("submitted_by", ""),
             "accelerator": refreshed.get("accelerator", ""),
             "prompt_text": refreshed.get("prompt_text", ""),
+            "enhanced_prompt": refreshed.get("enhanced_prompt", ""),
             "seed": refreshed.get("seed"),
             "created_at": refreshed.get("created_at"),
             "started_at": refreshed.get("started_at"),
@@ -1063,6 +1335,7 @@ class JobManager:
             return
 
         self._active_job_id = job_id
+        start_epoch = self._vm_epoch
         start_time = self.session.clock()
         was_interrupted = job["status"] == "interrupted"
         new_retries = int(job.get("retries") or 0) + (1 if was_interrupted else 0)
@@ -1142,7 +1415,7 @@ class JobManager:
                         await asyncio.sleep(min(2.0, self.poll_interval_s))
                         return
                     p_out = await resp.json()
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
                 updated = self.db.update_job_status(
                     job_id,
                     "interrupted",
@@ -1161,12 +1434,13 @@ class JobManager:
             poll_count = 0
             while not self._stopped:
                 await asyncio.sleep(self.poll_interval_s)
-                if self.session.machine.state != State.READY:
+                if self.session.machine.state != State.READY or self._vm_epoch != start_epoch:
                     # Listener already marked running jobs interrupted
                     return
                 if job_id in self._canceled_jobs:
                     try:
-                        async with client.post(
+                        cur_client = await self.proxy.client()
+                        async with cur_client.post(
                             f"{self.proxy.backend}/interrupt",
                             headers=self._backend_headers(),
                             json={},
@@ -1188,7 +1462,8 @@ class JobManager:
                 poll_count += 1
                 self.session.touch()
                 try:
-                    async with client.get(
+                    cur_client = await self.proxy.client()
+                    async with cur_client.get(
                         f"{self.proxy.backend}/history/{quote(comfy_pid)}",
                         headers=self._backend_headers(),
                         timeout=aiohttp.ClientTimeout(total=15),
@@ -1227,11 +1502,19 @@ class JobManager:
                                     return
 
                                 if st.get("completed") or status_str == "success" or item.get("outputs"):
-                                    updated = self.db.update_job_status(job_id, "archiving")
+                                    enh_txt = extract_enhanced_prompt(
+                                        prompt_to_send,
+                                        item,
+                                        raw_prompt=str(job.get("prompt_text") or ""),
+                                    )
+                                    arch_kwargs: dict[str, Any] = {}
+                                    if enh_txt:
+                                        arch_kwargs["enhanced_prompt"] = enh_txt
+                                    updated = self.db.update_job_status(job_id, "archiving", **arch_kwargs)
                                     self._publish_job_event(updated, "archiving")
                                     try:
-                                        await self._archive_outputs(job, item, start_time)
-                                    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                                        await self._archive_outputs(updated or job, item, start_time)
+                                    except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
                                         updated = self.db.update_job_status(
                                             job_id,
                                             "interrupted",
@@ -1270,8 +1553,8 @@ class JobManager:
                                     self.mark_db_dirty()
                                     self._publish_job_event(updated, "completed")
                                     return
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    if self.session.machine.state != State.READY:
+                except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
+                    if self.session.machine.state != State.READY or self._vm_epoch != start_epoch:
                         return
                     # Transient tunnel hiccup or crashed VM; check queue/continue
                 except Exception as exc:  # noqa: BLE001
@@ -1280,7 +1563,8 @@ class JobManager:
                 # Periodically check /queue to detect silent VM crash/restart
                 if poll_count % 5 == 0:
                     try:
-                        async with client.get(
+                        cur_client = await self.proxy.client()
+                        async with cur_client.get(
                             f"{self.proxy.backend}/queue",
                             headers=self._backend_headers(),
                             timeout=aiohttp.ClientTimeout(total=8),
@@ -1293,7 +1577,7 @@ class JobManager:
                                     missing_from_queue_streak += 1
                                     if missing_from_queue_streak >= 2:
                                         # Re-check history once before declaring crash
-                                        async with client.get(
+                                        async with cur_client.get(
                                             f"{self.proxy.backend}/history/{quote(comfy_pid)}",
                                             headers=self._backend_headers(),
                                             timeout=aiohttp.ClientTimeout(total=8),
@@ -1311,7 +1595,7 @@ class JobManager:
                                                 return
                                 else:
                                     missing_from_queue_streak = 0
-                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                    except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
                         pass
         finally:
             self._active_job_id = None
@@ -1370,6 +1654,8 @@ class JobManager:
                 now = self.session.clock()
                 profile_id = self.session.machine.profile or self.settings.default_profile
                 accel = self.session.active_accelerator
+                raw_pt = extract_prompt_text(prompt_dict)
+                enh_pt = extract_enhanced_prompt(prompt_dict, item, raw_prompt=raw_pt)
                 job = self.db.create_job(
                     client_prompt_id=pid,
                     profile_id=profile_id,
@@ -1378,7 +1664,8 @@ class JobManager:
                     submitted_by="comfyui",
                     accelerator=accel,
                     extra_data_json=extra_data,
-                    prompt_text=extract_prompt_text(prompt_dict),
+                    prompt_text=raw_pt,
+                    enhanced_prompt=enh_pt,
                     seed=extract_seed(prompt_dict),
                     max_retries=0,
                     created_at=now,

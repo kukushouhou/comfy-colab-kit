@@ -125,6 +125,9 @@ class Profile:
     fallback_accelerators: tuple[str, ...] = ()
     high_mem: bool = False
     model_aliases_by_gpu: dict[str, dict[str, str]] = field(default_factory=dict)
+    family: str = ""
+    quant: str = ""
+    description: str = ""
 
     def effective_model_aliases(self, accelerator: str | None = None) -> dict[str, str]:
         aliases = dict(self.model_aliases)
@@ -177,9 +180,13 @@ class Profile:
         return round(sum(self.models[i].size_gb or 0 for i in ids), 2)
 
     def summary(self) -> dict:
+        eff_family = self.family or re.split(r"[（(·]", self.title, maxsplit=1)[0].strip() or self.id
         return {
             "id": self.id,
+            "family": eff_family,
             "title": self.title,
+            "quant": self.quant,
+            "description": self.description,
             "accelerator": self.accelerator,
             "fallback_accelerators": list(self.fallback_accelerators),
             "high_mem": self.high_mem,
@@ -382,12 +389,25 @@ def parse_profile(data: dict, path: Path) -> Profile:
                 raise ProfileError(f"{pid}.model_aliases_by_gpu.{gpu}: unknown model '{mid}' for '{fname}'")
             cleaned[str(fname)] = str(mid)
         gpu_aliases[str(gpu)] = cleaned
+    raw_title = str(data.get("title", pid))
+    raw_family = data.get("family", "")
+    if not isinstance(raw_family, str):
+        raise ProfileError(f"{pid}.family must be a string")
+    raw_quant = data.get("quant", "")
+    if not isinstance(raw_quant, str):
+        raise ProfileError(f"{pid}.quant must be a string")
+    raw_desc = data.get("description", "")
+    if not isinstance(raw_desc, str):
+        raise ProfileError(f"{pid}.description must be a string")
     return Profile(
         model_aliases={str(k): str(v) for k, v in aliases.items()},
         fallback_accelerators=tuple(raw_fallbacks),
         high_mem=raw_high_mem,
         model_aliases_by_gpu=gpu_aliases,
-        id=pid, title=str(data.get("title", pid)), path=path,
+        family=raw_family.strip(),
+        quant=raw_quant.strip(),
+        description=raw_desc.strip(),
+        id=pid, title=raw_title, path=path,
         accelerator=accel,
         comfyui_commit=str(_req(comfy, "commit", f"{pid}.comfyui")),
         comfyui_args=tuple(args), comfyui_settings=dict(settings),

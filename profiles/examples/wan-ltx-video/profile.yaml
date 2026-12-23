@@ -2,7 +2,10 @@
 # Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Alibaba Wan Team, Lightricks & Comfy-Org.
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: wan-ltx-video
-title: Wan 2.2 (5B) & LTX-Video (2B)（50亿/20亿轻量快速 · 附 Wan 2.1 1.3B · 文生/图生无声视频）
+family: Wan & LTX-Video
+title: Wan 2.2 & LTX-Video
+quant: FP16
+description: 50亿/20亿轻量快速 · 附 Wan 2.1 1.3B · 文生/图生无声视频
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI

@@ -24,6 +24,7 @@ class Snapshot:
     cu_month: float
     cu_balance: float | None
     hunting: bool = False
+    extra_session_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -34,8 +35,8 @@ class Decision:
     remaining_s: float | None = None
 
 
-def session_limit_s(cfg: AutoStop, extends_used: int) -> float:
-    return (cfg.max_session_hours + extends_used * cfg.extend_hours) * 3600
+def session_limit_s(cfg: AutoStop, extends_used: int, extra_session_s: float = 0.0) -> float:
+    return (cfg.max_session_hours + extends_used * cfg.extend_hours) * 3600 + max(0.0, float(extra_session_s))
 
 
 def can_extend(cfg: AutoStop, extends_used: int) -> bool:
@@ -74,7 +75,7 @@ def evaluate(cfg: AutoStop, s: Snapshot) -> Decision:
         return Decision(True, "low_balance")
     remaining = None
     if s.session_started is not None and not s.hunting:
-        remaining = session_limit_s(cfg, s.extends_used) - (s.now - s.session_started)
+        remaining = session_limit_s(cfg, s.extends_used, s.extra_session_s) - (s.now - s.session_started)
         if remaining <= 0:
             return Decision(True, "max_session", remaining_s=0)
     if s.state != State.READY:

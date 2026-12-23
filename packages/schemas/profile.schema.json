@@ -107,8 +107,21 @@
     "id": {
       "$ref": "#/$defs/id"
     },
+    "family": {
+      "type": "string",
+      "description": "Model family name used for first-level UI menu grouping (e.g. MiniMax-H3-Image, Qwen-Image 2.1)."
+    },
     "title": {
-      "type": "string"
+      "type": "string",
+      "description": "Edition or variant display name (e.g. official standard vs community fine-tune)."
+    },
+    "quant": {
+      "type": "string",
+      "description": "Quantization or precision badge (e.g. W4A8, INT8, BF16, FP8, FP16)."
+    },
+    "description": {
+      "type": "string",
+      "description": "Detailed summary of capabilities, workflows, and hardware suitability."
     },
     "accelerator": {
       "$ref": "#/$defs/acceleratorTier"

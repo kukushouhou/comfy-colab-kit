@@ -98,7 +98,10 @@ To create your own model profile (e.g. for a custom Flux or SDXL setup):
 3. **Draft `profiles/custom/my-model/profile.yaml`**:
    ```yaml
    id: my-model
+   family: My Model
    title: My Custom Model Setup
+   quant: FP8
+   description: 4-step fast text-to-image and instruction editing
    accelerator: L4
    comfyui:
      repo: https://github.com/comfyanonymous/ComfyUI

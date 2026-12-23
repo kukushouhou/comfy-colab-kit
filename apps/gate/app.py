@@ -14,7 +14,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import __version__
+from . import __version__, stopper
 from .auth import AuthError, IDENT, Identity, JWKSCache, authorize, identify
 from .colab import ColabCLI, ColabError, ColabRunner
 from .config import Settings, read_secret_file
@@ -51,7 +51,7 @@ from .notify import (
 )
 from .profiles import Profile, load_all
 from .proxy import Proxy
-from .queue import JobManager
+from .queue import JobManager, extract_prompt_text, is_poisoned_prompt_text
 from .session import REPO_ROOT, Session
 from .state import State
 from .storage import ArchiveStore, build_store, parse_range_header
@@ -248,32 +248,49 @@ async def _body(request: web.Request) -> dict:
         return {}
 
 
-async def status(request: web.Request) -> web.Response:
-    s = request.app[SESSION]
+def _build_user_status(request: web.Request, raw_st: dict | None = None) -> dict:
+    s: Session = request.app[SESSION]
+    settings: Settings = request.app[SETTINGS]
     ident = _ident(request)
     client_ip = get_client_ip(request)
     can_stop = s.can_stop(email=ident.email, ip=client_ip, is_owner=ident.is_owner)
-    can_wake = "wake" not in request.app[SETTINGS].owner_only_actions or ident.is_owner
-    st = s.status()
+    can_wake = "wake" not in settings.owner_only_actions or ident.is_owner
+    can_extend_action = "extend" not in settings.owner_only_actions or ident.is_owner
+    can_upgrade = bool(can_wake and can_stop)
+    st = dict(raw_st) if isinstance(raw_st, dict) else s.status()
     if not ident.is_owner:
         st["cu"] = None
         st["woken_by"] = None
-    return web.json_response({
+    db = request.app.get(DB_KEY)
+    queue_summary = (
+        request.app[JOBS].active_queue_summary()
+        if (JOBS in request.app and getattr(db, "_initialized", False))
+        else {}
+    )
+    return {
         **st,
-        "queue": request.app[JOBS].active_queue_summary(),
+        "queue": queue_summary,
         "can_stop": can_stop,
         "can_wake": can_wake,
+        "can_extend_any": can_extend_action,
+        "can_upgrade": can_upgrade,
         "you": {
             "email": ident.email,
             "owner": ident.is_owner,
             "ip": client_ip,
             "can_stop": can_stop,
             "can_wake": can_wake,
-            "auth_mode": request.app[SETTINGS].auth_mode,
+            "can_extend_any": can_extend_action,
+            "can_upgrade": can_upgrade,
+            "auth_mode": settings.auth_mode,
         },
-        "owner_only": list(request.app[SETTINGS].owner_only_actions),
+        "owner_only": list(settings.owner_only_actions),
         "version": __version__,
-    })
+    }
+
+
+async def status(request: web.Request) -> web.Response:
+    return web.json_response(_build_user_status(request))
 
 
 async def profiles_route(request: web.Request) -> web.Response:
@@ -302,15 +319,19 @@ async def wake(request: web.Request) -> web.Response:
     loop_flag = body.get("loop_until_allocated")
     if loop_flag is not None and not isinstance(loop_flag, bool):
         return err(400, "bad_request", "loop_until_allocated must be a boolean")
+    gpu_profiles = body.get("gpu_profiles")
+    if gpu_profiles is not None and not isinstance(gpu_profiles, dict):
+        return err(400, "bad_request", "gpu_profiles must be an object mapping GPU tier -> profile id")
     client_ip = get_client_ip(request)
     # if a session is already starting/running, the caller joins it (its profile wins);
     # changing profile is the separate, owner-only /_gate/switch action (or /_gate/wake/queue while hunting)
     try:
         res = await s.wake(profile, by=ident.email, ip=client_ip,
                            workflows=body.get("workflows"), accelerator=accel,
-                           accelerators=accels, loop_until_allocated=loop_flag)
-    except KeyError:
-        return err(404, "unknown_profile", f"unknown profile {profile!r}")
+                           accelerators=accels, loop_until_allocated=loop_flag,
+                           gpu_profiles=gpu_profiles)
+    except KeyError as ke:
+        return err(404, "unknown_profile", f"unknown profile {ke.args[0] if ke.args else profile!r}")
     except ValueError as e:
         return err(400, "invalid_accelerator", str(e))
     if res.refused:
@@ -333,10 +354,13 @@ async def wake_queue_route(request: web.Request) -> web.Response:
     profile = body.get("profile")
     if profile is not None and not isinstance(profile, str):
         return err(400, "bad_request", "profile must be a string")
+    gpu_profiles = body.get("gpu_profiles")
+    if gpu_profiles is not None and not isinstance(gpu_profiles, dict):
+        return err(400, "bad_request", "gpu_profiles must be an object mapping GPU tier -> profile id")
     try:
-        st = await request.app[SESSION].update_hunt(accelerators=accels, profile_id=profile)
-    except KeyError:
-        return err(404, "unknown_profile", f"unknown profile {profile!r}")
+        st = await request.app[SESSION].update_hunt(accelerators=accels, profile_id=profile, gpu_profiles=gpu_profiles)
+    except KeyError as ke:
+        return err(404, "unknown_profile", f"unknown profile {ke.args[0] if ke.args else profile!r}")
     except ValueError as e:
         return err(400, "invalid_accelerator", str(e))
     except RuntimeError:
@@ -354,6 +378,98 @@ async def gpus_refresh_route(request: web.Request) -> web.Response:
         "gpus": st["gpus"],
         "eligible_gpus": st["eligible_gpus"],
         "cu": st["cu"] if ident.is_owner else None,
+    })
+
+
+def _check_upgrade_auth(request: web.Request) -> web.Response | None:
+    ident = _ident(request)
+    try:
+        authorize(ident, "wake", request.app[SETTINGS])
+    except AuthError as e:
+        return err(e.status, e.code, e.msg)
+    s: Session = request.app[SESSION]
+    client_ip = get_client_ip(request)
+    if not s.can_stop(email=ident.email, ip=client_ip, is_owner=ident.is_owner):
+        return err(403, "forbidden", "仅当前实例开机者或管理员可操作后台高配卡抢卡与切换")
+    return None
+
+
+async def upgrade_start_route(request: web.Request) -> web.Response:
+    denied = _check_upgrade_auth(request)
+    if denied is not None:
+        return denied
+    body = await _body(request)
+    accels = body.get("accelerators")
+    if not isinstance(accels, list) or not accels or not all(isinstance(x, str) for x in accels):
+        return err(400, "invalid_accelerator", "请至少勾选一张目标高配显卡")
+    gpu_profiles = body.get("gpu_profiles")
+    if gpu_profiles is not None and not isinstance(gpu_profiles, dict):
+        return err(400, "bad_request", "gpu_profiles must be an object mapping GPU tier -> profile id")
+    raw_hold = body.get("hold_minutes", 10)
+    try:
+        hold_min = int(raw_hold)
+    except (TypeError, ValueError):
+        return err(400, "bad_request", "hold_minutes must be an integer")
+    try:
+        st = await request.app[SESSION].start_upgrade(accels, hold_minutes=hold_min, gpu_profiles=gpu_profiles)
+    except KeyError as ke:
+        return err(404, "unknown_profile", f"unknown profile {ke.args[0] if ke.args else ''!r}")
+    except ValueError as e:
+        return err(400, "invalid_accelerator", str(e))
+    except RuntimeError as e:
+        code = str(e)
+        if code.startswith("budget_refused:"):
+            why = code.split(":", 1)[1]
+            return err(409, why, f"算力预算不足，无法开启后台抢卡: {why}")
+        msg = "当前已有预热中或待切换的高配实例" if code == "upgrade_already_allocated" else "仅在当前实例就绪运行期间可开启后台抢高配卡"
+        return err(409, code, msg)
+    return web.json_response({"ok": True, "upgrade": st.get("upgrade")})
+
+
+async def upgrade_extend_route(request: web.Request) -> web.Response:
+    denied = _check_upgrade_auth(request)
+    if denied is not None:
+        return denied
+    body = await _body(request)
+    try:
+        mins = int(body.get("minutes", 10))
+    except (TypeError, ValueError):
+        mins = 10
+    try:
+        st = await request.app[SESSION].extend_upgrade_hold(add_minutes=mins)
+    except RuntimeError:
+        return err(409, "upgrade_not_ready", "当前没有处于保留待切换状态的新显卡实例")
+    return web.json_response({"ok": True, "upgrade": st.get("upgrade")})
+
+
+async def upgrade_cancel_route(request: web.Request) -> web.Response:
+    denied = _check_upgrade_auth(request)
+    if denied is not None:
+        return denied
+    st = await request.app[SESSION].cancel_upgrade("cancelled by user")
+    return web.json_response({"ok": True, "upgrade": st.get("upgrade")})
+
+
+async def upgrade_switch_route(request: web.Request) -> web.Response:
+    denied = _check_upgrade_auth(request)
+    if denied is not None:
+        return denied
+    ident = _ident(request)
+    try:
+        st = await request.app[SESSION].switch_to_upgrade(by=ident.email)
+    except ColabError as ce:
+        return err(502, "switch_failed", str(ce))
+    except RuntimeError as re_err:
+        code = str(re_err)
+        if code == "standby_unreachable":
+            return err(409, "standby_unreachable", "后台预热实例已被释放或失联，当前运行实例未受影响")
+        return err(409, "upgrade_not_ready", "新显卡实例尚未就绪或保留已过期")
+    await request.app[PROXY].close()
+    return web.json_response({
+        "ok": True,
+        "accelerator": st.get("accelerator"),
+        "profile": st.get("profile"),
+        "upgrade": st.get("upgrade"),
     })
 
 
@@ -402,15 +518,44 @@ async def stop(request: web.Request) -> web.Response:
     return web.json_response({"state": request.app[SESSION].machine.state.value})
 
 
+def _push_live_session_limit_async(app: web.Application) -> None:
+    s: Session = app[SESSION]
+    if s.machine.state == State.READY and PROXY in app:
+        lim = stopper.session_limit_s(
+            app[SETTINGS].auto_stop,
+            s.machine.extends_used,
+            s.machine.extra_session_s,
+        )
+        asyncio.create_task(app[PROXY].heartbeat(max_session_s=lim))
+
+
 async def extend(request: web.Request) -> web.Response:
     ident = _ident(request)
     try:
         authorize(ident, "extend", request.app[SETTINGS])
     except AuthError as e:
         return err(e.status, e.code, e.msg)
+    body = await _body(request)
+    raw_mins = body.get("minutes") if isinstance(body, dict) else None
+    if raw_mins is not None:
+        if isinstance(raw_mins, bool):
+            return err(400, "bad_request", "minutes must be an integer between 1 and 2880")
+        try:
+            mins = int(raw_mins)
+        except (TypeError, ValueError):
+            return err(400, "bad_request", "minutes must be an integer between 1 and 2880")
+        try:
+            ok = await request.app[SESSION].extend(add_minutes=mins)
+        except ValueError as ve:
+            return err(400, "bad_request", str(ve))
+        if not ok:
+            return err(409, "not_running", "session is not currently running")
+        _push_live_session_limit_async(request.app)
+        return web.json_response(_build_user_status(request))
     if not await request.app[SESSION].extend():
         return err(409, "extend_limit", "no extensions left")
-    return web.json_response(request.app[SESSION].status())
+    _push_live_session_limit_async(request.app)
+    return web.json_response(_build_user_status(request))
 
 
 MCP_INSTRUCTIONS = (
@@ -910,11 +1055,7 @@ async def events(request: web.Request) -> web.StreamResponse:
     q = s.bus.subscribe()
     s.client_opened(cid)
     try:
-        init_st = s.status()
-        if not ident.is_owner:
-            init_st["cu"] = None
-            init_st["woken_by"] = None
-        await send("state", init_st)
+        await send("state", _build_user_status(request))
         if s.progress:
             await send("progress", s.progress)
         for line in s.bus.logs_since(since):
@@ -922,8 +1063,8 @@ async def events(request: web.Request) -> web.StreamResponse:
         while True:
             try:
                 kind, data = await asyncio.wait_for(q.get(), timeout=20)
-                if kind == "state" and isinstance(data, dict) and not ident.is_owner:
-                    data = {**data, "cu": None, "woken_by": None}
+                if kind == "state" and isinstance(data, dict):
+                    data = _build_user_status(request, raw_st=data)
                 await send(kind, data)
             except asyncio.TimeoutError:
                 await resp.write(b": ping\n\n")
@@ -950,30 +1091,8 @@ async def robots_txt(request: web.Request) -> web.Response:
 async def wake_page(request: web.Request) -> web.Response:
     html = (WEB / "index.html").read_text(encoding="utf-8")
     s = request.app[SESSION]
-    ident = _ident(request)
     settings = request.app[SETTINGS]
-    client_ip = get_client_ip(request)
-    can_stop = s.can_stop(email=ident.email, ip=client_ip, is_owner=ident.is_owner)
-    can_wake = "wake" not in settings.owner_only_actions or ident.is_owner
-    st = s.status()
-    if not ident.is_owner:
-        st["cu"] = None
-        st["woken_by"] = None
-    status_data = {
-        **st,
-        "queue": request.app[JOBS].active_queue_summary(),
-        "can_stop": can_stop,
-        "can_wake": can_wake,
-        "you": {
-            "email": ident.email,
-            "owner": ident.is_owner,
-            "ip": client_ip,
-            "can_stop": can_stop,
-            "can_wake": can_wake,
-            "auth_mode": settings.auth_mode,
-        },
-        "owner_only": list(settings.owner_only_actions),
-    }
+    status_data = _build_user_status(request)
     profiles_data = {
         "profiles": [p.summary() for p in request.app[PROFILES].values()],
         "default": settings.default_profile,
@@ -1558,7 +1677,13 @@ async def background(app: web.Application) -> None:
                 # watchdog uses to decide the gate is still alive.
                 if loop.time() - last_hb > 90 and (hb_task is None or hb_task.done()):
                     last_hb = loop.time()
-                    hb_task = asyncio.create_task(s.colab.touch_heartbeat(settings.colab_session_name))
+
+                    async def _touch_all_live() -> None:
+                        await s.colab.touch_heartbeat(s.active_session_name or settings.colab_session_name)
+                        if s.upgrade.get("state") == "ready" and s.upgrade.get("session_name"):
+                            await s.colab.touch_heartbeat(str(s.upgrade["session_name"]))
+
+                    hb_task = asyncio.create_task(_touch_all_live())
                 probe_ok = await proxy.probe()
                 if not probe_ok:
                     consecutive_probe_failures += 1
@@ -1572,7 +1697,13 @@ async def background(app: web.Application) -> None:
                     except Exception as exc:  # noqa: BLE001
                         log.warning("history sync error: %s", exc)
                     s.queue_busy = (await proxy.queue_busy()) or jm.has_active_work_for(s.machine.profile)
-                await proxy.heartbeat()
+                await proxy.heartbeat(
+                    max_session_s=stopper.session_limit_s(
+                        settings.auto_stop,
+                        s.machine.extends_used,
+                        s.machine.extra_session_s,
+                    )
+                )
             elif s.is_boot_state() and not s.boot_task_running() and await proxy.probe():
                 # re-attached after a gate restart and the backend answers
                 if s.machine.can(State.READY):
@@ -1581,11 +1712,15 @@ async def background(app: web.Application) -> None:
             await s.tick()
             if loop.time() - last_sweep > sweep_every:
                 last_sweep = loop.time()
-                if s.machine.state == State.SLEEPING:
+                if s.machine.state == State.SLEEPING and not s.boot_task_running():
                     names = await s.colab.sessions()
-                    if settings.colab_session_name in names:
-                        s.bus.publish("log", "orphan VM found while sleeping; stopping it")
-                        await s.colab.stop(settings.colab_session_name)
+                    to_stop: list[str] = []
+                    async with s.lock:
+                        if s.machine.state == State.SLEEPING and not s.boot_task_running():
+                            to_stop = [c for c in s.all_managed_session_names() if c in names]
+                    for cand_name in to_stop:
+                        s.bus.publish("log", f"orphan VM '{cand_name}' found while sleeping; stopping it")
+                        await s.colab.stop(cand_name)
                 elif s.machine.is_billing and not s.boot_task_running():
                     await s.reconcile()
                 await s.refresh_usage()
@@ -1640,6 +1775,14 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
                 title = f"ComfyUI 已就绪 ({gpu})"
                 body = f"模型预设：{ptitle}\n现在可以开始生成图像或视频。"
                 pref_key = "on_ready"
+            elif event_name == "upgrade_ready":
+                gpu = payload.get("accelerator") or "GPU"
+                cur_gpu = payload.get("current_accelerator") or "当前实例"
+                hold_m = payload.get("hold_minutes") or 10
+                ptitle = payload.get("profile_title") or payload.get("profile") or ""
+                title = f"高配显卡 {gpu} 已备妥待切换"
+                body = f"模型预设：{ptitle}\n后台已完成模型预热，为你保留 {hold_m} 分钟，可在顶栏点击切换（未切换不会影响 {cur_gpu}）。"
+                pref_key = "on_ready"
             elif event_name == "job_completed":
                 gpu = payload.get("accelerator") or ""
                 el = payload.get("elapsed_s")
@@ -1684,6 +1827,10 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_post("/_gate/wake", wake)
     r.add_post("/_gate/wake/queue", wake_queue_route)
     r.add_post("/_gate/gpus/refresh", gpus_refresh_route)
+    r.add_post("/_gate/upgrade/start", upgrade_start_route)
+    r.add_post("/_gate/upgrade/extend", upgrade_extend_route)
+    r.add_post("/_gate/upgrade/cancel", upgrade_cancel_route)
+    r.add_post("/_gate/upgrade/switch", upgrade_switch_route)
     r.add_post("/_gate/switch", switch)
     r.add_post("/_gate/fetch", fetch)
     r.add_post("/_gate/stop", stop)
@@ -1736,6 +1883,12 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
                 log.warning("cold DB restore failed: %s", e)
         db.ensure_initialized()
         db.mark_all_running_interrupted("gate restarted")
+        try:
+            repaired = db.repair_historical_job_prompts(extract_prompt_text, is_poisoned_prompt_text)
+            if repaired:
+                log.info("auto-repaired %d historical job prompt_text entries", repaired)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("historical prompt repair skipped on startup: %s", exc)
         await session.reconcile()
         if run_background:
             asyncio.create_task(session.refresh_usage())

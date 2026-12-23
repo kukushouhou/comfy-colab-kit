@@ -39,6 +39,11 @@ class KitAbort(Exception):
     """A stage failed and KIT_FAILED was already printed."""
 
 
+def fail(msg, stage="tunnel"):
+    print(f"KIT_FAILED stage={stage} error={str(msg)!r}"[:800], flush=True)
+    raise KitAbort(stage)
+
+
 class Stage:
     def __init__(self, name):
         self.name = name
@@ -1110,6 +1115,14 @@ COMFY = "/content/ComfyUI"
 async def _hb(request):
     try:
         open(HB, "w").write(str(time.time()))
+        if request.method == "POST" and request.can_read_body:
+            data = await request.json()
+            if isinstance(data, dict) and data.get("max_session_s"):
+                ms = float(data["max_session_s"])
+                if ms > 0:
+                    tmp_ms = "/content/.max_session_s.tmp"
+                    open(tmp_ms, "w").write(str(ms))
+                    os.replace(tmp_ms, "/content/.max_session_s")
     except Exception:
         pass
     return web.json_response({"ok": True})
@@ -1235,17 +1248,54 @@ def install_custom_nodes():
             sh(f"uv pip install --system -q -r {dst}/requirements.txt || pip install -q -r {dst}/requirements.txt", check=False)
 
 
-def start_tunnel():
+def start_tunnel(force_activate=False):
+    os.makedirs(LOG, exist_ok=True)
     tok = os.environ.get("CF_TUNNEL_TOKEN", "").strip()
+    if tok:
+        fd = os.open("/content/.cf_token", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(tok)
+        os.chmod("/content/.cf_token", 0o600)
+    has_token_file = os.path.exists("/content/.cf_token")
+    if force_activate:
+        with open("/content/.tunnel_enabled", "w") as f:
+            f.write("1")
+    if PLAN.get("defer_tunnel") and not os.path.exists("/content/.tunnel_enabled"):
+        print("Deferring cloudflared tunnel startup until manual upgrade switch.", flush=True)
+        return
     sh("pkill -f 'cloudflared tunnel' || true", check=False, quiet=True)
-    if not tok:
+    if not has_token_file:
+        if force_activate:
+            fail("CF_TUNNEL_TOKEN missing on standby VM (/content/.cf_token not found)")
         print("WARNING: no CF_TUNNEL_TOKEN; ComfyUI is only reachable inside the VM", flush=True)
         return
-    with open("/content/.cf_token", "w") as f:
-        f.write(tok)
-    os.chmod("/content/.cf_token", 0o600)
+    if force_activate and not shutil.which("cloudflared"):
+        fail("cloudflared binary missing on standby VM")
+    cf_log = f"{LOG}/cloudflared.log"
     subprocess.Popen(["bash", "-lc", f"nohup cloudflared tunnel --protocol http2 --no-autoupdate run --token-file /content/.cf_token "
-                                     f"> {LOG}/cloudflared.log 2>&1 &"])
+                                     f"> {cf_log} 2>&1 &"])
+    if force_activate:
+        alive = False
+        for step in range(20):
+            time.sleep(0.4)
+            alive = os.system("pgrep -f 'cloudflared tunnel' > /dev/null") == 0
+            if step >= 3 and not alive:
+                tail = ""
+                try:
+                    if os.path.exists(cf_log):
+                        tail = open(cf_log, errors="replace").read()[-240:].strip()
+                except Exception:
+                    pass
+                fail(f"cloudflared exited during tunnel activation: {tail or 'process dead'}")
+            try:
+                if alive and os.path.exists(cf_log):
+                    txt = open(cf_log, errors="replace").read()
+                    if "Registered tunnel connection" in txt or "Connection " in txt:
+                        break
+            except Exception:
+                pass
+        if os.system("pgrep -f 'cloudflared tunnel' > /dev/null") != 0:
+            fail("cloudflared failed to stay running after tunnel activation")
 
 
 def comfy_cmd():
@@ -1296,10 +1346,19 @@ def watchdog():
     consecutive_overdue = 0
     while True:
         time.sleep(60)
-        # Revive cloudflared if process died
-        if os.path.exists("/content/.cf_token") and os.system("pgrep -f 'cloudflared tunnel' > /dev/null") != 0:
+        # Revive cloudflared if process died (only once tunnel activation is enabled)
+        tunnel_active = (not PLAN.get("defer_tunnel")) or os.path.exists("/content/.tunnel_enabled")
+        if tunnel_active and os.path.exists("/content/.cf_token") and os.system("pgrep -f 'cloudflared tunnel' > /dev/null") != 0:
             print("[watchdog] cloudflared died; restarting tunnel", flush=True)
             start_tunnel()
+
+        try:
+            if os.path.exists("/content/.max_session_s"):
+                dyn_s = float(open("/content/.max_session_s").read().strip())
+                if dyn_s > max_s:
+                    max_s = dyn_s
+        except Exception:
+            pass
 
         if time.time() - t0 > max_s:
             print("[watchdog] session over limit; releasing VM", flush=True)
@@ -1442,6 +1501,15 @@ def main():
             if p.wait() != 0:
                 raise RuntimeError("bootstrap step failed")
         dl.sync_links()
+        try:
+            os.unlink("/content/.max_session_s")
+        except FileNotFoundError:
+            pass
+        if PLAN.get("defer_tunnel"):
+            try:
+                os.unlink("/content/.tunnel_enabled")
+            except FileNotFoundError:
+                pass
         start_tunnel()  # cloudflared retries until :8188 answers, so start it early
         sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", check=False)
         pip_uv.wait()  # uv must be on PATH before the deps stage uses it
@@ -1515,6 +1583,12 @@ def main():
 if __name__ == "__main__":
     if os.environ.get("KIT_WATCHDOG_ONLY") == "1":
         watchdog()
+    elif os.environ.pop("KIT_ACTIVATE_TUNNEL_ONLY", None) == "1":
+        try:
+            start_tunnel(force_activate=True)
+            print("KIT_TUNNEL_ACTIVE", flush=True)
+        except KitAbort:
+            pass
     else:
         try:
             main()

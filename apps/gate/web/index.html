@@ -468,6 +468,14 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 .lb-prompt-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .lb-sec-lbl{font:600 11px var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
 .lb-prompt-box{margin:0;padding:10px;border-radius:8px;border:1px solid var(--line);background:rgba(127,127,127,.06);font:12px/1.5 system-ui,-apple-system,sans-serif;color:var(--fg);max-height:180px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+.lb-enh-details{border:1px solid var(--line);border-radius:9px;background:rgba(249,171,0,.05);padding:7px 10px}
+.lb-enh-summary{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;list-style:none;user-select:none}
+.lb-enh-summary::-webkit-details-marker{display:none}
+.lb-enh-title-wrap{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.lb-enh-chev{font-size:11px;color:var(--muted);transition:transform .15s}
+.lb-enh-details[open] .lb-enh-chev{transform:rotate(90deg)}
+.lb-enh-box{margin-top:8px;max-height:150px;background:rgba(0,0,0,.18)}
+:root[data-theme=light] .lb-enh-box{background:rgba(255,255,255,.75)}
 .lb-meta-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .lb-meta-item{padding:7px 9px;border-radius:8px;border:1px solid var(--line);background:rgba(127,127,127,.05);min-width:0}
 .lb-meta-item small{display:block;font:10px var(--mono);text-transform:uppercase;color:var(--muted)}
@@ -488,8 +496,11 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
         <span class="brand-text">Comfy Colab Kit</span>
       </a>
       <span class="badge" id="h-badge" style="display:none"><span class="dot"></span><span id="h-btext">…</span></span>
-      <span class="gpu-stat" id="h-gpu" style="display:none"></span>
+      <button type="button" class="gpu-stat gpu-stat-btn" id="h-gpu" aria-haspopup="dialog" aria-expanded="false" style="display:none"></button>
       <button type="button" class="hdr-ext-btn" id="hdr-ext-btn" hidden>+1h</button>
+      <div class="upg-dropdown" id="upg-dropdown" hidden>
+        <button type="button" class="upg-trigger-btn" id="upg-trigger-btn" aria-haspopup="dialog" aria-expanded="false"></button>
+      </div>
     </div>
 
     <div class="header-right">
@@ -648,6 +659,10 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
     </div>
   </div>
 </header>
+<div class="sess-popover" id="sess-popover" role="dialog" aria-label="实例与算力详情" hidden></div>
+<div class="upg-popover" id="upg-popover" role="dialog" hidden></div>
+<div class="kit-cascade-menu" id="kit-cascade-l1" role="menu" hidden></div>
+<div class="kit-cascade-menu kit-cascade-sub" id="kit-cascade-l2" role="menu" hidden></div>
 <main class="gate-main" id="gate-main">
 <section class="card" id="card" aria-live="polite">
   <div class="card-glow"></div>
@@ -919,6 +934,16 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
         <button type="button" class="arch-act" id="lb-copy-prompt">Copy</button>
       </div>
       <pre class="lb-prompt-box" id="lb-prompt"></pre>
+      <details class="lb-enh-details" id="lb-enhanced-wrap" hidden>
+        <summary class="lb-enh-summary">
+          <span class="lb-enh-title-wrap">
+            <span class="lb-enh-chev">&#9656;</span>
+            <span class="lb-sec-lbl" id="lb-enhanced-lbl">增强后提示词</span>
+          </span>
+          <button type="button" class="arch-act" id="lb-copy-enhanced">Copy</button>
+        </summary>
+        <pre class="lb-prompt-box lb-enh-box" id="lb-enhanced-prompt"></pre>
+      </details>
       <div class="lb-err-box" id="lb-err" hidden></div>
       <div class="lb-meta-grid" id="lb-meta"></div>
       <div class="lb-foot" id="lb-foot"></div>
@@ -989,7 +1014,7 @@ const I18N={
   archive_no_prompt:"(No prompt text)",archive_pin:"Pin",archive_unpin:"Unpin",archive_retry:"Re-run",archive_cancel:"Cancel",archive_delete:"Delete",
   archive_delete_confirm:"Delete this job and its archived output files?",
   archive_last_backup:"Last backup: {time}",archive_backup_never:"No DB backup yet",
-  lb_title:"Output Viewer",lb_download:"Download",lb_prompt:"Prompt",lb_copy:"Copy",lb_copied:"Copied!",
+  lb_title:"Output Viewer",lb_download:"Download",lb_prompt:"Prompt",lb_enhanced_prompt:"Enhanced Prompt",lb_copy:"Copy",lb_copied:"Copied!",
   lb_profile:"Profile",lb_gpu:"GPU",lb_seed:"Seed",lb_elapsed:"Elapsed",lb_cu:"Est. CU",lb_status:"Status",lb_no_media:"No output media recorded for this job."
  },
  zh:{
@@ -1037,7 +1062,7 @@ const I18N={
   archive_no_prompt:"(无提示词文本)",archive_pin:"置顶",archive_unpin:"取消置顶",archive_retry:"重试",archive_cancel:"取消",archive_delete:"删除",
   archive_delete_confirm:"确定删除此任务及其归档输出文件吗？",
   archive_last_backup:"最近备份：{time}",archive_backup_never:"暂无数据库备份",
-  lb_title:"作品详情",lb_download:"下载原文件",lb_prompt:"提示词 (Prompt)",lb_copy:"复制",lb_copied:"已复制!",
+  lb_title:"作品详情",lb_download:"下载原文件",lb_prompt:"提示词 (Prompt)",lb_enhanced_prompt:"增强后提示词",lb_copy:"复制",lb_copied:"已复制!",
   lb_profile:"预设",lb_gpu:"显卡",lb_seed:"种子",lb_elapsed:"耗时",lb_cu:"预估 CU",lb_status:"状态",lb_no_media:"该任务暂无输出媒体文件。"
  }
 };
@@ -1732,9 +1757,25 @@ function toggleSelect(force){
  profTrigger.setAttribute("aria-expanded",selectOpen);
  if(selBackdrop)selBackdrop.style.display=selectOpen?"block":"none";
 }
-profTrigger.onclick=(e)=>{e.stopPropagation();toggleSelect()};
+profTrigger.onclick=(e)=>{
+ e.stopPropagation();
+ if(window.kitStudio&&typeof window.kitStudio.openMainProfileCascade==="function"){
+  if(selectOpen)toggleSelect(false);
+  window.kitStudio.openMainProfileCascade(profTrigger);
+  return;
+ }
+ toggleSelect();
+};
 // The "Profile" caption doubles as a tap target for opening the picker.
-profLabel.onclick=(e)=>{e.stopPropagation();toggleSelect()};
+profLabel.onclick=(e)=>{
+ e.stopPropagation();
+ if(window.kitStudio&&typeof window.kitStudio.openMainProfileCascade==="function"){
+  if(selectOpen)toggleSelect(false);
+  window.kitStudio.openMainProfileCascade(profTrigger);
+  return;
+ }
+ toggleSelect();
+};
 $("pop-close").onclick=(e)=>{e.stopPropagation();toggleSelect(false)};
 if(selBackdrop){
  selBackdrop.addEventListener("pointerdown",e=>{
@@ -1772,8 +1813,10 @@ function renderCustomSelect(){
  const cur=profiles.find(x=>x.id===selectedProfileId)||profiles[0];
  selectedProfileId=cur.id;
  $("profile").value=cur.id;
- $("sel-title").textContent=cur.title;
- $("sel-desc").textContent=`${t("workflows_count",{count:cur.workflows.filter(w=>!w.optional).length})} · ~${cur.size_gb_default} GB · ${formatGpuChain(cur)}`;
+ const quantHtml=cur.quant?` <span class="kit-quant-badge">${escapeHtml(cur.quant)}</span>`:"";
+ $("sel-title").innerHTML=`<span>${escapeHtml(cur.title)}</span>${quantHtml}`;
+ const wfMeta=`${t("workflows_count",{count:cur.workflows.filter(w=>!w.optional).length})} · ~${cur.size_gb_default} GB`;
+ $("sel-desc").textContent=cur.description?`${cur.description} · ${wfMeta}`:`${wfMeta} · ${formatGpuChain(cur)}`;
  $("plabel-txt").textContent=t("profile_label");
  $("pop-title").textContent=t("select_profile");
  if($("gpu-pref-legend"))$("gpu-pref-legend").textContent=t("gpu_pref_label");
@@ -1786,10 +1829,12 @@ function renderCustomSelect(){
   item.className="sel-item"+(p.id===cur.id?" active":"");
   item.setAttribute("role","option");
   item.setAttribute("aria-selected",p.id===cur.id);
+  const pQuant=p.quant?` <span class="kit-quant-badge">${escapeHtml(p.quant)}</span>`:"";
+  const pMeta=`${t("workflows_count",{count:p.workflows.filter(w=>!w.optional).length})} · ~${p.size_gb_default} GB`;
   item.innerHTML=`
    <div class="sel-info">
-     <span class="sel-title">${escapeHtml(p.title)}</span>
-     <span class="sel-desc">${t("workflows_count",{count:p.workflows.filter(w=>!w.optional).length})} · ~${p.size_gb_default} GB · ${escapeHtml(formatGpuChain(p))}</span>
+     <span class="sel-title">${escapeHtml(p.title)}${pQuant}</span>
+     <span class="sel-desc">${escapeHtml(p.description?`${p.description} · ${pMeta}`:`${pMeta} · ${formatGpuChain(p)}`)}</span>
    </div>
    <svg class="sel-item-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
   `;
@@ -2023,8 +2068,11 @@ function render(){
   }
   const hGpu=$("h-gpu");
   if(hGpu){
-   if(S&&S.state==="ready"&&label){hGpu.textContent=label;hGpu.style.display="inline-flex";}
-   else{hGpu.style.display="none";hGpu.textContent="";}
+   if(S&&S.state==="ready"&&label){
+    if(!window.kitStudio){hGpu.textContent=label;hGpu.style.display="inline-flex";}
+   }else{
+    hGpu.style.display="none";hGpu.textContent="";
+   }
   }
   const pGpuRow=$("panel-gpu-row");
   if(pGpuRow){
@@ -2149,8 +2197,10 @@ $("wake").onclick=async()=>{
  $("err").textContent="";$("wake").disabled=true;
  $("wicon").innerHTML=SVG_SPIN;$("wtext").textContent=t("starting_btn");
  const accels=window.kitStudio?window.kitStudio.getEnabledAccelerators(selectedProfileId):[];
+ const gpuProfs=window.kitStudio&&typeof window.kitStudio.getGpuProfilesForWake==="function"?window.kitStudio.getGpuProfilesForWake(selectedProfileId):{};
  const body={profile:selectedProfileId,loop_until_allocated:true};
  if(accels&&accels.length)body.accelerators=accels;
+ if(gpuProfs&&Object.keys(gpuProfs).length)body.gpu_profiles=gpuProfs;
  try{await api("/_gate/wake",{method:"POST",body:JSON.stringify(body)})}
  catch(e){$("err").textContent=e.message;$("wake").disabled=false;$("wicon").innerHTML=SVG_ZAP;$("wtext").textContent=t("wake_btn")}
 };
@@ -2196,8 +2246,7 @@ function connect(){
  const es=new EventSource("/_gate/events?cid="+encodeURIComponent(cid)+"&since="+lines);
  es.addEventListener("state",e=>{
   const j=JSON.parse(e.data);
-  const prevCanStop=(S&&S.can_stop!=null)?S.can_stop:true;
-  S=Object.assign({you:S&&S.you,owner_only:S&&S.owner_only,can_stop:prevCanStop},j);
+  S=Object.assign({},S||{},j);
   if(j.state!==lastSt){
    api("/_gate/status?cid="+encodeURIComponent(cid)).then(fresh=>{S=Object.assign({},S||{},fresh);render()}).catch(()=>{});
   }
@@ -2252,7 +2301,9 @@ function updateArchiveLanguageUI(){
  if($("lightbox-title"))$("lightbox-title").textContent=t("lb_title");
  if($("lb-download"))$("lb-download").textContent=t("lb_download");
  if($("lb-prompt-lbl"))$("lb-prompt-lbl").textContent=t("lb_prompt");
+ if($("lb-enhanced-lbl"))$("lb-enhanced-lbl").textContent=t("lb_enhanced_prompt");
  if($("lb-copy-prompt"))$("lb-copy-prompt").textContent=t("lb_copy");
+ if($("lb-copy-enhanced"))$("lb-copy-enhanced").textContent=t("lb_copy");
  updateQueueBadge();
  if(archiveModal&&archiveModal.open){
   renderArchiveSummary();
@@ -2624,7 +2675,20 @@ function renderLightbox(){
  if(archiveState.lbIndex>=outs.length)archiveState.lbIndex=0;
  const out=outs[archiveState.lbIndex]||null;
  $("lb-job-id").textContent=job.id||"";
- $("lb-prompt").textContent=(job.prompt_text||"").trim()||t("archive_no_prompt");
+ const rawPromptTxt=(job.prompt_text||"").trim();
+ $("lb-prompt").textContent=rawPromptTxt||t("archive_no_prompt");
+ const enhWrap=$("lb-enhanced-wrap"),enhPre=$("lb-enhanced-prompt");
+ const enhTxt=(job.enhanced_prompt||"").trim();
+ if(enhWrap&&enhPre){
+  if(enhTxt&&enhTxt!==rawPromptTxt){
+   enhWrap.hidden=false;
+   enhPre.textContent=enhTxt;
+  }else{
+   enhWrap.hidden=true;
+   enhWrap.open=false;
+   enhPre.textContent="";
+  }
+ }
 
  const errEl=$("lb-err");
  if(job.error_message){
@@ -2776,6 +2840,17 @@ if($("lb-copy-prompt"))$("lb-copy-prompt").onclick=async()=>{
   btn.textContent=t("lb_copied");
   setTimeout(()=>{btn.textContent=t("lb_copy")},1800);
  }catch(_){prompt(t("lb_prompt"),txt);}
+};
+if($("lb-copy-enhanced"))$("lb-copy-enhanced").onclick=async(e)=>{
+ e.preventDefault();
+ e.stopPropagation();
+ const txt=$("lb-enhanced-prompt")?$("lb-enhanced-prompt").textContent:"";
+ try{
+  await navigator.clipboard.writeText(txt);
+  const btn=$("lb-copy-enhanced");
+  btn.textContent=t("lb_copied");
+  setTimeout(()=>{btn.textContent=t("lb_copy")},1800);
+ }catch(_){prompt(t("lb_enhanced_prompt"),txt);}
 };
 
 function checkArchiveHash(){

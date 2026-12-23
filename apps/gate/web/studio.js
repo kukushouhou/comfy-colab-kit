@@ -12,9 +12,37 @@
     { id: "T4", name: "T4", vram: "16 GB", eligible: true },
   ];
 
+  function loadSavedMap(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) { /* ignore */ }
+    return {};
+  }
+
+  function saveMap(key, obj) {
+    try {
+      localStorage.setItem(key, JSON.stringify(obj || {}));
+    } catch (_) { /* ignore */ }
+  }
+
   const st = {
     mode: localStorage.getItem("kit.view_mode") === "pro" ? "pro" : "easy",
     gpuQueuesByProfile: {},
+    wakeGpuProfiles: loadSavedMap("kit.wake_gpu_profiles"),
+    upgGpuProfiles: loadSavedMap("kit.upg_gpu_profiles"),
+    cascadeCtx: null,
+    sessOpen: false,
+    sessExtVal: "45",
+    sessExtUnit: "min",
+    sessExtBusy: false,
+    sessExtMsg: "",
+    sessStopConfirm: false,
+    _sessStopTimer: null,
+    _sessToastTimer: null,
     activeWorkflowId: "",
     widgets: [],
     seedLocked: {},
@@ -32,6 +60,12 @@
     assetSearchQuery: "",
     libraryAssets: [],
     libraryLoading: false,
+    upgOpen: false,
+    upgHoldMin: 10,
+    upgQueue: null,
+    upgQueueForGpu: "",
+    upgActionBusy: false,
+    _lastUpgState: "idle",
     submitting: false,
     mobileDrawerOpen: false,
     notifyLoaded: false,
@@ -209,6 +243,349 @@
     return Boolean(s && s.state === "allocating" && !s.accelerator);
   }
 
+  function findProfileById(pid) {
+    if (!pid) return null;
+    return currentProfiles().find((p) => p.id === pid) || null;
+  }
+
+  function getGpuProfilesForWake(basePid) {
+    const validIds = new Set(currentProfiles().map((p) => p.id));
+    const out = {};
+    for (const [gpu, pid] of Object.entries(st.wakeGpuProfiles || {})) {
+      if (pid && validIds.has(pid) && pid !== basePid) {
+        out[String(gpu).toUpperCase()] = pid;
+      }
+    }
+    return out;
+  }
+
+  function getGpuProfilesForUpgrade(activePid) {
+    const validIds = new Set(currentProfiles().map((p) => p.id));
+    const enabledSet = new Set((st.upgQueue || []).filter((x) => x.enabled).map((x) => String(x.id).toUpperCase()));
+    const out = {};
+    for (const [gpu, pid] of Object.entries(st.upgGpuProfiles || {})) {
+      const g = String(gpu).toUpperCase();
+      if (pid && validIds.has(pid) && pid !== activePid && (!enabledSet.size || enabledSet.has(g))) {
+        out[g] = pid;
+      }
+    }
+    return out;
+  }
+
+  // ── Two-Level Cascading Model Profile Picker (Family -> Edition + Quant + Description) ──
+  function groupProfilesByFamily() {
+    const groups = [];
+    const byFam = new Map();
+    for (const p of currentProfiles()) {
+      const fam = String(p.family || p.title || p.id).trim();
+      let g = byFam.get(fam);
+      if (!g) {
+        g = { name: fam, items: [] };
+        byFam.set(fam, g);
+        groups.push(g);
+      }
+      g.items.push(p);
+    }
+    return groups;
+  }
+
+  function closeCascadeMenu() {
+    st.cascadeCtx = null;
+    const l1 = $("kit-cascade-l1");
+    const l2 = $("kit-cascade-l2");
+    if (l1) l1.hidden = true;
+    if (l2) l2.hidden = true;
+  }
+
+  function resolveCascadeAnchor(ctx) {
+    if (!ctx) return null;
+    if (ctx.anchorEl && ctx.anchorEl.isConnected) return ctx.anchorEl;
+    if (ctx.anchorSelector) {
+      const found = document.querySelector(ctx.anchorSelector);
+      if (found) {
+        ctx.anchorEl = found;
+        return found;
+      }
+    }
+    return ctx.anchorEl || null;
+  }
+
+  function positionCascadeL1(anchorEl) {
+    const l1 = $("kit-cascade-l1");
+    const liveAnchor = (anchorEl && anchorEl.isConnected) ? anchorEl : resolveCascadeAnchor(st.cascadeCtx);
+    if (!l1 || !liveAnchor) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const rect = liveAnchor.getBoundingClientRect();
+    const menuW = Math.min(268, vw - 20);
+    l1.style.width = `${Math.round(menuW)}px`;
+    const left = Math.max(10, Math.min(rect.left, vw - menuW - 10));
+    l1.style.left = `${Math.round(left)}px`;
+    const menuH = Math.min(l1.offsetHeight || 280, vh - 24);
+    let top = rect.bottom + 6;
+    if (top + menuH > vh - 10 && rect.top - menuH - 6 >= 10) {
+      top = rect.top - menuH - 6;
+    }
+    l1.style.top = `${Math.round(Math.max(10, top))}px`;
+  }
+
+  function positionCascadeL2(rowEl) {
+    const l1 = $("kit-cascade-l1");
+    const l2 = $("kit-cascade-l2");
+    if (!l1 || !l2 || l2.hidden) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const r1 = l1.getBoundingClientRect();
+    const rRow = rowEl ? rowEl.getBoundingClientRect() : r1;
+    const subW = Math.min(312, vw - 20);
+    l2.style.width = `${Math.round(subW)}px`;
+    let left = r1.right + 6;
+    if (left + subW > vw - 10) {
+      left = Math.max(10, r1.left - subW - 6);
+    }
+    l2.style.left = `${Math.round(left)}px`;
+    const subH = Math.min(l2.offsetHeight || 200, vh - 24);
+    const top = Math.max(10, Math.min(rRow.top - 6, vh - subH - 10));
+    l2.style.top = `${Math.round(top)}px`;
+  }
+
+  function applyCascadeSelection(ctx, chosenPid) {
+    if (!ctx) return;
+    if (ctx.kind === "main") {
+      if (chosenPid && typeof selectedProfileId !== "undefined") {
+        selectedProfileId = chosenPid;
+        if (typeof renderCustomSelect === "function") renderCustomSelect();
+        window.kitStudio?.onProfileChanged(chosenPid);
+      }
+    } else if (ctx.kind === "wake-gpu" && ctx.gpu) {
+      const sNow = currentStatus();
+      const basePid = (isActivelyHunting() && sNow?.profile) ? sNow.profile : currentSelectedProfileId();
+      if (!chosenPid || chosenPid === basePid) {
+        delete st.wakeGpuProfiles[ctx.gpu];
+      } else {
+        st.wakeGpuProfiles[ctx.gpu] = chosenPid;
+      }
+      saveMap("kit.wake_gpu_profiles", st.wakeGpuProfiles);
+      if (isActivelyHunting() && sNow?.hunt) {
+        sNow.hunt.gpu_profiles = getGpuProfilesForWake(basePid);
+      }
+      renderGpuQueueChecklist();
+      pushHotHuntUpdate(basePid);
+    } else if (ctx.kind === "upg-gpu" && ctx.gpu) {
+      const activePid = currentStatus()?.profile || currentSelectedProfileId();
+      if (!chosenPid || chosenPid === activePid) {
+        delete st.upgGpuProfiles[ctx.gpu];
+      } else {
+        st.upgGpuProfiles[ctx.gpu] = chosenPid;
+      }
+      saveMap("kit.upg_gpu_profiles", st.upgGpuProfiles);
+      syncHeaderAndViewport();
+    }
+    closeCascadeMenu();
+  }
+
+  function buildCascadeTierButtonHtml(p, isSelected) {
+    const wfCount = Array.isArray(p.workflows) ? p.workflows.filter((w) => !w.optional).length : 0;
+    const quantHtml = p.quant ? `<span class="kit-quant-badge">${esc(p.quant)}</span>` : "";
+    const metaTxt = `${isZh() ? `${wfCount} 个工作流` : `${wfCount} workflows`} · ~${esc(p.size_gb_default)} GB`;
+    return `
+      <button type="button" class="kit-cas-tier ${isSelected ? "active" : ""}" data-cas-pid="${esc(p.id)}">
+        <div class="kit-cas-tier-top">
+          <span class="kit-cas-tier-title"><span>${esc(p.title)}</span>${quantHtml}</span>
+          ${isSelected ? `<span style="color:var(--y);font-weight:700;font-size:12px">✓</span>` : ""}
+        </div>
+        ${p.description ? `<div class="kit-cas-tier-desc">${esc(p.description)}</div>` : ""}
+        <div class="kit-cas-tier-meta">${esc(metaTxt)}</div>
+      </button>
+    `;
+  }
+
+  function renderCascadeL2(famGroup, rowEl) {
+    const ctx = st.cascadeCtx;
+    const l2 = $("kit-cascade-l2");
+    if (!ctx || !l2 || !famGroup) return;
+    l2.innerHTML = `
+      <div class="kit-cas-head">
+        <span>${esc(famGroup.name)}</span>
+        <span>${isZh() ? `${famGroup.items.length} 个版本` : `${famGroup.items.length} tier(s)`}</span>
+      </div>
+      ${famGroup.items.map((p) => buildCascadeTierButtonHtml(p, p.id === ctx.currentPid)).join("")}
+    `;
+    l2.hidden = false;
+    l2.querySelectorAll("[data-cas-pid]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        applyCascadeSelection(ctx, btn.dataset.casPid);
+      };
+    });
+    positionCascadeL2(rowEl);
+  }
+
+  function renderCascadeMenu() {
+    const ctx = st.cascadeCtx;
+    const l1 = $("kit-cascade-l1");
+    const l2 = $("kit-cascade-l2");
+    if (!ctx || !l1 || !l2) return;
+    const groups = groupProfilesByFamily();
+    if (!groups.length) {
+      closeCascadeMenu();
+      return;
+    }
+    const isNarrow = (window.innerWidth || 1280) <= 600;
+    const curGroup = groups.find((g) => g.items.some((p) => p.id === ctx.currentPid)) || groups[0];
+    if (!ctx.activeFamily) ctx.activeFamily = curGroup.name;
+
+    // Mobile drill-down into Level 2
+    if (isNarrow && ctx.mobileDrill) {
+      const famGroup = groups.find((g) => g.name === ctx.activeFamily) || curGroup;
+      l2.hidden = true;
+      l1.innerHTML = `
+        <div class="kit-cas-head">
+          <button type="button" class="kit-cas-back" id="kit-cas-back-btn">← ${isZh() ? "返回模型列表" : "Back"}</button>
+          <span>${esc(famGroup.name)}</span>
+        </div>
+        ${famGroup.items.map((p) => buildCascadeTierButtonHtml(p, p.id === ctx.currentPid)).join("")}
+      `;
+      l1.hidden = false;
+      positionCascadeL1(ctx.anchorEl);
+      const backBtn = l1.querySelector("#kit-cas-back-btn");
+      if (backBtn) {
+        backBtn.onclick = (e) => {
+          e.stopPropagation();
+          ctx.mobileDrill = false;
+          renderCascadeMenu();
+        };
+      }
+      l1.querySelectorAll("[data-cas-pid]").forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          applyCascadeSelection(ctx, btn.dataset.casPid);
+        };
+      });
+      return;
+    }
+
+    const resetLabel = ctx.kind === "wake-gpu"
+      ? (isZh() ? "默认（跟随上方运行预设）" : "Default (Follow main profile)")
+      : ctx.kind === "upg-gpu"
+        ? (isZh() ? "默认（保持当前运行模型）" : "Default (Keep active model)")
+        : "";
+    const resetHtml = resetLabel
+      ? `<button type="button" class="kit-cas-item ${!ctx.hasOverride ? "active" : ""}" data-cas-reset="1">
+          <span class="kit-cas-fam-left"><span class="kit-cas-fam-name">${esc(resetLabel)}</span></span>
+          ${!ctx.hasOverride ? `<span style="color:var(--y);font-weight:700;font-size:12px">✓</span>` : ""}
+        </button>`
+      : "";
+
+    const headTitle = ctx.gpu
+      ? (isZh() ? `为 ${ctx.gpu} 指定模型预设` : `Model for ${ctx.gpu}`)
+      : (isZh() ? "选择模型家族" : "Select Model Family");
+
+    l1.innerHTML = `
+      <div class="kit-cas-head"><span>${esc(headTitle)}</span></div>
+      ${resetHtml}
+      ${groups.map((g, idx) => {
+        const hasSelected = g.items.some((p) => p.id === ctx.currentPid) && (ctx.kind === "main" || ctx.hasOverride);
+        const isHovered = !isNarrow && g.name === ctx.activeFamily;
+        const badgeHtml = g.items.length > 1
+          ? `<span class="kit-cas-fam-cnt">${isZh() ? `${g.items.length} 档` : `${g.items.length}`}</span>`
+          : (g.items[0].quant ? `<span class="kit-quant-badge">${esc(g.items[0].quant)}</span>` : "");
+        return `
+          <button type="button" class="kit-cas-item ${hasSelected ? "active" : ""} ${isHovered ? "hovered" : ""}" data-cas-fam-idx="${idx}">
+            <span class="kit-cas-fam-left">
+              <span class="kit-cas-fam-name">${esc(g.name)}</span>
+              ${badgeHtml}
+            </span>
+            <span class="kit-cas-fam-cnt">›</span>
+          </button>
+        `;
+      }).join("")}
+    `;
+    l1.hidden = false;
+    positionCascadeL1(ctx.anchorEl);
+
+    const resetBtn = l1.querySelector("[data-cas-reset]");
+    if (resetBtn) {
+      resetBtn.onmouseenter = () => {
+        if (!isNarrow) l2.hidden = true;
+      };
+      resetBtn.onclick = (e) => {
+        e.stopPropagation();
+        applyCascadeSelection(ctx, "");
+      };
+    }
+
+    const famBtns = l1.querySelectorAll("[data-cas-fam-idx]");
+    famBtns.forEach((btn) => {
+      const idx = Number(btn.dataset.casFamIdx);
+      const famGroup = groups[idx];
+      btn.onmouseenter = () => {
+        if (isNarrow || !famGroup) return;
+        ctx.activeFamily = famGroup.name;
+        famBtns.forEach((b) => b.classList.toggle("hovered", b === btn));
+        renderCascadeL2(famGroup, btn);
+      };
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        if (!famGroup) return;
+        ctx.activeFamily = famGroup.name;
+        if (isNarrow) {
+          ctx.mobileDrill = true;
+          renderCascadeMenu();
+          return;
+        }
+        if (famGroup.items.length === 1) {
+          applyCascadeSelection(ctx, famGroup.items[0].id);
+        } else {
+          renderCascadeL2(famGroup, btn);
+        }
+      };
+    });
+
+    if (!isNarrow) {
+      const activeIdx = Math.max(0, groups.findIndex((g) => g.name === ctx.activeFamily));
+      const activeBtn = l1.querySelector(`[data-cas-fam-idx="${activeIdx}"]`);
+      if (groups[activeIdx]) {
+        renderCascadeL2(groups[activeIdx], activeBtn || l1);
+      }
+    } else {
+      l2.hidden = true;
+    }
+  }
+
+  function openCascadeMenu(opts) {
+    const gNorm = opts.gpu || "";
+    if (st.cascadeCtx && st.cascadeCtx.kind === opts.kind && st.cascadeCtx.gpu === gNorm && !$("kit-cascade-l1")?.hidden) {
+      closeCascadeMenu();
+      return;
+    }
+    if (typeof window.closeAllMenus === "function") window.closeAllMenus();
+    const sel = opts.kind === "main"
+      ? "#prof-trigger"
+      : opts.kind === "wake-gpu"
+        ? `[data-wake-prof-gpu="${gNorm}"]`
+        : `[data-upg-prof-gpu="${gNorm}"]`;
+    st.cascadeCtx = {
+      kind: opts.kind,
+      gpu: gNorm,
+      anchorEl: opts.anchorEl,
+      anchorSelector: sel,
+      currentPid: opts.currentPid || "",
+      hasOverride: Boolean(opts.hasOverride),
+      activeFamily: "",
+      mobileDrill: false,
+    };
+    renderCascadeMenu();
+  }
+
+  function formatGpuProfileChipHtml(overrideProf, defaultText) {
+    if (!overrideProf) {
+      return `<span class="gpu-prof-chip-txt">${esc(defaultText)}</span><span>▾</span>`;
+    }
+    const q = overrideProf.quant ? `<span class="kit-quant-badge">${esc(overrideProf.quant)}</span>` : "";
+    return `<span class="gpu-prof-chip-txt">${esc(overrideProf.title)}</span>${q}<span>▾</span>`;
+  }
+
   async function pushHotHuntUpdate(pid) {
     if (!isActivelyHunting()) return;
     const accels = getEnabledAccelerators(pid);
@@ -216,7 +593,11 @@
     try {
       await gateApi("/_gate/wake/queue", {
         method: "POST",
-        body: JSON.stringify({ profile: pid, accelerators: accels }),
+        body: JSON.stringify({
+          profile: pid,
+          accelerators: accels,
+          gpu_profiles: getGpuProfilesForWake(pid),
+        }),
       });
     } catch (e) {
       const errEl = $("err");
@@ -228,9 +609,17 @@
     const box = $("gpu-queue-list");
     if (!box) return;
     const s = currentStatus();
-    const pid = (isActivelyHunting() && s?.profile) ? s.profile : (currentSelectedProfileId() || s?.profile || "default");
+    const hunting = isActivelyHunting();
+    const pid = (hunting && s?.profile) ? s.profile : (currentSelectedProfileId() || s?.profile || "default");
     const queue = getQueueForProfile(pid);
     const catalogMap = new Map(serverGpus().map((g) => [g.id, g]));
+    const hasServerMap = Boolean(hunting && s?.hunt && s.hunt.gpu_profiles && typeof s.hunt.gpu_profiles === "object");
+    const serverHuntMap = hasServerMap ? s.hunt.gpu_profiles : null;
+    if (hasServerMap) {
+      // Keep local wake overrides synchronized with authoritative active-hunt server state
+      st.wakeGpuProfiles = Object.assign({}, serverHuntMap);
+      saveMap("kit.wake_gpu_profiles", st.wakeGpuProfiles);
+    }
 
     const titleEl = $("gpu-queue-title");
     if (titleEl) titleEl.textContent = isZh() ? "候选显卡与顺序" : "Candidate GPUs & Order";
@@ -241,10 +630,29 @@
       cuEl.textContent = bal != null ? (isZh() ? `余额 ${Number(bal).toFixed(1)} CU` : `${Number(bal).toFixed(1)} CU`) : "";
     }
 
+    const sig = JSON.stringify({
+      pid,
+      hunting,
+      lang: isZh() ? "zh" : "en",
+      profsLen: currentProfiles().length,
+      q: queue.map((item) => {
+        const meta = catalogMap.get(item.id) || {};
+        const ov = hasServerMap ? (serverHuntMap[item.id] || "") : (st.wakeGpuProfiles[item.id] || "");
+        return [item.id, item.enabled, meta.vram || "", ov];
+      }),
+    });
+    if (box.dataset.structKey === sig && box.children.length > 0) {
+      return;
+    }
+    box.dataset.structKey = sig;
+
+    const defaultLbl = isZh() ? "默认" : "Default";
     let orderRank = 0;
     box.innerHTML = queue.map((item, idx) => {
       const meta = catalogMap.get(item.id) || { id: item.id, name: item.id, vram: "" };
       const rank = item.enabled ? (++orderRank) : "—";
+      const ovPid = hasServerMap ? (serverHuntMap[item.id] || "") : (st.wakeGpuProfiles[item.id] || "");
+      const ovProf = (ovPid && ovPid !== pid) ? findProfileById(ovPid) : null;
       return `
         <div class="gpu-q-row ${item.enabled ? "enabled" : "disabled"}" data-gpu="${esc(item.id)}">
           <label class="gpu-q-lbl">
@@ -254,6 +662,9 @@
             ${meta.vram ? `<span class="gpu-q-vram">${esc(meta.vram)}</span>` : ""}
           </label>
           <div class="gpu-q-moves">
+            <button type="button" class="gpu-prof-chip ${ovProf ? "custom" : ""}" data-wake-prof-gpu="${esc(item.id)}" title="${esc(ovProf ? `${ovProf.title} ${ovProf.quant || ""}`.trim() : (isZh() ? "点击为该显卡单独指定模型预设" : "Assign model for this GPU"))}">
+              ${formatGpuProfileChipHtml(ovProf, defaultLbl)}
+            </button>
             <button type="button" class="gpu-move-btn" data-dir="-1" data-idx="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="上移">↑</button>
             <button type="button" class="gpu-move-btn" data-dir="1" data-idx="${idx}" ${idx === queue.length - 1 ? "disabled" : ""} aria-label="下移">↓</button>
           </div>
@@ -273,6 +684,23 @@
         saveQueueForProfile(pid, queue);
         renderGpuQueueChecklist();
         pushHotHuntUpdate(pid);
+      };
+    });
+
+    box.querySelectorAll("[data-wake-prof-gpu]").forEach((chip) => {
+      chip.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const g = chip.dataset.wakeProfGpu;
+        const ovPid = hasServerMap ? (serverHuntMap[g] || "") : (st.wakeGpuProfiles[g] || "");
+        const hasOv = Boolean(ovPid && ovPid !== pid && findProfileById(ovPid));
+        openCascadeMenu({
+          kind: "wake-gpu",
+          gpu: g,
+          anchorEl: chip,
+          currentPid: hasOv ? ovPid : pid,
+          hasOverride: hasOv,
+        });
       };
     });
 
@@ -398,6 +826,27 @@
     const waitSec = hunt.started_at ? Math.max(0, nowSec - hunt.started_at) : 0;
 
     const statusTitle = formatHuntLiveTitle(s, nowSec);
+    const lastHist = hist[0] || null;
+    const huntSig = JSON.stringify({
+      st: s?.state,
+      hunting: isActivelyHunting(),
+      phase: hunt.phase,
+      round: hunt.round,
+      curGpu,
+      cands,
+      hLen: hist.length,
+      hTop: lastHist ? [lastHist.ts, lastHist.gpu, lastHist.state, lastHist.attempt] : null,
+      lang: isZh() ? "zh" : "en",
+    });
+    if (panel.dataset.structKey === huntSig && panel.children.length > 0) {
+      const clk = $("hunt-wait-clock");
+      if (clk) clk.textContent = isZh() ? `已等 ${fmtWaitClock(waitSec)}` : `Waited ${fmtWaitClock(waitSec)}`;
+      const titleEl = $("hunt-status-title-txt");
+      if (titleEl) titleEl.textContent = statusTitle;
+      return;
+    }
+    const prevScroll = panel.querySelector(".hunt-history-list")?.scrollTop || 0;
+    panel.dataset.structKey = huntSig;
 
     const pillsHtml = cands.map((g, idx) => {
       let cls = "hunt-step-pill";
@@ -465,6 +914,8 @@
         </div>
       </div>
     `;
+    const newHistList = panel.querySelector(".hunt-history-list");
+    if (newHistList && prevScroll > 0) newHistList.scrollTop = prevScroll;
   }
 
   // ── Header Mode Switch, Timer & Stop Controls ────────────────────────────
@@ -505,8 +956,8 @@
     if (modeSeg) modeSeg.hidden = !isReady;
 
     if (hdrExt) {
-      const showExt = Boolean(isReady && s.warn && s.can_extend && s.you?.owner);
-      hdrExt.hidden = !showExt;
+      // Single-shot +1h button is superseded by clicking the #h-gpu pill for full details & arbitrary extension
+      hdrExt.hidden = true;
     }
 
     if (hdrStop) {
@@ -519,24 +970,9 @@
       }
     }
 
-    // Format header GPU + remaining minutes
-    const hGpu = $("h-gpu");
-    if (hGpu && isReady) {
-      const compactMobile = window.innerWidth <= 640;
-      const parts = [];
-      if (s.accelerator) parts.push(s.accelerator);
-      if (!compactMobile && s.cu && s.cu.per_hour != null) {
-        parts.push(`${Number(s.cu.per_hour).toFixed(2).replace(/\.?0+$/, "")} CU/h`);
-      }
-      if (s.remaining_s != null) {
-        const mins = Math.max(0, Math.floor(s.remaining_s / 60));
-        parts.push(compactMobile ? `${mins}m` : (isZh() ? `剩余 ${mins}m` : `${mins}m left`));
-      }
-      if (parts.length) {
-        hGpu.textContent = parts.join(" · ");
-        hGpu.style.display = "inline-flex";
-      }
-    }
+    // Format interactive header GPU + remaining minutes pill & Session Details popover
+    renderSessionHeaderControl(isReady, s);
+    renderUpgradeHeaderControl(isReady, s);
 
     if (isReady) {
       if (frame) {
@@ -554,6 +990,895 @@
       if (studioEl) {
         studioEl.hidden = true;
       }
+    }
+  }
+
+  // ── Top-Bar Interactive Session & Compute Details Popover (#h-gpu -> #sess-popover) ──
+  function fmtHumanDurationMin(mins) {
+    const m = Math.max(0, Math.round(mins));
+    const h = Math.floor(m / 60);
+    const r = m % 60;
+    if (isZh()) {
+      if (h <= 0) return `${r} 分钟`;
+      if (r === 0) return `${h} 小时`;
+      return `${h} 小时 ${r} 分`;
+    }
+    if (h <= 0) return `${r}m`;
+    if (r === 0) return `${h}h`;
+    return `${h}h ${r}m`;
+  }
+
+  function fmtDateTimeFull(tsSec) {
+    if (!tsSec) return "—";
+    const d = new Date(tsSec * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function fmtClockAt(tsSec) {
+    if (!tsSec) return "—";
+    const nowD = new Date();
+    const tgtD = new Date(tsSec * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    const hm = `${pad(tgtD.getHours())}:${pad(tgtD.getMinutes())}`;
+    const sameDay = nowD.getFullYear() === tgtD.getFullYear()
+      && nowD.getMonth() === tgtD.getMonth()
+      && nowD.getDate() === tgtD.getDate();
+    if (sameDay) return hm;
+    return isZh() ? `次日 ${hm}` : `+1d ${hm}`;
+  }
+
+  function calcLiveSessionRemainingSec(s) {
+    if (!s) return null;
+    const nowSec = (Date.now() / 1000) + _serverClockOffset;
+    if (s.session_started != null && s.session_limit_s != null) {
+      return Math.max(0, Number(s.session_limit_s) - (nowSec - Number(s.session_started)));
+    }
+    return s.remaining_s != null ? Math.max(0, Number(s.remaining_s)) : null;
+  }
+
+  function positionSessionPopover() {
+    const pop = $("sess-popover");
+    const trig = $("h-gpu");
+    if (!pop || pop.hidden || !trig) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    if (vw <= 640) {
+      const hdr = document.querySelector(".site-header");
+      const topPx = (hdr ? hdr.getBoundingClientRect().bottom : 54) + 6;
+      pop.style.top = `${Math.round(topPx)}px`;
+      pop.style.left = "10px";
+      pop.style.right = "10px";
+      pop.style.width = "auto";
+      return;
+    }
+    const rect = trig.getBoundingClientRect();
+    const popW = Math.min(436, vw - 24);
+    const clampedLeft = Math.max(12, Math.min(rect.left, vw - popW - 12));
+    pop.style.width = `${Math.round(popW)}px`;
+    pop.style.left = `${Math.round(clampedLeft)}px`;
+    pop.style.right = "auto";
+    pop.style.top = `${Math.round(Math.max(54, rect.bottom + 8))}px`;
+  }
+
+  function updateSessionHeaderPill(hGpu, s) {
+    const compactMobile = (window.innerWidth || 1280) <= 640;
+    const upgActive = Boolean(s.upgrade?.state && s.upgrade.state !== "idle");
+    const remSec = calcLiveSessionRemainingSec(s);
+    const remMins = remSec != null ? Math.max(0, Math.floor(remSec / 60)) : null;
+    const isWarn = Boolean(s.warn || (remMins != null && remMins <= 10));
+    const parts = [];
+    if (s.accelerator) parts.push(s.accelerator);
+    if (!compactMobile && s.cu && s.cu.per_hour != null) {
+      const totRate = Number(s.cu.per_hour || 0) + Number(s.cu.standby_per_hour || 0);
+      parts.push(`${totRate.toFixed(2).replace(/\.?0+$/, "")} CU/h`);
+    }
+    if (remMins != null && !(compactMobile && upgActive)) {
+      parts.push(compactMobile ? `${remMins}m` : (isZh() ? `剩余 ${remMins}m` : `${remMins}m left`));
+    }
+    hGpu.classList.toggle("open", Boolean(st.sessOpen));
+    hGpu.classList.toggle("warn-ending", isWarn);
+    hGpu.setAttribute("aria-expanded", String(Boolean(st.sessOpen)));
+    hGpu.title = isZh() ? "点击查看实例详情、积分消耗与任意加时" : "Click for session details, CU usage & time extension";
+    if (parts.length) {
+      hGpu.innerHTML = `<span>${esc(parts.join(" · "))}</span><span class="gpu-stat-chev">${st.sessOpen ? "▴" : "▾"}</span>`;
+      hGpu.style.display = "inline-flex";
+    } else {
+      hGpu.style.display = "none";
+    }
+  }
+
+  async function requestSessionExtend(addMins) {
+    const mins = Math.max(1, Math.min(2880, Math.round(Number(addMins) || 0)));
+    if (!mins || st.sessExtBusy) return;
+    st.sessExtBusy = true;
+    renderSessionPopoverBody($("sess-popover"), currentStatus(), true);
+    try {
+      const fresh = await gateApi("/_gate/extend", {
+        method: "POST",
+        body: JSON.stringify({ minutes: mins }),
+      });
+      if (typeof S !== "undefined" && S && fresh) {
+        Object.assign(S, fresh);
+      }
+      st.sessExtMsg = isZh() ? `已延长 ${fmtHumanDurationMin(mins)}` : `Extended by ${fmtHumanDurationMin(mins)}`;
+      if (st._sessToastTimer) clearTimeout(st._sessToastTimer);
+      st._sessToastTimer = setTimeout(() => {
+        st.sessExtMsg = "";
+        const pop = $("sess-popover");
+        if (pop && !pop.hidden && currentStatus()) {
+          renderSessionPopoverBody(pop, currentStatus(), true);
+        }
+      }, 2800);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      st.sessExtBusy = false;
+      syncHeaderAndViewport();
+    }
+  }
+
+  function renderSessionPopoverBody(pop, s, forceRebuild = false) {
+    if (!pop || !s) return;
+    const nowSec = (Date.now() / 1000) + _serverClockOffset;
+    const started = s.session_started || s.since || nowSec;
+    const elapsedMin = Math.max(0, (nowSec - started) / 60);
+    const remSec = calcLiveSessionRemainingSec(s);
+    const remMin = remSec != null ? remSec / 60 : 0;
+    const limitSec = s.session_limit_s || ((elapsedMin + remMin) * 60) || 21600;
+    const remPct = Math.min(100, Math.max(2, Math.round(((remSec ?? limitSec) / Math.max(1, limitSec)) * 100)));
+    const isWarn = Boolean(s.warn || (remSec != null && remSec <= 600));
+    const etaTs = remSec != null ? (nowSec + remSec) : null;
+
+    const prof = findProfileById(s.profile) || {
+      id: s.profile || "",
+      title: s.profile || "—",
+      quant: "",
+      description: "",
+    };
+    const gpu = s.accelerator || "GPU";
+    const catalogMeta = serverGpus().find((g) => g.id === gpu);
+    const vram = s.vram || catalogMeta?.vram || "";
+    const cu = s.cu || null;
+    const standbyGpu = (s.upgrade?.state && ["warming", "ready", "switching"].includes(s.upgrade.state))
+      ? (s.upgrade.allocated_gpu || "")
+      : "";
+    const activeRate = cu?.per_hour != null ? Number(cu.per_hour) : 0;
+    const standbyRate = cu?.standby_per_hour != null ? Number(cu.standby_per_hour) : 0;
+    const totalRate = activeRate + standbyRate;
+    const canExtendAny = Boolean(s.can_extend_any !== false && (s.you?.owner || !(s.owner_only || []).includes("extend")));
+    const canStop = s.can_stop !== false;
+    const acfg = s.auto_stop || {};
+    const busyQueue = Boolean(
+      s.queue_busy
+      || ((s.queue?.running || 0) + (s.queue?.queued || 0) > 0)
+      || st.jobs.some((j) => ["running", "archiving", "queued"].includes(j.status))
+    );
+
+    const structKey = [
+      gpu, vram, Boolean(s.high_mem), prof.id, prof.title, prof.quant,
+      standbyGpu, Boolean(cu), canExtendAny, canStop, st.sessExtBusy,
+      st.sessExtMsg, st.sessStopConfirm, isWarn, busyQueue, isZh() ? "zh" : "en",
+    ].join("|");
+
+    // If user is typing in custom input and structure hasn't changed, update live numbers in-place without losing focus!
+    const activeEl = document.activeElement;
+    const focusInsideCustom = Boolean(activeEl && (activeEl.id === "sess-custom-inp" || activeEl.id === "sess-custom-unit"));
+    if (!forceRebuild && pop.dataset.structKey === structKey && (focusInsideCustom || pop.children.length > 0)) {
+      const elSub = pop.querySelector("#sess-time-sub");
+      if (elSub) {
+        elSub.textContent = isZh()
+          ? `启动时间 ${fmtDateTimeFull(started)} · 已运行 ${fmtHumanDurationMin(elapsedMin)}`
+          : `Started ${fmtDateTimeFull(started)} · Up ${fmtHumanDurationMin(elapsedMin)}`;
+      }
+      const elRate = pop.querySelector("#sess-rate-val");
+      if (elRate && cu) elRate.textContent = `${totalRate.toFixed(2).replace(/\.?0+$/, "")} CU/h`;
+      const elCuS = pop.querySelector("#sess-cu-session");
+      if (elCuS && cu) elCuS.textContent = `${Number(cu.session || 0).toFixed(2)} CU`;
+      const elCuT = pop.querySelector("#sess-cu-today");
+      if (elCuT && cu) elCuT.textContent = `${Number(cu.today || 0).toFixed(2)}${acfg.daily_cu_budget ? ` / ${Number(acfg.daily_cu_budget).toFixed(0)}` : ""}`;
+      const elCuM = pop.querySelector("#sess-cu-month");
+      if (elCuM && cu) elCuM.textContent = `${Number(cu.month || 0).toFixed(1)}${acfg.monthly_cu_budget ? ` / ${Number(acfg.monthly_cu_budget).toFixed(0)}` : ""}`;
+      const elCuB = pop.querySelector("#sess-cu-bal");
+      if (elCuB && cu) elCuB.textContent = cu.balance != null ? Number(cu.balance).toFixed(1) : "—";
+      const elRemT = pop.querySelector("#sess-rem-title");
+      if (elRemT && remSec != null) {
+        elRemT.textContent = isWarn
+          ? (isZh() ? `即将自动关机：剩余 ${fmtHumanDurationMin(remMin)}` : `Auto-stop soon: ${fmtHumanDurationMin(remMin)} left`)
+          : (isZh() ? `防忘关机剩余：${fmtHumanDurationMin(remMin)}` : `Auto-stop cap: ${fmtHumanDurationMin(remMin)} left`);
+      }
+      const elEta = pop.querySelector("#sess-eta-txt");
+      if (elEta && etaTs != null) {
+        elEta.textContent = isZh() ? `预计 ${fmtClockAt(etaTs)} 关机` : `Stops at ${fmtClockAt(etaTs)}`;
+      }
+      const elBar = pop.querySelector("#sess-rem-bar");
+      if (elBar) elBar.style.width = `${remPct}%`;
+      return;
+    }
+
+    pop.dataset.structKey = structKey;
+
+    const cuGridHtml = cu ? `
+      <div class="sess-cu-grid">
+        <div class="sess-cu-item">
+          <div class="sess-cu-lbl">${isZh() ? "本次已用" : "This Session"}</div>
+          <div class="sess-cu-val" id="sess-cu-session">${Number(cu.session || 0).toFixed(2)} CU</div>
+        </div>
+        <div class="sess-cu-item">
+          <div class="sess-cu-lbl">${isZh() ? "今日累计" : "Today"}</div>
+          <div class="sess-cu-val" id="sess-cu-today">${Number(cu.today || 0).toFixed(2)}${acfg.daily_cu_budget ? ` / ${Number(acfg.daily_cu_budget).toFixed(0)}` : ""}</div>
+        </div>
+        <div class="sess-cu-item">
+          <div class="sess-cu-lbl">${isZh() ? "本月累计" : "Month"}</div>
+          <div class="sess-cu-val" id="sess-cu-month">${Number(cu.month || 0).toFixed(1)}${acfg.monthly_cu_budget ? ` / ${Number(acfg.monthly_cu_budget).toFixed(0)}` : ""}</div>
+        </div>
+        <div class="sess-cu-item">
+          <div class="sess-cu-lbl">${isZh() ? "CU 余额" : "Balance"}</div>
+          <div class="sess-cu-val" id="sess-cu-bal">${cu.balance != null ? Number(cu.balance).toFixed(1) : "—"}</div>
+        </div>
+      </div>
+    ` : "";
+
+    const extendControlsHtml = canExtendAny ? `
+      <div class="sess-ext-presets">
+        <button type="button" class="sess-ext-btn" data-sess-ext="30" ${st.sessExtBusy ? "disabled" : ""}>+30m</button>
+        <button type="button" class="sess-ext-btn" data-sess-ext="60" ${st.sessExtBusy ? "disabled" : ""}>+1h</button>
+        <button type="button" class="sess-ext-btn" data-sess-ext="180" ${st.sessExtBusy ? "disabled" : ""}>+3h</button>
+        <button type="button" class="sess-ext-btn" data-sess-ext="360" ${st.sessExtBusy ? "disabled" : ""}>+6h</button>
+      </div>
+      <div class="sess-ext-custom">
+        <span class="sess-ext-lbl">${isZh() ? "自定义加时" : "Custom"}</span>
+        <input type="number" class="sess-ext-inp" id="sess-custom-inp" min="1" max="2880" value="${esc(st.sessExtVal)}" ${st.sessExtBusy ? "disabled" : ""}>
+        <select class="sess-ext-unit" id="sess-custom-unit" ${st.sessExtBusy ? "disabled" : ""}>
+          <option value="min" ${st.sessExtUnit === "min" ? "selected" : ""}>${isZh() ? "分钟" : "min"}</option>
+          <option value="hour" ${st.sessExtUnit === "hour" ? "selected" : ""}>${isZh() ? "小时" : "hours"}</option>
+        </select>
+        <button type="button" class="sess-ext-apply" id="sess-custom-apply" ${st.sessExtBusy ? "disabled" : ""}>
+          ${isZh() ? "加时" : "Extend"}
+        </button>
+      </div>
+      ${st.sessExtMsg ? `<div class="sess-ext-feedback">${esc(st.sessExtMsg)}</div>` : ""}
+    ` : "";
+
+    const idleMin = acfg.idle_timeout_min ?? 30;
+    const closeMin = acfg.stop_on_page_close_min ?? 5;
+    const policyParts = [];
+    if (idleMin) policyParts.push(isZh() ? `空闲 ${idleMin}m 休眠` : `Idle ${idleMin}m`);
+    if (closeMin) policyParts.push(isZh() ? `关网页 ${closeMin}m 休眠` : `Tab close ${closeMin}m`);
+    if (busyQueue) policyParts.push(isZh() ? "任务运行中暂不休眠" : "Active job exempt");
+
+    pop.innerHTML = `
+      <div class="sess-top">
+        <div style="min-width:0">
+          <div class="sess-gpu-line">
+            <span class="sess-gpu-dot"></span>
+            <span class="sess-gpu-title">${esc(vram ? `${gpu} · ${vram}` : gpu)}</span>
+            ${s.high_mem ? `<span class="sess-hm-tag">${isZh() ? "高内存" : "High-RAM"}</span>` : ""}
+          </div>
+          <div class="sess-time-sub" id="sess-time-sub">
+            ${esc(isZh()
+              ? `启动时间 ${fmtDateTimeFull(started)} · 已运行 ${fmtHumanDurationMin(elapsedMin)}`
+              : `Started ${fmtDateTimeFull(started)} · Up ${fmtHumanDurationMin(elapsedMin)}`)}
+          </div>
+        </div>
+        ${cu ? `
+          <div class="sess-rate-box">
+            <div class="sess-rate-val" id="sess-rate-val">${totalRate.toFixed(2).replace(/\.?0+$/, "")} CU/h</div>
+            <div class="sess-rate-sub">
+              ${esc(standbyGpu
+                ? (isZh() ? `当前 ${activeRate.toFixed(2)} + 预热 ${standbyGpu} ${standbyRate.toFixed(1)}` : `${activeRate.toFixed(2)} + ${standbyGpu} ${standbyRate.toFixed(1)}`)
+                : (isZh() ? "实时费率" : "Live rate"))}
+            </div>
+          </div>
+        ` : ""}
+      </div>
+
+      <div class="sess-prof-box">
+        <div class="sess-prof-meta">
+          <span>${isZh() ? "当前模型" : "Active Model"}</span>
+          ${s.woken_by ? `<span class="sess-prof-by" title="${esc(s.woken_by)}">${esc(isZh() ? `开机账号：${s.woken_by}` : `By: ${s.woken_by}`)}</span>` : ""}
+        </div>
+        <div class="sess-prof-name">
+          <span>${esc(prof.title)}</span>
+          ${prof.quant ? `<span class="kit-quant-badge">${esc(prof.quant)}</span>` : ""}
+        </div>
+        ${prof.description ? `<div class="sess-prof-desc">${esc(prof.description)}</div>` : ""}
+      </div>
+
+      ${cuGridHtml}
+
+      ${remSec != null ? `
+        <div class="sess-timer-box ${isWarn ? "warn" : ""}">
+          <div class="sess-timer-head">
+            <span class="sess-timer-title" id="sess-rem-title">
+              ${esc(isWarn
+                ? (isZh() ? `即将自动关机：剩余 ${fmtHumanDurationMin(remMin)}` : `Auto-stop soon: ${fmtHumanDurationMin(remMin)} left`)
+                : (isZh() ? `防忘关机剩余：${fmtHumanDurationMin(remMin)}` : `Auto-stop cap: ${fmtHumanDurationMin(remMin)} left`))}
+            </span>
+            <span class="sess-timer-eta" id="sess-eta-txt">
+              ${esc(etaTs != null ? (isZh() ? `预计 ${fmtClockAt(etaTs)} 关机` : `Stops at ${fmtClockAt(etaTs)}`) : "")}
+            </span>
+          </div>
+          <div class="easy-progress-track" style="height:6px">
+            <div class="easy-progress-fill" id="sess-rem-bar" style="width:${remPct}%"></div>
+          </div>
+          ${extendControlsHtml}
+        </div>
+      ` : ""}
+
+      <div class="sess-foot">
+        <span style="min-width:0">${esc(policyParts.join(" · "))}</span>
+        ${canStop ? `
+          <button type="button" class="sess-stop-btn ${st.sessStopConfirm ? "confirming" : ""}" id="sess-pop-stop-btn">
+            ${esc(st.sessStopConfirm
+              ? (isZh() ? "再次点击确认关机" : "Confirm Stop?")
+              : (isZh() ? "关机 · 释放 GPU" : "Stop · Release GPU"))}
+          </button>
+        ` : ""}
+      </div>
+    `;
+
+    pop.querySelectorAll("[data-sess-ext]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        requestSessionExtend(Number(btn.dataset.sessExt));
+      };
+    });
+    const inp = pop.querySelector("#sess-custom-inp");
+    const sel = pop.querySelector("#sess-custom-unit");
+    const appBtn = pop.querySelector("#sess-custom-apply");
+    if (inp) {
+      inp.oninput = () => { st.sessExtVal = inp.value; };
+      inp.onkeydown = (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const n = Number(inp.value);
+          if (n > 0) requestSessionExtend(st.sessExtUnit === "hour" ? n * 60 : n);
+        }
+      };
+    }
+    if (sel) {
+      sel.onchange = () => { st.sessExtUnit = sel.value; };
+    }
+    if (appBtn) {
+      appBtn.onclick = (e) => {
+        e.stopPropagation();
+        const n = Number(inp ? inp.value : st.sessExtVal);
+        if (!n || n <= 0) return;
+        requestSessionExtend(st.sessExtUnit === "hour" ? n * 60 : n);
+      };
+    }
+    const stopBtn = pop.querySelector("#sess-pop-stop-btn");
+    if (stopBtn) {
+      stopBtn.onclick = async (e) => {
+        e.stopPropagation();
+        if (!st.sessStopConfirm) {
+          st.sessStopConfirm = true;
+          if (st._sessStopTimer) clearTimeout(st._sessStopTimer);
+          st._sessStopTimer = setTimeout(() => {
+            st.sessStopConfirm = false;
+            if (!pop.hidden && currentStatus()) renderSessionPopoverBody(pop, currentStatus(), true);
+          }, 3800);
+          renderSessionPopoverBody(pop, s, true);
+          return;
+        }
+        if (st._sessStopTimer) clearTimeout(st._sessStopTimer);
+        st.sessStopConfirm = false;
+        st.sessOpen = false;
+        pop.hidden = true;
+        try {
+          await gateApi("/_gate/stop", { method: "POST" });
+        } catch (err) {
+          alert(err.message);
+        }
+      };
+    }
+  }
+
+  function renderSessionHeaderControl(isReady, s) {
+    const hGpu = $("h-gpu");
+    const pop = $("sess-popover");
+    if (!hGpu || !pop) return;
+    if (!isReady || !s) {
+      hGpu.style.display = "none";
+      pop.hidden = true;
+      st.sessOpen = false;
+      st.sessStopConfirm = false;
+      return;
+    }
+    updateSessionHeaderPill(hGpu, s);
+    pop.hidden = !st.sessOpen;
+    if (!st.sessOpen) return;
+    renderSessionPopoverBody(pop, s, false);
+    positionSessionPopover();
+  }
+
+  // ── Background High-Tier GPU Upgrade Hunt & Manual Cutover UI ────────────
+  const TIER_RANK = { B200: 100, H200: 95, G4: 90, H100: 85, A100_HIGH_MEM: 80, A100: 75, L40S: 60, L4: 40, T4: 10 };
+
+  function ensureUpgradeQueue(curGpu) {
+    const cur = String(curGpu || "").toUpperCase();
+    const catalog = serverGpus().filter((g) => g.id !== cur);
+    const curRank = TIER_RANK[cur] ?? 35;
+    if (!st.upgQueue || st.upgQueueForGpu !== cur) {
+      const sorted = [...catalog].sort((a, b) => (TIER_RANK[b.id] ?? 50) - (TIER_RANK[a.id] ?? 50));
+      st.upgQueue = sorted.map((g) => ({
+        id: g.id,
+        enabled: g.eligible !== false && g.id !== "T4" && (TIER_RANK[g.id] ?? 50) > curRank,
+      }));
+      if (!st.upgQueue.some((x) => x.enabled)) {
+        st.upgQueue.forEach((x) => {
+          if (x.id !== "T4") x.enabled = true;
+        });
+      }
+      st.upgQueueForGpu = cur;
+      return;
+    }
+    const known = new Set(st.upgQueue.map((x) => x.id));
+    for (const g of catalog) {
+      if (!known.has(g.id)) {
+        st.upgQueue.push({ id: g.id, enabled: g.id !== "T4" && (TIER_RANK[g.id] ?? 50) > curRank });
+      }
+    }
+    st.upgQueue = st.upgQueue.filter((x) => x.id !== cur);
+  }
+
+  function calcUpgradeRemainHoldSec(upg) {
+    if (!upg || upg.state !== "ready") return null;
+    if (upg.hold_expires_at != null) {
+      const nowSec = (Date.now() / 1000) + _serverClockOffset;
+      return Math.max(0, Math.round(Number(upg.hold_expires_at) - nowSec));
+    }
+    return typeof upg.remaining_hold_s === "number" ? upg.remaining_hold_s : null;
+  }
+
+  function formatUpgradeTriggerHtml(upg) {
+    const uState = upg?.state || "idle";
+    const tgt = upg?.allocated_gpu || "GPU";
+    if (uState === "hunting") {
+      const rTxt = upg.round ? `第 ${upg.round} 轮` : "";
+      const fullTxt = isZh() ? `后台抢卡 ${rTxt}`.trim() : `Hunting R${upg.round || 1}`;
+      const shortTxt = isZh() ? `抢卡 R${upg.round || 1}` : `Hunt R${upg.round || 1}`;
+      return `<span class="hunt-pulse"></span><span class="upg-lbl-full">${esc(fullTxt)}</span><span class="upg-lbl-short">${esc(shortTxt)}</span>`;
+    }
+    if (uState === "warming") {
+      const pct = upg.progress?.pct ? ` ${upg.progress.pct}%` : "";
+      const fullTxt = `${tgt} ${isZh() ? `预热中${pct}` : `Warming${pct}`}`;
+      const shortTxt = `${tgt}${pct || (isZh() ? " 预热" : "")}`;
+      return `<span class="hunt-pulse"></span><span class="upg-lbl-full">${esc(fullTxt)}</span><span class="upg-lbl-short">${esc(shortTxt)}</span>`;
+    }
+    if (uState === "ready") {
+      const rem = calcUpgradeRemainHoldSec(upg);
+      const clkFull = rem != null ? ` (${fmtWaitClock(rem)})` : "";
+      const clkShort = rem != null ? ` ${fmtWaitClock(rem)}` : "";
+      const fullTxt = `${tgt} ${isZh() ? `已就绪 · 切换${clkFull}` : `Ready · Switch${clkFull}`}`;
+      const shortTxt = isZh() ? `切 ${tgt}${clkShort}` : `${tgt}${clkShort}`;
+      return `<span class="upg-lbl-full">${esc(fullTxt)}</span><span class="upg-lbl-short">${esc(shortTxt)}</span>`;
+    }
+    if (uState === "switching") {
+      const fullTxt = isZh() ? "正在切换实例…" : "Switching…";
+      const shortTxt = isZh() ? "切换中…" : "Switch…";
+      return `<span class="hunt-pulse"></span><span class="upg-lbl-full">${esc(fullTxt)}</span><span class="upg-lbl-short">${esc(shortTxt)}</span>`;
+    }
+    const fullTxt = isZh() ? "↑ 后台抢高配卡" : "↑ Upgrade GPU";
+    const shortTxt = isZh() ? "↑抢卡" : "↑GPU";
+    return `<span class="upg-lbl-full">${esc(fullTxt)}</span><span class="upg-lbl-short">${esc(shortTxt)}</span>`;
+  }
+
+  function positionUpgradePopover() {
+    const pop = $("upg-popover");
+    const trig = $("upg-trigger-btn");
+    if (!pop || pop.hidden || !trig) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    if (vw <= 640) {
+      const hdr = document.querySelector(".site-header");
+      const topPx = (hdr ? hdr.getBoundingClientRect().bottom : 54) + 6;
+      pop.style.top = `${Math.round(topPx)}px`;
+      pop.style.left = "10px";
+      pop.style.right = "10px";
+      pop.style.width = "auto";
+      return;
+    }
+    const rect = trig.getBoundingClientRect();
+    const popW = Math.min(490, vw - 24);
+    const clampedLeft = Math.max(12, Math.min(rect.left, vw - popW - 12));
+    pop.style.width = `${Math.round(popW)}px`;
+    pop.style.left = `${Math.round(clampedLeft)}px`;
+    pop.style.right = "auto";
+    pop.style.top = `${Math.round(Math.max(54, rect.bottom + 8))}px`;
+  }
+
+  function renderUpgradeHeaderControl(isReady, s) {
+    const wrap = $("upg-dropdown");
+    const trig = $("upg-trigger-btn");
+    const pop = $("upg-popover");
+    if (!wrap || !trig || !pop) return;
+
+    const canControl = Boolean(
+      isReady && s && (
+        s.can_upgrade != null
+          ? s.can_upgrade
+          : ((s.can_wake !== false && s.can_stop !== false) || s.you?.owner)
+      )
+    );
+    if (!canControl) {
+      wrap.hidden = true;
+      pop.hidden = true;
+      st.upgOpen = false;
+      st._lastUpgState = "idle";
+      return;
+    }
+    wrap.hidden = false;
+    const upg = s.upgrade || { state: "idle" };
+    const uState = upg.state || "idle";
+
+    // Auto-open the popover once when a background upgrade GPU finishes pre-warming!
+    if (uState === "ready" && st._lastUpgState !== "ready") {
+      st.sessOpen = false;
+      const sessPop = $("sess-popover");
+      if (sessPop) sessPop.hidden = true;
+      st.upgOpen = true;
+    }
+    st._lastUpgState = uState;
+
+    trig.className = "upg-trigger-btn";
+    if (uState === "hunting") trig.classList.add("hunting");
+    else if (uState === "warming" || uState === "switching") trig.classList.add("warming");
+    else if (uState === "ready") trig.classList.add("ready-switch");
+    trig.innerHTML = formatUpgradeTriggerHtml(upg);
+
+    trig.setAttribute("aria-expanded", String(st.upgOpen));
+    pop.hidden = !st.upgOpen;
+    if (!st.upgOpen) return;
+
+    renderUpgradePopoverBody(pop, s, upg);
+    positionUpgradePopover();
+  }
+
+  function renderUpgradePopoverBody(pop, s, upg) {
+    const curGpu = s.accelerator || "GPU";
+    const activePid = s.profile || currentSelectedProfileId();
+    const uState = upg.state || "idle";
+    ensureUpgradeQueue(curGpu);
+    const catalogMap = new Map(serverGpus().map((g) => [g.id, g]));
+    const hasBusyJob = st.jobs.some((j) => ["running", "archiving", "queued"].includes(j.status))
+      || ((s.queue?.running || 0) + (s.queue?.queued || 0) > 0);
+    const topHist = Array.isArray(upg.history) && upg.history.length ? upg.history[0] : null;
+    const upgSig = JSON.stringify({
+      uState,
+      curGpu,
+      activePid,
+      hold: st.upgHoldMin,
+      busy: st.upgActionBusy,
+      hasBusyJob,
+      profsLen: currentProfiles().length,
+      q: (st.upgQueue || []).map((x) => [x.id, x.enabled, st.upgGpuProfiles[x.id] || ""]),
+      cands: upg.candidates || [],
+      gp: upg.gpu_profiles || {},
+      curTry: upg.current_gpu || "",
+      phase: upg.phase || "",
+      round: upg.round || 0,
+      alloc: upg.allocated_gpu || "",
+      tgtPid: upg.target_profile || "",
+      pct: upg.progress?.pct ?? null,
+      ext: upg.extends_used || 0,
+      hLen: Array.isArray(upg.history) ? upg.history.length : 0,
+      hTop: topHist ? [topHist.ts, topHist.gpu, topHist.state] : null,
+      lang: isZh() ? "zh" : "en",
+    });
+    if (pop.dataset.structKey === upgSig && pop.children.length > 0) {
+      return;
+    }
+    const prevGridScroll = pop.querySelector(".upg-gpu-grid")?.scrollTop || 0;
+    const prevHistScroll = pop.querySelector(".hunt-history-list")?.scrollTop || 0;
+    pop.dataset.structKey = upgSig;
+
+    if (uState === "idle") {
+      const enabledIds = st.upgQueue.filter((x) => x.enabled).map((x) => x.id);
+      const curModelLbl = isZh() ? "当前模型" : "Current";
+      const rowsHtml = st.upgQueue.map((item, idx) => {
+        const meta = catalogMap.get(item.id) || { id: item.id, vram: "" };
+        const ovPid = st.upgGpuProfiles[item.id] || "";
+        const ovProf = (ovPid && ovPid !== activePid) ? findProfileById(ovPid) : null;
+        return `
+          <div class="upg-gpu-row ${item.enabled ? "enabled" : ""}">
+            <label class="upg-gpu-lbl">
+              <input type="checkbox" data-upg-chk="${idx}" ${item.enabled ? "checked" : ""}>
+              <span class="upg-gpu-name">${esc(item.id)}</span>
+              <span class="upg-gpu-vram">${esc(meta.vram || "")}</span>
+            </label>
+            <div class="upg-order-btns" style="align-items:center;gap:5px">
+              <button type="button" class="gpu-prof-chip ${ovProf ? "custom" : ""}" data-upg-prof-gpu="${esc(item.id)}" title="${esc(ovProf ? `${ovProf.title} ${ovProf.quant || ""}`.trim() : (isZh() ? "点击为该显卡单独指定切换后的模型预设" : "Assign model for this GPU"))}">
+                ${formatGpuProfileChipHtml(ovProf, curModelLbl)}
+              </button>
+              <button type="button" class="upg-order-btn" data-upg-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
+              <button type="button" class="upg-order-btn" data-upg-dn="${idx}" ${idx === st.upgQueue.length - 1 ? "disabled" : ""}>↓</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      const holdPills = [5, 10, 15, 30].map((m) =>
+        `<button type="button" class="easy-choice-pill ${st.upgHoldMin === m ? "active" : ""}" data-upg-hold="${m}" style="height:26px;padding:0 8px;font-size:11.5px">${m} ${isZh() ? "分钟" : "m"}</button>`
+      ).join("");
+
+      pop.innerHTML = `
+        <div class="upg-head">
+          <span class="upg-head-title">${esc(isZh() ? `后台抢更高配显卡（当前 ${curGpu} 照常使用）` : `Hunt Higher GPU (keep ${curGpu} live)`)}</span>
+          <button type="button" class="easy-asset-close" id="upg-close-btn">✕</button>
+        </div>
+        ${rowsHtml ? `<div class="upg-gpu-grid">${rowsHtml}</div>` : `<div class="upg-hold-hint">${isZh() ? "暂无其他可选显卡档位" : "No other GPU tiers available"}</div>`}
+        <div class="upg-hold-row">
+          <div>
+            <div style="font-size:12px;font-weight:600">${isZh() ? "新卡就绪后为你保留等待的时长" : "Hold time once ready"}</div>
+            <div class="upg-hold-hint">${esc(isZh() ? `超时未切自动释放新卡（不打断 ${curGpu}）；任务没跑完可随时点「稍后再切」加时` : "Auto-releases standby VM on timeout without interrupting active VM.")}</div>
+          </div>
+          <div class="easy-pill-choices">${holdPills}</div>
+        </div>
+        <div class="upg-actions" style="justify-content:flex-end">
+          <button type="button" class="upg-btn-primary" id="upg-start-btn" ${enabledIds.length === 0 || st.upgActionBusy ? "disabled" : ""}>
+            ${esc(isZh() ? `开始后台循环抢卡 (${enabledIds.length} 张目标卡)` : `Start Background Hunt (${enabledIds.length})`)}
+          </button>
+        </div>
+      `;
+    } else if (uState === "hunting") {
+      const cands = Array.isArray(upg.candidates) ? upg.candidates : [];
+      const gpMap = upg.gpu_profiles || {};
+      const pills = cands.map((g) => {
+        const active = g === upg.current_gpu && upg.phase === "trying";
+        const mappedProf = gpMap[g] && gpMap[g] !== activePid ? findProfileById(gpMap[g]) : null;
+        const pTag = mappedProf ? ` · ${mappedProf.title}${mappedProf.quant ? ` [${mappedProf.quant}]` : ""}` : "";
+        return `<span class="hunt-step-pill ${active ? "active" : ""}">${esc(g)}${esc(pTag)}${active ? (isZh() ? " 申请中" : " trying") : ""}</span>`;
+      }).join('<span class="hunt-step-arrow">→</span>');
+      const hist = Array.isArray(upg.history) ? upg.history.slice(0, 20) : [];
+      const histRows = hist.map((h) => {
+        const d = new Date((h.ts || 0) * 1000);
+        const tStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+        const stLbl = h.state === "trying" ? (isZh() ? "申请中" : "Trying")
+          : h.state === "allocated" ? (isZh() ? "已抢到" : "Allocated")
+          : h.state === "network" ? (isZh() ? "网络波动" : "Network")
+          : h.state === "rate_limited" ? (isZh() ? "冷却限流" : "Rate limit")
+          : (isZh() ? "无空闲" : "Full");
+        return `
+          <div class="hunt-h-row">
+            <span class="hunt-h-left"><span>${esc(tStr)} · ${isZh() ? `第${Number(h.round) || 1}轮` : `R${Number(h.round) || 1}`}</span><span class="hunt-h-gpu">${esc(h.gpu)}</span></span>
+            <span class="hunt-h-st ${esc(h.state)}">${esc(stLbl)}</span>
+          </div>
+        `;
+      }).join("");
+
+      pop.innerHTML = `
+        <div class="upg-head">
+          <span class="upg-head-title"><span class="hunt-pulse"></span><span>${esc(isZh() ? `后台静默抢卡中 · 当前 ${curGpu} 不受影响` : `Background hunt active (${curGpu} unaffected)`)}</span></span>
+          <button type="button" class="easy-asset-close" id="upg-close-btn">✕</button>
+        </div>
+        <div class="hunt-stepper">${pills}</div>
+        ${histRows ? `<div class="hunt-history-card"><div class="hunt-history-list" style="max-height:140px">${histRows}</div></div>` : ""}
+        <div class="upg-actions" style="justify-content:flex-end">
+          <button type="button" class="upg-btn-danger" id="upg-cancel-btn" ${st.upgActionBusy ? "disabled" : ""}>${isZh() ? "停止后台抢卡" : "Stop Background Hunt"}</button>
+        </div>
+      `;
+    } else if (uState === "warming" || uState === "switching") {
+      const tgt = upg.allocated_gpu || "GPU";
+      const pct = Math.min(100, Math.max(0, Number(upg.progress?.pct ?? (uState === "switching" ? 100 : 15))));
+      const tgtProf = findProfileById(upg.target_profile || activePid);
+      const tgtProfHtml = tgtProf
+        ? `<div class="upg-hold-hint" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span>${isZh() ? "预装模型：" : "Target model:"}</span><b style="color:var(--fg)">${esc(tgtProf.title)}</b>${tgtProf.quant ? `<span class="kit-quant-badge">${esc(tgtProf.quant)}</span>` : ""}</div>`
+        : "";
+      pop.innerHTML = `
+        <div class="upg-head">
+          <span class="upg-head-title"><span class="hunt-pulse"></span><span>${esc(
+            uState === "switching"
+              ? (isZh() ? `正在关闭 ${curGpu} 并将隧道切至 ${tgt}…` : `Switching tunnel to ${tgt}…`)
+              : (isZh() ? `已抢到 ${tgt} · 正在后台预装模型与启动引擎` : `Allocated ${tgt} · Pre-warming models`)
+          )}</span></span>
+          <span style="font:700 12.5px var(--mono);color:var(--y)">${pct}%</span>
+        </div>
+        ${tgtProfHtml}
+        <div class="easy-progress-track"><div class="easy-progress-fill" style="width:${pct}%"></div></div>
+        <div class="upg-hold-row" style="border-top:0;padding-top:2px">
+          <span class="upg-hold-hint">${esc(isZh() ? `预热期间暂不接管隧道，当前 ${curGpu} 可继续正常生图` : `Tunnel stays on ${curGpu} until you switch.`)}</span>
+          ${uState === "warming" ? `<button type="button" class="upg-btn-danger" id="upg-cancel-btn" ${st.upgActionBusy ? "disabled" : ""}>${isZh() ? "放弃新卡" : "Discard"}</button>` : ""}
+        </div>
+      `;
+    } else if (uState === "ready") {
+      const tgt = upg.allocated_gpu || "GPU";
+      const meta = catalogMap.get(tgt);
+      const vramTxt = meta?.vram ? ` (${meta.vram})` : "";
+      const remSec = calcUpgradeRemainHoldSec(upg) ?? 0;
+      const totalHold = Math.max(60, ((upg.hold_minutes || 10) + (upg.extends_used || 0) * 10) * 60);
+      const pctLeft = Math.min(100, Math.max(0, Math.round((remSec / totalHold) * 100)));
+      const hasBusyJob = st.jobs.some((j) => ["running", "archiving", "queued"].includes(j.status))
+        || ((s.queue?.running || 0) + (s.queue?.queued || 0) > 0);
+      const tgtProf = findProfileById(upg.target_profile || activePid);
+      const tgtProfHtml = tgtProf
+        ? `<div class="upg-hold-hint" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span>${isZh() ? "就绪模型：" : "Ready model:"}</span><b style="color:var(--fg)">${esc(tgtProf.title)}</b>${tgtProf.quant ? `<span class="kit-quant-badge">${esc(tgtProf.quant)}</span>` : ""}</div>`
+        : "";
+
+      pop.innerHTML = `
+        <div class="upg-head">
+          <span class="upg-head-title"><span class="dot" style="width:8px;height:8px;border-radius:50%;background:var(--ok);display:inline-block"></span><span>${esc(tgt)}${esc(vramTxt)} ${isZh() ? "已预热就绪，随时可切！" : "Pre-warmed & ready!"}</span></span>
+          <span id="upg-hold-clock" style="font:700 12px var(--mono);color:var(--y)">${isZh() ? `为你保留剩余 ${fmtWaitClock(remSec)}` : `Hold ${fmtWaitClock(remSec)}`}</span>
+        </div>
+        ${tgtProfHtml}
+        <div class="easy-progress-track" style="height:6px"><div class="easy-progress-fill" id="upg-hold-bar" style="width:${pctLeft}%"></div></div>
+        ${hasBusyJob
+          ? `<div class="upg-busy-warn">${esc(isZh() ? `提示：当前 ${curGpu} 正在生成画面或仍有排队任务。如结果还没出来，可点「稍后再切 (+10 分钟)」继续保留新卡。` : `${curGpu} is currently running a job. Click "Switch Later (+10m)" if you want to wait for it to finish.`)}</div>`
+          : `<div class="upg-hold-hint">${esc(isZh() ? `点「立即切换」将关停 ${curGpu} 并在 2~3 秒内切至 ${tgt}；若手头还没忙完可点「稍后再切」加时保留（倒计时归零未操作会自动释放新卡，绝不打断 ${curGpu}）。` : `Click Switch Now to close ${curGpu} and cut over to ${tgt} in ~3s.`)}</div>`}
+        <div class="upg-actions">
+          <div class="upg-actions-left">
+            <button type="button" class="upg-btn-primary" id="upg-switch-now-btn" ${st.upgActionBusy ? "disabled" : ""}>
+              ${esc(isZh() ? `立即切换至 ${tgt}（关闭 ${curGpu}）` : `Switch to ${tgt} (Close ${curGpu})`)}
+            </button>
+            <button type="button" class="upg-btn-secondary" id="upg-extend-btn" ${st.upgActionBusy ? "disabled" : ""}>
+              ${isZh() ? "稍后再切 (+10 分钟)" : "Switch Later (+10m)"}
+            </button>
+          </div>
+          <button type="button" class="upg-btn-danger" id="upg-cancel-btn" ${st.upgActionBusy ? "disabled" : ""}>
+            ${isZh() ? "放弃新卡" : "Discard"}
+          </button>
+        </div>
+      `;
+    }
+
+    bindUpgradePopoverEvents(pop);
+    const newGrid = pop.querySelector(".upg-gpu-grid");
+    if (newGrid && prevGridScroll > 0) newGrid.scrollTop = prevGridScroll;
+    const newHist = pop.querySelector(".hunt-history-list");
+    if (newHist && prevHistScroll > 0) newHist.scrollTop = prevHistScroll;
+  }
+
+  function bindUpgradePopoverEvents(pop) {
+    const closeBtn = pop.querySelector("#upg-close-btn");
+    if (closeBtn) {
+      closeBtn.onclick = (e) => {
+        e.stopPropagation();
+        st.upgOpen = false;
+        pop.hidden = true;
+      };
+    }
+    pop.querySelectorAll("[data-upg-chk]").forEach((chk) => {
+      chk.onchange = () => {
+        const idx = Number(chk.dataset.upgChk);
+        if (st.upgQueue && st.upgQueue[idx]) {
+          st.upgQueue[idx].enabled = chk.checked;
+          syncHeaderAndViewport();
+        }
+      };
+    });
+    pop.querySelectorAll("[data-upg-up]").forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const i = Number(b.dataset.upgUp);
+        if (st.upgQueue && i > 0) {
+          [st.upgQueue[i - 1], st.upgQueue[i]] = [st.upgQueue[i], st.upgQueue[i - 1]];
+          syncHeaderAndViewport();
+        }
+      };
+    });
+    pop.querySelectorAll("[data-upg-dn]").forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const i = Number(b.dataset.upgDn);
+        if (st.upgQueue && i < st.upgQueue.length - 1) {
+          [st.upgQueue[i + 1], st.upgQueue[i]] = [st.upgQueue[i], st.upgQueue[i + 1]];
+          syncHeaderAndViewport();
+        }
+      };
+    });
+    pop.querySelectorAll("[data-upg-hold]").forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        st.upgHoldMin = Number(b.dataset.upgHold) || 10;
+        syncHeaderAndViewport();
+      };
+    });
+
+    pop.querySelectorAll("[data-upg-prof-gpu]").forEach((chip) => {
+      chip.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const g = chip.dataset.upgProfGpu;
+        const activePid = currentStatus()?.profile || currentSelectedProfileId();
+        const ovPid = st.upgGpuProfiles[g] || "";
+        const hasOv = Boolean(ovPid && ovPid !== activePid && findProfileById(ovPid));
+        openCascadeMenu({
+          kind: "upg-gpu",
+          gpu: g,
+          anchorEl: chip,
+          currentPid: hasOv ? ovPid : activePid,
+          hasOverride: hasOv,
+        });
+      };
+    });
+
+    const startBtn = pop.querySelector("#upg-start-btn");
+    if (startBtn) {
+      startBtn.onclick = async () => {
+        const accels = (st.upgQueue || []).filter((x) => x.enabled).map((x) => x.id);
+        if (!accels.length) return;
+        const activePid = currentStatus()?.profile || currentSelectedProfileId();
+        st.upgActionBusy = true;
+        try {
+          await gateApi("/_gate/upgrade/start", {
+            method: "POST",
+            body: JSON.stringify({
+              accelerators: accels,
+              hold_minutes: st.upgHoldMin,
+              gpu_profiles: getGpuProfilesForUpgrade(activePid),
+            }),
+          });
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          st.upgActionBusy = false;
+          syncHeaderAndViewport();
+        }
+      };
+    }
+
+    const cancelBtn = pop.querySelector("#upg-cancel-btn");
+    if (cancelBtn) {
+      cancelBtn.onclick = async () => {
+        st.upgActionBusy = true;
+        try {
+          await gateApi("/_gate/upgrade/cancel", { method: "POST" });
+          st.upgOpen = false;
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          st.upgActionBusy = false;
+          syncHeaderAndViewport();
+        }
+      };
+    }
+
+    const extBtn = pop.querySelector("#upg-extend-btn");
+    if (extBtn) {
+      extBtn.onclick = async () => {
+        st.upgActionBusy = true;
+        try {
+          await gateApi("/_gate/upgrade/extend", {
+            method: "POST",
+            body: JSON.stringify({ minutes: 10 }),
+          });
+          if (typeof window.showToast === "function") {
+            window.showToast(isZh() ? "已延长新卡保留时间 10 分钟" : "Extended hold time by 10 minutes");
+          }
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          st.upgActionBusy = false;
+          syncHeaderAndViewport();
+        }
+      };
+    }
+
+    const swBtn = pop.querySelector("#upg-switch-now-btn");
+    if (swBtn) {
+      swBtn.onclick = async () => {
+        st.upgActionBusy = true;
+        const prevPid = currentStatus()?.profile || "";
+        try {
+          const res = await gateApi("/_gate/upgrade/switch", { method: "POST" });
+          st.upgOpen = false;
+          if (res.profile && res.profile !== prevPid) {
+            st.activeWorkflowId = "";
+            st.widgets = [];
+          }
+          const frame = $("comfy-frame");
+          if (frame) {
+            frame.src = `/?embed=1&upg=${Date.now()}`;
+          }
+          if (typeof window.showToast === "function") {
+            window.showToast(isZh() ? `已切换至 ${res.accelerator || "新实例"}，旧实例已自动关机` : `Switched to ${res.accelerator || "new GPU"}`);
+          }
+        } catch (err) {
+          alert(err.message);
+        } finally {
+          st.upgActionBusy = false;
+          syncHeaderAndViewport();
+        }
+      };
     }
   }
 
@@ -2162,6 +3487,38 @@
     const sheetClose = $("easy-sheet-close");
     if (sheetClose) sheetClose.onclick = closeDrawer;
 
+    const hGpuBtn = $("h-gpu");
+    if (hGpuBtn) {
+      hGpuBtn.onclick = (e) => {
+        e.stopPropagation();
+        closeCascadeMenu();
+        if (typeof window.closeAllMenus === "function") window.closeAllMenus();
+        if (!st.sessOpen && st.upgOpen) {
+          st.upgOpen = false;
+          const upgPop = $("upg-popover");
+          if (upgPop) upgPop.hidden = true;
+        }
+        st.sessOpen = !st.sessOpen;
+        syncHeaderAndViewport();
+      };
+    }
+
+    const upgTrig = $("upg-trigger-btn");
+    if (upgTrig) {
+      upgTrig.onclick = (e) => {
+        e.stopPropagation();
+        closeCascadeMenu();
+        if (typeof window.closeAllMenus === "function") window.closeAllMenus();
+        if (!st.upgOpen && st.sessOpen) {
+          st.sessOpen = false;
+          const sessPop = $("sess-popover");
+          if (sessPop) sessPop.hidden = true;
+        }
+        st.upgOpen = !st.upgOpen;
+        syncHeaderAndViewport();
+      };
+    }
+
     window.addEventListener("message", (ev) => {
       if (ev.origin !== window.location.origin) return;
       const d = ev.data;
@@ -2228,11 +3585,71 @@
     });
 
     document.addEventListener("pointerdown", (ev) => {
+      if (st.cascadeCtx) {
+        const l1 = $("kit-cascade-l1");
+        const l2 = $("kit-cascade-l2");
+        const anch = resolveCascadeAnchor(st.cascadeCtx);
+        const inL1 = l1 && !l1.hidden && l1.contains(ev.target);
+        const inL2 = l2 && !l2.hidden && l2.contains(ev.target);
+        const inAnch = anch && anch.contains(ev.target);
+        if (!inL1 && !inL2 && !inAnch) {
+          closeCascadeMenu();
+        }
+      }
+      if (st.sessOpen) {
+        const hGpu = $("h-gpu");
+        const sPop = $("sess-popover");
+        if (hGpu && !hGpu.contains(ev.target) && (!sPop || !sPop.contains(ev.target))) {
+          st.sessOpen = false;
+          st.sessStopConfirm = false;
+          if (sPop) sPop.hidden = true;
+          hGpu.classList.remove("open");
+          hGpu.setAttribute("aria-expanded", "false");
+        }
+      }
+      if (st.upgOpen) {
+        const upgWrap = $("upg-dropdown");
+        const pop = $("upg-popover");
+        const l1 = $("kit-cascade-l1");
+        const l2 = $("kit-cascade-l2");
+        const inCascade = (l1 && !l1.hidden && l1.contains(ev.target)) || (l2 && !l2.hidden && l2.contains(ev.target));
+        if (!inCascade && upgWrap && !upgWrap.contains(ev.target) && (!pop || !pop.contains(ev.target))) {
+          st.upgOpen = false;
+          if (pop) pop.hidden = true;
+          $("upg-trigger-btn")?.setAttribute("aria-expanded", "false");
+        }
+      }
       if (st.openAssetSlotIdx < 0) return;
       const wrap = document.querySelector(`[data-ref-slot-wrap="${st.openAssetSlotIdx}"]`);
       if (wrap && !wrap.contains(ev.target)) {
         st.openAssetSlotIdx = -1;
         renderEasyControls();
+      }
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        if (st.cascadeCtx) {
+          closeCascadeMenu();
+          return;
+        }
+        if (st.sessOpen) {
+          st.sessOpen = false;
+          st.sessStopConfirm = false;
+          const sPop = $("sess-popover");
+          if (sPop) sPop.hidden = true;
+          const hGpu = $("h-gpu");
+          if (hGpu) {
+            hGpu.classList.remove("open");
+            hGpu.setAttribute("aria-expanded", "false");
+          }
+        }
+        if (st.upgOpen) {
+          st.upgOpen = false;
+          const pop = $("upg-popover");
+          if (pop) pop.hidden = true;
+          $("upg-trigger-btn")?.setAttribute("aria-expanded", "false");
+        }
       }
     });
 
@@ -2258,9 +3675,36 @@
 
     window.addEventListener("resize", () => syncHeaderAndViewport());
 
-    // Live 1s clock updater for hunt timer and cooldown countdown without re-rendering checkboxes
+    // Live 1s clock updater for session details, hunt timer, cooldown countdown, and upgrade hold timer
     setInterval(() => {
       const s = currentStatus();
+      if (s?.state === "ready") {
+        const hGpu = $("h-gpu");
+        if (hGpu) updateSessionHeaderPill(hGpu, s);
+        const sPop = $("sess-popover");
+        if (st.sessOpen && sPop && !sPop.hidden) {
+          renderSessionPopoverBody(sPop, s, false);
+        }
+      }
+      if (s?.state === "ready" && s?.upgrade?.state === "ready") {
+        const rem = calcUpgradeRemainHoldSec(s.upgrade);
+        if (rem != null) {
+          const trig = $("upg-trigger-btn");
+          if (trig && trig.classList.contains("ready-switch")) {
+            trig.innerHTML = formatUpgradeTriggerHtml(s.upgrade);
+          }
+          const hClk = $("upg-hold-clock");
+          if (hClk) {
+            hClk.textContent = isZh() ? `为你保留剩余 ${fmtWaitClock(rem)}` : `Hold ${fmtWaitClock(rem)}`;
+          }
+          const hBar = $("upg-hold-bar");
+          if (hBar) {
+            const totalHold = Math.max(60, ((s.upgrade.hold_minutes || 10) + (s.upgrade.extends_used || 0) * 10) * 60);
+            const pctLeft = Math.min(100, Math.max(0, Math.round((rem / totalHold) * 100)));
+            hBar.style.width = `${pctLeft}%`;
+          }
+        }
+      }
       if (!isActivelyHunting() || !s?.hunt) return;
       const nowSec = (Date.now() / 1000) + _serverClockOffset;
       const clk = $("hunt-wait-clock");
@@ -2279,6 +3723,16 @@
 
   window.kitStudio = {
     getEnabledAccelerators,
+    getGpuProfilesForWake,
+    openMainProfileCascade(anchorEl) {
+      openCascadeMenu({
+        kind: "main",
+        gpu: "",
+        anchorEl,
+        currentPid: currentSelectedProfileId(),
+        hasOverride: true,
+      });
+    },
     onProfileChanged(newPid) {
       renderGpuQueueChecklist();
       if (isActivelyHunting()) {
@@ -2286,10 +3740,15 @@
       }
     },
     onRender(serverNow) {
+      const s = currentStatus();
+      if (serverNow) {
+        _serverClockOffset = serverNow - (Date.now() / 1000);
+      } else if (s?.server_time) {
+        _serverClockOffset = s.server_time - (Date.now() / 1000);
+      }
       renderGpuQueueChecklist();
       renderHuntPanel(serverNow);
       syncHeaderAndViewport();
-      const s = currentStatus();
       if (s && s.state === "ready" && st.mode === "easy") {
         if (!st.widgets.length) syncEasyFormFromBridge();
         if (!st.jobs.length && !st._initialJobsFetched) {

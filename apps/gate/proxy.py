@@ -117,15 +117,16 @@ class Proxy:
         except Exception:  # noqa: BLE001
             return False
 
-    async def heartbeat(self) -> None:
-        """Tell the Colab-side watchdog that the gate is alive."""
+    async def heartbeat(self, max_session_s: float | None = None) -> None:
+        """Tell the Colab-side watchdog that the gate is alive (and sync any extended session limit)."""
         if not self.backend:
             return
         try:
             c = await self.client()
             h = service_headers(self.token_file)
             h["Origin"] = self.backend
-            async with c.post(self.backend + "/kit/heartbeat", headers=h, json={},
+            payload = {"max_session_s": float(max_session_s)} if max_session_s and max_session_s > 0 else {}
+            async with c.post(self.backend + "/kit/heartbeat", headers=h, json=payload,
                               timeout=aiohttp.ClientTimeout(total=8)) as r:
                 if r.status != 200:
                     log.warning("heartbeat to %s returned %s", self.backend, r.status)

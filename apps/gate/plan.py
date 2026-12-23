@@ -6,7 +6,7 @@ from .profiles import Profile, hf_to_https
 
 
 def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | None = None,
-               actual_accelerator: str | None = None) -> dict:
+               actual_accelerator: str | None = None, *, defer_tunnel: bool = False) -> dict:
     wf_ids = workflow_ids or [w.id for w in profile.workflows.values() if not w.optional]
     if profile.app_default and profile.app_default not in wf_ids:
         wf_ids = [profile.app_default, *wf_ids]
@@ -69,7 +69,8 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
                       for w in wf_ids
                       if any(m.id not in models for m in profile.models_for([w], accelerator=actual_accelerator))},
         "smoke": ({"api_url": hf_to_https(profile.smoke.api_url), "timeout_s": profile.smoke.timeout_s}
-                  if settings.enable_smoke_test and profile.smoke else None),
+                  if (settings.enable_smoke_test and profile.smoke and not defer_tunnel) else None),
+        "defer_tunnel": bool(defer_tunnel),
         "model_aliases": {f: profile.models[mid].dest.rsplit("/", 1)[-1]
                           for f, mid in effective_aliases.items()},
         "default_view": settings.default_view,

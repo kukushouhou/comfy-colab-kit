@@ -127,6 +127,7 @@ class GateDB:
                         prompt_json TEXT NOT NULL,
                         extra_data_json TEXT NOT NULL DEFAULT '{}',
                         prompt_text TEXT NOT NULL DEFAULT '',
+                        enhanced_prompt TEXT NOT NULL DEFAULT '',
                         seed INTEGER,
                         error_message TEXT NOT NULL DEFAULT '',
                         error_node TEXT NOT NULL DEFAULT '',
@@ -192,6 +193,10 @@ class GateDB:
                 """)
                 try:
                     conn.execute("ALTER TABLE agent_tokens ADD COLUMN token_plain TEXT;")
+                except Exception:
+                    pass
+                try:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN enhanced_prompt TEXT NOT NULL DEFAULT '';")
                 except Exception:
                     pass
         finally:
@@ -512,6 +517,7 @@ class GateDB:
             "submitted_by": row["submitted_by"] or "",
             "accelerator": row["accelerator"] or "",
             "prompt_text": row["prompt_text"] or "",
+            "enhanced_prompt": (row["enhanced_prompt"] or "") if "enhanced_prompt" in row.keys() else "",
             "seed": row["seed"],
             "error_message": row["error_message"] or "",
             "error_node": row["error_node"] or "",
@@ -671,6 +677,7 @@ class GateDB:
         accelerator: str = "",
         extra_data_json: dict | str = "{}",
         prompt_text: str = "",
+        enhanced_prompt: str = "",
         seed: int | None = None,
         max_retries: int = 2,
         pinned: int | bool = 0,
@@ -684,10 +691,10 @@ class GateDB:
             conn.execute(
                 """INSERT INTO jobs
                    (id, client_prompt_id, comfy_prompt_id, profile_id, workflow_id, status, submitted_by,
-                    accelerator, prompt_json, extra_data_json, prompt_text, seed, retries, max_retries, pinned, created_at)
-                   VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+                    accelerator, prompt_json, extra_data_json, prompt_text, enhanced_prompt, seed, retries, max_retries, pinned, created_at)
+                   VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
                 (jid, client_prompt_id, profile_id, workflow_id, status, submitted_by,
-                 accelerator, p_str, e_str, prompt_text, seed, int(max_retries), 1 if pinned else 0, now),
+                 accelerator, p_str, e_str, prompt_text, enhanced_prompt, seed, int(max_retries), 1 if pinned else 0, now),
             )
         job = self.get_job(jid, include_prompt=True)
         assert job is not None
@@ -756,8 +763,8 @@ class GateDB:
             clauses.append("pinned = 0")
         if q and q.strip():
             like = f"%{q.strip().lower()}%"
-            clauses.append("(LOWER(prompt_text) LIKE ? OR LOWER(id) LIKE ? OR LOWER(profile_id) LIKE ? OR LOWER(error_message) LIKE ?)")
-            args.extend([like, like, like, like])
+            clauses.append("(LOWER(prompt_text) LIKE ? OR LOWER(enhanced_prompt) LIKE ? OR LOWER(id) LIKE ? OR LOWER(profile_id) LIKE ? OR LOWER(error_message) LIKE ?)")
+            args.extend([like, like, like, like, like])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, args
 
@@ -804,6 +811,8 @@ class GateDB:
         *,
         comfy_prompt_id: Any = _UNSET,
         accelerator: Any = _UNSET,
+        prompt_text: Any = _UNSET,
+        enhanced_prompt: Any = _UNSET,
         error_message: Any = _UNSET,
         error_node: Any = _UNSET,
         retries: Any = _UNSET,
@@ -818,6 +827,8 @@ class GateDB:
         mapping = {
             "comfy_prompt_id": comfy_prompt_id,
             "accelerator": accelerator,
+            "prompt_text": prompt_text,
+            "enhanced_prompt": enhanced_prompt,
             "error_message": error_message,
             "error_node": error_node,
             "retries": retries,
@@ -837,6 +848,35 @@ class GateDB:
             if cur.rowcount == 0:
                 return None
         return self.get_job(job_id, include_prompt=True)
+
+    def repair_historical_job_prompts(
+        self,
+        extractor_fn: Any,
+        should_replace_fn: Any,
+    ) -> int:
+        """Re-extract `prompt_text` from stored `prompt_json` for rows with empty or mis-captured system/negative prompts."""
+        fixed = 0
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT id, prompt_text, prompt_json, extra_data_json FROM jobs").fetchall()
+            for r in rows:
+                old_txt = (r["prompt_text"] or "").strip()
+                try:
+                    p_dict = json.loads(r["prompt_json"] or "{}")
+                except ValueError:
+                    continue
+                if not isinstance(p_dict, dict) or not p_dict:
+                    continue
+                try:
+                    e_dict = json.loads(r["extra_data_json"] or "{}")
+                except ValueError:
+                    e_dict = {}
+                if old_txt and not should_replace_fn(old_txt, p_dict):
+                    continue
+                new_txt = (extractor_fn(p_dict, e_dict) or "").strip()
+                if new_txt and new_txt != old_txt:
+                    conn.execute("UPDATE jobs SET prompt_text = ? WHERE id = ?", (new_txt, r["id"]))
+                    fixed += 1
+        return fixed
 
     def mark_all_running_interrupted(self, reason: str = "VM stopped or crashed") -> int:
         with self._get_conn() as conn:

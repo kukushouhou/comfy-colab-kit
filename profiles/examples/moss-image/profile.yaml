@@ -2,7 +2,10 @@
 # Apache-2.0/MIT, otherwise fetched by URL at setup). Models are always downloaded from the original repos.
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: moss-image
-title: MOSS-Image（16位高精 BF16 + 抗色带 DeBand · 4~25步多档 · 海报排版与图生图）
+family: MOSS-Image
+title: MOSS-Image
+quant: BF16
+description: 16位高精底模 + 抗色带 DeBand · 4~25步多档 · 海报排版与图生图
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI

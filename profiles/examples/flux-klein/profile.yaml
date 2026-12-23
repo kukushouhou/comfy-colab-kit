@@ -2,7 +2,10 @@
 # Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Black Forest Labs & Comfy-Org.
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: flux-klein
-title: FLUX.2 Klein 4B（40亿轻量 FP8 · 4步蒸馏极速与20步基础版 · 文生图/改图 · 附 FLUX.1 Schnell）
+family: FLUX.2 Klein
+title: FLUX.2 Klein 4B
+quant: FP8
+description: 40亿轻量 · 4步蒸馏极速与20步基础版 · 文生图/改图 · 附 FLUX.1 Schnell
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI

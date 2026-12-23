@@ -78,6 +78,7 @@ class Machine:
     since: float = field(default_factory=time.time)
     session_started: float | None = None
     extends_used: int = 0
+    extra_session_s: float = 0.0
     history: list[Event] = field(default_factory=list)
     listeners: list[Callable[[Event], None]] = field(default_factory=list)
     clock: Callable[[], float] = time.time
@@ -95,8 +96,10 @@ class Machine:
         if self.state == State.SLEEPING and target == State.ALLOCATING:
             self.session_started = now
             self.extends_used = 0
+            self.extra_session_s = 0.0
         if target == State.SLEEPING:
             self.session_started = None
+            self.extra_session_s = 0.0
         self.state, self.since = target, now
         if note:
             self.reason = note
@@ -134,4 +137,5 @@ class Machine:
             "since": self.since,
             "session_started": self.session_started,
             "extends_used": self.extends_used,
+            "extra_session_s": self.extra_session_s,
         }

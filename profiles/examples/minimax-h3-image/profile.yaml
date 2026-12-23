@@ -4,7 +4,10 @@
 # Qwen3.5 9B GPTQ prompt enhancer (6.84 GB), VAE (1.09 GB). Optional DiT INT8 (19.54 GB) and Text Encoder NVFP4 (14.61 GB).
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: minimax-h3-image
-title: MiniMax-H3-Image（4位量化 W4A8 省显存 · 视觉理解 Qwen3-VL 32B · 文生图与多图编辑）
+family: MiniMax-H3-Image
+title: MiniMax-H3-Image
+quant: W4A8
+description: 4位量化省显存 · 视觉理解 Qwen3-VL 32B · 文生图与多图编辑
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI

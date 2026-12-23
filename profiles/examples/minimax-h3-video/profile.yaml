@@ -2,7 +2,10 @@
 # Official Comfy-Org templates (MIT, vendored unchanged); MiniMax-H3 TriPRISM TurboFusion weights + ComfyUI_MiniMax_H3_Extender (Apache-2.0).
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: minimax-h3-video
-title: MiniMax-H3 TriPRISM 视频（8步加速 · 双声道有声 · 主体参考 Ref2V / 首帧 I2V / 姿态控制 / 续接）
+family: MiniMax-H3-Video
+title: MiniMax-H3-Video TriPRISM
+quant: INT8
+description: 8步加速写实融合 · 双声道有声 · 主体参考 Ref2V / 首帧 I2V / 姿态控制 / 续接
 accelerator: A100
 high_mem: true
 fallback_accelerators:

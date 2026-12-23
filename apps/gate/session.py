@@ -154,19 +154,34 @@ class Session:
         self.parallel: dict[str, dict[str, Any]] = {}
         self.stage_durations: dict[str, dict[str, Any]] = {}
         self.workflows: list[str] | None = None
+        self.active_session_name: str = settings.colab_session_name
         self.active_accelerator: str = ""
         self.active_high_mem: bool = False
+        self.session_cu: float = 0.0
+        self.standby_cu: float = 0.0
         self.live_consumption_rate: float | None = None
         self.eligible_gpus: list[str] = []
         self.gpu_specs: dict[str, str] = self._load_gpu_specs()
         self._hunt_seq: int = 0
         self._hunt_candidates: list[str] = []
+        self._hunt_gpu_profiles: dict[str, str] = {}
         self._hunt_loop: bool = settings.colab_loop_until_allocated
         self._alloc_subtask: asyncio.Task | None = None
         self._subtask_aborted_by_user: bool = False
         self._had_ambiguous_alloc: bool = False
         self.hunt: dict[str, Any] = self._empty_hunt()
         self.hunt_history: deque[dict[str, Any]] = deque(maxlen=80)
+        self._upgrade_seq: int = 0
+        self._upgrade_candidates: list[str] = []
+        self._upgrade_gpu_profiles: dict[str, str] = {}
+        self._upgrade_task: asyncio.Task | None = None
+        self._upgrade_subtask: asyncio.Task | None = None
+        self._upgrade_subtask_aborted: bool = False
+        self._upgrade_ambiguous_alloc: bool = False
+        self._upgrade_hold_task: asyncio.Task | None = None
+        self._upgrade_on_demand: list[str] = []
+        self.upgrade: dict[str, Any] = self._empty_upgrade()
+        self.upgrade_history: deque[dict[str, Any]] = deque(maxlen=80)
         self.event_hooks: list[Callable[[str, dict[str, Any]], Any]] = []
         self._task: asyncio.Task | None = None
         self._fetch_task: asyncio.Task | None = None
@@ -183,6 +198,7 @@ class Session:
             "loop": True,
             "round": 0,
             "candidates": [],
+            "gpu_profiles": {},
             "current_gpu": "",
             "attempt": 0,
             "retries": 0,
@@ -192,6 +208,41 @@ class Session:
             "cooldown_until": None,
             "attempts_total": 0,
         }
+
+    @staticmethod
+    def _empty_upgrade() -> dict[str, Any]:
+        return {
+            "state": "idle",
+            "session_name": "",
+            "candidates": [],
+            "gpu_profiles": {},
+            "target_profile": "",
+            "current_gpu": "",
+            "allocated_gpu": "",
+            "allocated_high_mem": False,
+            "round": 0,
+            "attempt": 0,
+            "retries": 1,
+            "phase": "idle",
+            "started_at": None,
+            "allocated_at": None,
+            "ready_at": None,
+            "hold_minutes": 10,
+            "hold_expires_at": None,
+            "extends_used": 0,
+            "cooldown_until": None,
+            "progress": {},
+            "on_demand": [],
+            "error": "",
+        }
+
+    def standby_session_name(self) -> str:
+        base = self.settings.colab_session_name
+        return f"{base}-alt" if self.active_session_name == base else base
+
+    def all_managed_session_names(self) -> tuple[str, str]:
+        base = self.settings.colab_session_name
+        return (base, f"{base}-alt")
 
     def _load_gpu_specs(self) -> dict[str, str]:
         specs = dict(DEFAULT_GPU_VRAM)
@@ -335,13 +386,17 @@ class Session:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps({**self.machine.snapshot(), "workflows": self.workflows,
+                                   "active_session_name": self.active_session_name,
                                    "active_accelerator": self.active_accelerator,
                                    "active_high_mem": self.active_high_mem,
+                                   "session_cu": self.session_cu,
+                                   "standby_cu": self.standby_cu,
                                    "woken_by": self.woken_by,
                                    "woken_by_ip": self.woken_by_ip,
                                    "last_activity": self.last_activity,
                                    "progress": self.progress,
-                                   "stage_durations": self.stage_durations}))
+                                   "stage_durations": self.stage_durations,
+                                   "upgrade": self.upgrade}))
         tmp.replace(self.state_file)
 
     def restore(self) -> None:
@@ -359,14 +414,27 @@ class Session:
             m.state, m.profile, m.reason = st, d.get("profile"), d.get("reason", "")
             m.since, m.session_started = d.get("since", self.clock()), d.get("session_started")
             m.extends_used = int(d.get("extends_used", 0))
+            m.extra_session_s = max(0.0, float(d.get("extra_session_s", 0.0) or 0.0))
             self.workflows = d.get("workflows")
+            saved_sess_name = str(d.get("active_session_name") or "").strip()
+            self.active_session_name = saved_sess_name or self.settings.colab_session_name
             self.active_accelerator = str(d.get("active_accelerator") or "")
             self.active_high_mem = bool(d.get("active_high_mem", False))
+            self.session_cu = max(0.0, float(d.get("session_cu", 0.0) or 0.0))
+            self.standby_cu = max(0.0, float(d.get("standby_cu", 0.0) or 0.0))
             self.woken_by = str(d.get("woken_by") or "")
             self.woken_by_ip = str(d.get("woken_by_ip") or "")
             self.last_activity = d.get("last_activity", self.clock())
             self.progress = d.get("progress") or {}
             self.stage_durations = d.get("stage_durations") or {}
+            saved_upg = d.get("upgrade")
+            if isinstance(saved_upg, dict) and saved_upg.get("state") == "ready" and saved_upg.get("allocated_gpu"):
+                self.upgrade = {**self._empty_upgrade(), **saved_upg}
+                self._upgrade_on_demand = list(self.upgrade.get("on_demand") or [])
+            else:
+                self.upgrade = self._empty_upgrade()
+                self._upgrade_on_demand = []
+                self.standby_cu = 0.0
             if st == State.STOPPING:
                 m.state = State.FAILED  # stop was interrupted; tick() will retry it
                 m.reason = "stop interrupted by gate restart"
@@ -382,43 +450,105 @@ class Session:
                 log.warning("failed to restore logs from %s: %s", self.log_file, e)
 
     async def reconcile(self) -> None:
-        """After restart: if we think a VM exists, check Colab still has it."""
+        """After restart or probe failure: verify Colab still has our active/standby VMs without racing switches."""
         if not self.machine.is_billing:
             return
+        snap_active = self.active_session_name or self.settings.colab_session_name
         try:
             names = await self.colab.sessions()
         except ColabError as e:
             log.warning("reconcile failed: %s", e)
             return
-        if self.settings.colab_session_name not in names:
+        cur_active = self.active_session_name or self.settings.colab_session_name
+        if cur_active != snap_active or self.upgrade.get("state") == "switching":
+            # An upgrade cutover occurred while `sessions()` was in flight; skip acting on a stale snapshot
+            return
+        if snap_active not in names:
             if self.boot_task_running():
                 # a VM that is still being allocated is not listed yet -- do not kill the boot
                 return
             async with self.lock:
-                self._force(State.SLEEPING, "VM gone (released outside the gate)")
+                live_active = self.active_session_name or self.settings.colab_session_name
+                if (
+                    self.machine.is_billing
+                    and not self.boot_task_running()
+                    and live_active == snap_active
+                    and self.upgrade.get("state") != "switching"
+                ):
+                    self._force(State.SLEEPING, "VM gone (released outside the gate)")
         else:
             if not self.active_accelerator:
-                detected, detected_hm = await self._detect_session_specs(self.settings.colab_session_name)
-                if detected:
+                detected, detected_hm = await self._detect_session_specs(snap_active)
+                if detected and (self.active_session_name or self.settings.colab_session_name) == snap_active:
                     self.active_accelerator = detected
                     self.active_high_mem = detected_hm
                     self.persist()
             try:
-                await self.colab.touch_heartbeat(self.settings.colab_session_name)
+                await self.colab.touch_heartbeat(snap_active)
             except Exception as e:
                 log.warning("colab touch_heartbeat failed: %s", e)
             if self.machine.is_booting:
                 # setup output stream is lost on restart; the VM keeps booting, readiness is probed via the tunnel
                 self.bus.publish("log", "gate restarted during boot; re-attaching and probing backend")
 
+        if self.upgrade.get("state") == "ready":
+            upg_name = str(self.upgrade.get("session_name") or "")
+            exp = self.upgrade.get("hold_expires_at")
+            if not upg_name or upg_name not in names or (isinstance(exp, (int, float)) and self.clock() >= exp):
+                await self.cancel_upgrade("upgrade standby VM expired or gone after restart")
+            else:
+                self._schedule_upgrade_hold_timer()
+        else:
+            orphans_to_stop: list[str] = []
+            async with self.lock:
+                live_active = self.active_session_name or self.settings.colab_session_name
+                if (
+                    live_active == snap_active
+                    and self.upgrade.get("state") == "idle"
+                    and not (self._upgrade_task and not self._upgrade_task.done())
+                ):
+                    for cand_name in self.all_managed_session_names():
+                        if cand_name != live_active and cand_name in names:
+                            orphans_to_stop.append(cand_name)
+            for cand_name in orphans_to_stop:
+                log.info("reconcile: stopping orphaned standby session %s", cand_name)
+                try:
+                    await self._stop_session_reliably(cand_name)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("reconcile: failed stopping orphan standby %s: %s", cand_name, exc)
+
     def _force(self, st: State, reason: str) -> None:
         m = self.machine
         prev = m.state
+        if st != State.READY or st == State.SLEEPING:
+            if self._accrue():
+                self.ledger.save()
         m.state, m.reason, m.since = st, reason, self.clock()
+        if st != State.READY and (
+            self.upgrade.get("state") != "idle"
+            or (self._upgrade_task and not self._upgrade_task.done())
+        ):
+            if self._upgrade_hold_task and not self._upgrade_hold_task.done():
+                self._upgrade_hold_task.cancel()
+            self._upgrade_hold_task = None
+            if self._upgrade_task and not self._upgrade_task.done() and self._upgrade_task is not asyncio.current_task():
+                self._upgrade_task.cancel()
+            self._upgrade_task = None
+            upg_name = str(self.upgrade.get("session_name") or "")
+            need_stop = bool(upg_name and (self.upgrade.get("allocated_gpu") or self._upgrade_ambiguous_alloc))
+            self.upgrade = self._empty_upgrade()
+            self._upgrade_ambiguous_alloc = False
+            self._upgrade_on_demand = []
+            self.standby_cu = 0.0
+            if need_stop:
+                asyncio.create_task(self._stop_session_quietly(upg_name))
         if st == State.SLEEPING:
             m.session_started = None
+            m.extra_session_s = 0.0
             self.active_accelerator = ""
             self.active_high_mem = False
+            self.session_cu = 0.0
+            self.standby_cu = 0.0
             self.woken_by = ""
             self.woken_by_ip = ""
         self.persist()
@@ -430,7 +560,11 @@ class Session:
                     fn(ev)
 
     def _cu_per_hour(self) -> float:
-        if self.active_accelerator and self.live_consumption_rate is not None and self.live_consumption_rate > 0:
+        dual_vm = bool(
+            self.upgrade.get("state") in ("warming", "ready", "switching")
+            and self.upgrade.get("allocated_gpu")
+        )
+        if not dual_vm and self.active_accelerator and self.live_consumption_rate is not None and self.live_consumption_rate > 0:
             return float(self.live_consumption_rate)
         return self.settings.cu_rate_for(self.active_accelerator, high_mem=self.active_high_mem)
 
@@ -449,24 +583,65 @@ class Session:
                 "duration": dur,
                 "elapsed": dur if dur is not None else round(max(0.1, now - start), 1),
             }
+        standby_rate = (
+            self.settings.cu_rate_for(
+                str(self.upgrade["allocated_gpu"]),
+                high_mem=bool(self.upgrade.get("allocated_high_mem")),
+            )
+            if self.upgrade.get("state") in ("warming", "ready", "switching") and self.upgrade.get("allocated_gpu")
+            else 0.0
+        )
+        acfg = self.settings.auto_stop
         return {
             **m.snapshot(),
             "accelerator": self.active_accelerator,
+            "high_mem": self.active_high_mem,
+            "vram": self.gpu_specs.get(self.active_accelerator, "") if self.active_accelerator else "",
             "woken_by": self.woken_by,
             "server_time": now,
             "busy": m.state not in (State.SLEEPING, State.READY, State.FAILED),
+            "queue_busy": bool(self.queue_busy),
             "progress": self.progress,
             "parallel": dict(self.parallel),
             "stage_durations": durs,
             "enable_smoke_test": self.settings.enable_smoke_test,
             "remaining_s": d.remaining_s,
+            "session_limit_s": (
+                stopper.session_limit_s(acfg, m.extends_used, m.extra_session_s)
+                if m.session_started is not None and not snap.hunting
+                else None
+            ),
             "warn": d.warn,
-            "can_extend": stopper.can_extend(self.settings.auto_stop, m.extends_used),
-            "cu": {"today": self.ledger.today(), "month": self.ledger.month(), "balance": self.ledger.balance,
-                   "per_hour": self._cu_per_hour(), "live_rate": self.live_consumption_rate},
+            "can_extend": stopper.can_extend(acfg, m.extends_used),
+            "auto_stop": {
+                "idle_timeout_min": acfg.idle_timeout_min,
+                "stop_on_page_close_min": acfg.stop_on_page_close_min,
+                "max_session_hours": acfg.max_session_hours,
+                "warn_before_min": acfg.warn_before_min,
+                "daily_cu_budget": acfg.daily_cu_budget,
+                "monthly_cu_budget": acfg.monthly_cu_budget,
+            },
+            "cu": {
+                "session": round(self.session_cu, 4),
+                "today": self.ledger.today(),
+                "month": self.ledger.month(),
+                "balance": self.ledger.balance,
+                "per_hour": self._cu_per_hour(),
+                "standby_per_hour": standby_rate,
+                "live_rate": self.live_consumption_rate,
+            },
             "gpus": self.gpu_catalog(),
             "eligible_gpus": list(self.eligible_gpus),
             "hunt": {**self.hunt, "history": list(self.hunt_history)},
+            "upgrade": {
+                **self.upgrade,
+                "history": list(self.upgrade_history),
+                "remaining_hold_s": (
+                    max(0, int(round(float(self.upgrade["hold_expires_at"]) - now)))
+                    if self.upgrade.get("state") == "ready" and self.upgrade.get("hold_expires_at") is not None
+                    else None
+                ),
+            },
             "backend_url": self.settings.backend_url,
             "clients": self.open_clients,
             "default_view": self.settings.default_view,
@@ -516,10 +691,34 @@ class Session:
                 req_accel = cand
         return req_accel, req_list
 
+    def _normalize_gpu_profiles(self, gpu_profiles: dict[str, str] | None) -> dict[str, str]:
+        if gpu_profiles is None:
+            return {}
+        if not isinstance(gpu_profiles, dict):
+            raise ValueError("gpu_profiles must be a mapping of GPU tier -> profile id")
+        allowed = self.allowed_accelerators()
+        cleaned: dict[str, str] = {}
+        for raw_g, raw_pid in gpu_profiles.items():
+            if not isinstance(raw_g, str) or (raw_pid is not None and not isinstance(raw_pid, str)):
+                raise ValueError("gpu_profiles keys and values must be strings")
+            gpu = raw_g.strip().upper()
+            if not gpu:
+                continue
+            if gpu not in allowed:
+                raise ValueError(f"accelerator must be one of {sorted(allowed)}, got {raw_g!r}")
+            pid = (raw_pid or "").strip()
+            if not pid:
+                continue
+            if pid not in self.profiles:
+                raise KeyError(pid)
+            cleaned[gpu] = pid
+        return cleaned
+
     async def wake(self, profile_id: str | None, by: str = "", ip: str = "",
                    workflows: list[str] | None = None, accelerator: str | None = None,
                    accelerators: list[str] | None = None,
-                   loop_until_allocated: bool | None = None) -> WakeResult:
+                   loop_until_allocated: bool | None = None,
+                   gpu_profiles: dict[str, str] | None = None) -> WakeResult:
         req_accel, req_list = self._normalize_accelerators(accelerator, accelerators)
         async with self.lock:
             if self.machine.state in (State.SLEEPING, State.FAILED):
@@ -531,6 +730,7 @@ class Session:
             pid = profile_id or self.settings.default_profile
             if pid not in self.profiles:
                 raise KeyError(pid)
+            norm_gpu_profs = self._normalize_gpu_profiles(gpu_profiles)
             ok, why = stopper.admit_wake(self.settings.auto_stop, self.clock(), self.ledger.today(),
                                          self.ledger.month(), self.ledger.balance)
             if not ok:
@@ -545,6 +745,8 @@ class Session:
             self.woken_by_ip = ip or ""
             self.active_accelerator = ""
             self.active_high_mem = False
+            self.session_cu = 0.0
+            self.standby_cu = 0.0
             self._had_ambiguous_alloc = False
             self.live_consumption_rate = None
             self._last_accrual = self.clock()
@@ -553,11 +755,13 @@ class Session:
                 if loop_until_allocated is None
                 else bool(loop_until_allocated)
             )
+            self._hunt_gpu_profiles = dict(norm_gpu_profs)
             self.hunt_history.clear()
             self.hunt = {
                 **self._empty_hunt(),
                 "active": True,
                 "loop": self._hunt_loop,
+                "gpu_profiles": dict(norm_gpu_profs),
                 "started_at": self.clock(),
             }
             m.profile, self.workflows, self.progress = pid, workflows, {}
@@ -571,19 +775,25 @@ class Session:
             return WakeResult(False, m.state.value, pid)
 
     async def update_hunt(self, accelerators: list[str] | None = None,
-                          profile_id: str | None = None) -> dict[str, Any]:
-        """Hot-update candidate GPUs and/or target profile while waiting in State.ALLOCATING."""
+                          profile_id: str | None = None,
+                          gpu_profiles: dict[str, str] | None = None) -> dict[str, Any]:
+        """Hot-update candidate GPUs, default profile, and/or per-GPU profiles while waiting in State.ALLOCATING."""
         _, req_list = self._normalize_accelerators(None, accelerators) if accelerators is not None else (None, None)
         async with self.lock:
             if self.machine.state != State.ALLOCATING or self.active_accelerator:
                 raise RuntimeError("not_allocating")
-            if profile_id is not None and profile_id != "":
+            if (profile_id is not None and profile_id != "") or gpu_profiles is not None:
                 self.reload_profiles()
+            if profile_id is not None and profile_id != "":
                 if profile_id not in self.profiles:
                     raise KeyError(profile_id)
                 if self.machine.profile != profile_id:
                     self.machine.profile = profile_id
                     self.bus.publish("log", f"target profile updated to '{profile_id}' while waiting for GPU")
+            if gpu_profiles is not None:
+                norm_gp = self._normalize_gpu_profiles(gpu_profiles)
+                self._hunt_gpu_profiles = dict(norm_gp)
+                self.hunt["gpu_profiles"] = dict(norm_gp)
             if req_list is not None:
                 self._hunt_candidates = list(req_list)
                 self.hunt["candidates"] = list(req_list)
@@ -643,8 +853,18 @@ class Session:
         async with self.lock:
             await self._stop_locked(reason)
 
-    async def extend(self) -> bool:
+    async def extend(self, add_minutes: int | None = None) -> bool:
         async with self.lock:
+            if add_minutes is not None:
+                mins = int(add_minutes)
+                if mins < 1 or mins > 2880:
+                    raise ValueError("minutes must be between 1 and 2880")
+                if not self.machine.is_billing or self.machine.session_started is None:
+                    return False
+                self.machine.extra_session_s += mins * 60.0
+                self.persist()
+                self.bus.publish("state", self.status())
+                return True
             if not stopper.can_extend(self.settings.auto_stop, self.machine.extends_used):
                 return False
             self.machine.extends_used += 1
@@ -688,7 +908,7 @@ class Session:
         return ""
 
     async def _fetch(self, plan: dict) -> None:
-        name = self.settings.colab_session_name
+        name = self.active_session_name or self.settings.colab_session_name
         fd = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         try:
             json.dump(plan, fd)
@@ -735,28 +955,30 @@ class Session:
             return
         if self._task and not self._task.done() and self._task is not asyncio.current_task():
             self._task.cancel()
+        await self._cancel_upgrade_internal("primary session stopped")
         self._accrue()  # bill up to now while still in a billing state
         if m.state != State.STOPPING:
             if not m.can(State.STOPPING):
                 m.to(State.FAILED, reason)
             m.to(State.STOPPING, reason)
         self.persist()
+        active_name = self.active_session_name or self.settings.colab_session_name
         need_remote_stop = bool(self.active_accelerator or self._had_ambiguous_alloc)
         if need_remote_stop:
             try:
-                await self.colab.stop(self.settings.colab_session_name)
+                await self.colab.stop(active_name)
             except ColabError as e:
                 msg = str(e).lower()
                 if any(k in msg for k in ("not found", "no such", "404", "unknown", "already")):
-                    log.info("colab stop %s: instance already gone (%s)", self.settings.colab_session_name, e)
+                    log.info("colab stop %s: instance already gone (%s)", active_name, e)
                 elif not self.active_accelerator and is_transient_network_error(e):
                     log.warning("colab stop %s hit transient network error while unallocated (%s); sleeping cleanly",
-                                self.settings.colab_session_name, e)
+                                active_name, e)
                 else:
                     if is_transient_network_error(e):
                         await asyncio.sleep(2.0)
                         try:
-                            await self.colab.stop(self.settings.colab_session_name)
+                            await self.colab.stop(active_name)
                         except ColabError as retry_err:
                             retry_msg = str(retry_err).lower()
                             if not any(k in retry_msg for k in ("not found", "no such", "404", "unknown", "already")):
@@ -772,6 +994,8 @@ class Session:
         m.to(State.SLEEPING, reason)
         self.active_accelerator = ""
         self.active_high_mem = False
+        self.session_cu = 0.0
+        self.standby_cu = 0.0
         self._had_ambiguous_alloc = False
         self.live_consumption_rate = None
         self.hunt = self._empty_hunt()
@@ -785,13 +1009,30 @@ class Session:
         self.persist()
         self.ledger.save()
 
-    def _accrue(self) -> None:
+    def _accrue(self) -> bool:
         now = self.clock()
+        dt_h = max(0.0, (now - self._last_accrual) / 3600.0)
+        changed = False
         if self.machine.is_billing and not (
             self.machine.state in (State.ALLOCATING, State.FAILED) and not self.active_accelerator
         ):
-            self.ledger.add((now - self._last_accrual) / 3600 * self._cu_per_hour(), now)
+            active_delta = dt_h * self._cu_per_hour()
+            if active_delta > 0:
+                self.ledger.add(active_delta, now)
+                self.session_cu += active_delta
+                changed = True
+        if self.upgrade.get("state") in ("warming", "ready", "switching") and self.upgrade.get("allocated_gpu"):
+            upg_rate = self.settings.cu_rate_for(
+                str(self.upgrade["allocated_gpu"]),
+                high_mem=bool(self.upgrade.get("allocated_high_mem")),
+            )
+            upg_delta = dt_h * upg_rate
+            if upg_delta > 0:
+                self.ledger.add(upg_delta, now)
+                self.standby_cu += upg_delta
+                changed = True
         self._last_accrual = now
+        return changed
 
     def _snapshot(self) -> stopper.Snapshot:
         m = self.machine
@@ -801,11 +1042,14 @@ class Session:
             last_activity=self.last_activity, queue_busy=self.queue_busy, open_clients=self.open_clients,
             clients_zero_since=self.clients_zero_since, extends_used=m.extends_used,
             cu_today=self.ledger.today(), cu_month=self.ledger.month(), cu_balance=self.ledger.balance,
-            hunting=is_hunting)
+            hunting=is_hunting, extra_session_s=m.extra_session_s)
 
     async def tick(self) -> stopper.Decision:
-        self._accrue()
+        accrued = self._accrue()
         self.ledger.save()
+        if accrued:
+            self.persist()
+        await self._expire_upgrade_if_due()
         d = stopper.evaluate(self.settings.auto_stop, self._snapshot())
         if d.stop:
             self.bus.publish("log", f"auto-stop: {d.reason}")
@@ -964,13 +1208,21 @@ class Session:
         except (ValueError, TypeError):
             await fn(name, gpu)
 
-    def _push_hunt_history(self, round_no: int, gpu: str, attempt: str, state: str, detail: str) -> dict[str, Any]:
+    def _effective_hunt_profile_id(self, gpu: str, fallback_pid: str) -> str:
+        ovr = self._hunt_gpu_profiles.get((gpu or "").upper(), "")
+        if ovr and ovr in self.profiles:
+            return ovr
+        return self.machine.profile or fallback_pid
+
+    def _push_hunt_history(self, round_no: int, gpu: str, attempt: str, state: str, detail: str,
+                           profile_id: str = "") -> dict[str, Any]:
         self._hunt_seq += 1
         entry = {
             "id": self._hunt_seq,
             "ts": self.clock(),
             "round": round_no,
             "gpu": gpu,
+            "profile": profile_id,
             "attempt": attempt,
             "state": state,
             "detail": detail,
@@ -1021,8 +1273,9 @@ class Session:
         existing = await self.colab.sessions()
         if name in existing:
             detected, detected_hm = await self._detect_session_specs(name)
-            cur_prof = self.profiles.get(self.machine.profile or profile.id, profile)
             gpu = detected or self._hunt_candidates[0]
+            eff_pid = self._effective_hunt_profile_id(gpu, profile.id)
+            cur_prof = self.profiles.get(eff_pid, profile)
             high_mem = detected_hm or (cur_prof.high_mem and gpu in ("A100", "T4", "CPU"))
             self.hunt.update({"active": False, "phase": "allocated", "current_gpu": gpu})
             self.bus.publish("log", f"reusing existing Colab {gpu} VM '{name}' …")
@@ -1042,7 +1295,8 @@ class Session:
             if cursor >= len(cands):
                 cursor = 0
             gpu = cands[cursor]
-            cur_prof = self.profiles.get(self.machine.profile or profile.id, profile)
+            eff_pid = self._effective_hunt_profile_id(gpu, profile.id)
+            cur_prof = self.profiles.get(eff_pid, profile)
             use_high_mem = bool(cur_prof.high_mem and gpu in ("A100", "T4", "CPU"))
             aborted_gpu = False
             gpu_rate_limited = False
@@ -1052,11 +1306,15 @@ class Session:
                 if gpu not in self._hunt_candidates:
                     aborted_gpu = True
                     break
+                eff_pid = self._effective_hunt_profile_id(gpu, profile.id)
+                cur_prof = self.profiles.get(eff_pid, profile)
+                use_high_mem = bool(cur_prof.high_mem and gpu in ("A100", "T4", "CPU"))
                 self.hunt.update({
                     "active": True,
                     "loop": self._hunt_loop,
                     "round": round_no,
                     "candidates": list(self._hunt_candidates),
+                    "gpu_profiles": dict(self._hunt_gpu_profiles),
                     "current_gpu": gpu,
                     "attempt": attempt,
                     "retries": retries,
@@ -1065,7 +1323,7 @@ class Session:
                     "cooldown_until": None,
                     "attempts_total": int(self.hunt.get("attempts_total", 0)) + 1,
                 })
-                entry = self._push_hunt_history(round_no, gpu, f"{attempt}/{retries}", "trying", "trying")
+                entry = self._push_hunt_history(round_no, gpu, f"{attempt}/{retries}", "trying", "trying", profile_id=eff_pid)
                 self.bus.publish("state", self.status())
                 self.bus.publish("log", f"allocating Colab {gpu} VM (attempt {attempt}/{retries}) …")
                 try:
@@ -1298,7 +1556,7 @@ class Session:
 
     async def _boot(self, pid: str, requested_accelerator: str | None = None,
                     requested_accelerators: list[str] | None = None) -> None:
-        name = self.settings.colab_session_name
+        name = self.active_session_name or self.settings.colab_session_name
         try:
             profile = self.profiles[pid]
             # a fresh boot must not inherit the previous session's download telemetry
@@ -1308,7 +1566,13 @@ class Session:
             allocated_gpu, allocated_high_mem = await self._allocate_vm(
                 name, profile, requested_accelerator, requested_accelerators=requested_accelerators
             )
-            pid = self.machine.profile or pid
+            base_pid = self.machine.profile or pid
+            resolved_pid = self._effective_hunt_profile_id(allocated_gpu, base_pid)
+            if resolved_pid != base_pid:
+                self.machine.profile = resolved_pid
+                self.workflows = None
+                self.bus.publish("log", f"applying per-GPU profile '{resolved_pid}' for allocated {allocated_gpu}")
+            pid = resolved_pid
             profile = self.profiles[pid]
             now = self.clock()
             self.machine.session_started = now
@@ -1364,3 +1628,665 @@ class Session:
 
     def is_boot_state(self) -> bool:
         return self.machine.state in BOOT_STATES
+
+    # ── Background High-Tier GPU Upgrade Hunt, Pre-Warm & Manual Cutover ──────
+    async def _stop_session_reliably(self, session_name: str) -> None:
+        if not session_name:
+            return
+        try:
+            await self.colab.stop(session_name)
+        except ColabError as e:
+            msg = str(e).lower()
+            if any(k in msg for k in ("not found", "no such", "404", "unknown", "already")):
+                return
+            if is_transient_network_error(e):
+                await asyncio.sleep(1.5)
+                try:
+                    await self.colab.stop(session_name)
+                    return
+                except ColabError as retry_err:
+                    retry_msg = str(retry_err).lower()
+                    if any(k in retry_msg for k in ("not found", "no such", "404", "unknown", "already")):
+                        return
+                    raise
+            raise
+
+    async def _stop_session_quietly(self, session_name: str) -> None:
+        try:
+            await self._stop_session_reliably(session_name)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("failed stopping session %s: %s", session_name, exc)
+
+    def _effective_upgrade_profile_id(self, gpu: str, fallback_pid: str) -> str:
+        ovr = self._upgrade_gpu_profiles.get((gpu or "").upper(), "")
+        if ovr and ovr in self.profiles:
+            return ovr
+        return fallback_pid
+
+    def _push_upgrade_history(self, round_no: int, gpu: str, attempt: str, state: str, detail: str,
+                              profile_id: str = "") -> dict[str, Any]:
+        self._upgrade_seq += 1
+        entry = {
+            "id": self._upgrade_seq,
+            "ts": self.clock(),
+            "round": round_no,
+            "gpu": gpu,
+            "profile": profile_id,
+            "attempt": attempt,
+            "state": state,
+            "detail": detail,
+        }
+        self.upgrade_history.appendleft(entry)
+        return entry
+
+    async def _run_upgrade_subtask(self, coro) -> Any:
+        task = asyncio.create_task(coro)
+        self._upgrade_subtask = task
+        try:
+            return await task
+        finally:
+            if self._upgrade_subtask is task:
+                self._upgrade_subtask = None
+
+    async def _expire_upgrade_if_due(self) -> bool:
+        if self.upgrade.get("state") != "ready" or self.upgrade.get("hold_expires_at") is None:
+            return False
+        if self.clock() < float(self.upgrade["hold_expires_at"]) - 0.05:
+            return False
+        async with self.lock:
+            if (
+                self.upgrade.get("state") == "ready"
+                and self.upgrade.get("hold_expires_at") is not None
+                and self.clock() >= float(self.upgrade["hold_expires_at"]) - 0.05
+            ):
+                upg_gpu = self.upgrade.get("allocated_gpu") or "standby GPU"
+                self.bus.publish("log", f"upgrade {upg_gpu} hold timer expired; auto-releasing standby VM")
+                await self._cancel_upgrade_internal("hold timeout expired")
+                return True
+        return False
+
+    def _schedule_upgrade_hold_timer(self) -> None:
+        if self._upgrade_hold_task and not self._upgrade_hold_task.done():
+            self._upgrade_hold_task.cancel()
+        exp = self.upgrade.get("hold_expires_at")
+        if self.upgrade.get("state") != "ready" or exp is None:
+            return
+        wait_s = max(0.05, float(exp) - self.clock())
+
+        async def _auto_release_on_expiry() -> None:
+            try:
+                await asyncio.sleep(wait_s)
+                await self._expire_upgrade_if_due()
+            except asyncio.CancelledError:
+                return
+
+        self._upgrade_hold_task = asyncio.create_task(_auto_release_on_expiry())
+
+    async def _cancel_upgrade_internal(self, reason: str) -> None:
+        if self._upgrade_hold_task and not self._upgrade_hold_task.done():
+            self._upgrade_hold_task.cancel()
+        self._upgrade_hold_task = None
+        if (
+            self._upgrade_task
+            and not self._upgrade_task.done()
+            and self._upgrade_task is not asyncio.current_task()
+        ):
+            self._upgrade_task.cancel()
+            try:
+                await self._upgrade_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        self._upgrade_task = None
+        self._accrue()
+        upg_name = str(self.upgrade.get("session_name") or "")
+        need_stop = bool(upg_name and (self.upgrade.get("allocated_gpu") or self._upgrade_ambiguous_alloc))
+        self.upgrade = self._empty_upgrade()
+        self._upgrade_gpu_profiles = {}
+        self._upgrade_ambiguous_alloc = False
+        self._upgrade_on_demand = []
+        self.standby_cu = 0.0
+        if need_stop:
+            self.live_consumption_rate = None
+        self.persist()
+        self.ledger.save()
+        if need_stop:
+            await self._stop_session_quietly(upg_name)
+            if self.machine.state == State.READY:
+                asyncio.create_task(self.refresh_usage())
+        self.bus.publish("state", self.status())
+
+    async def cancel_upgrade(self, reason: str = "cancelled by user") -> dict[str, Any]:
+        async with self.lock:
+            await self._cancel_upgrade_internal(reason)
+            return self.status()
+
+    async def start_upgrade(self, accelerators: list[str], hold_minutes: int = 10,
+                            gpu_profiles: dict[str, str] | None = None) -> dict[str, Any]:
+        _, req_list = self._normalize_accelerators(None, accelerators)
+        assert req_list is not None
+        hold_min = max(1, min(120, int(hold_minutes or 10)))
+        async with self.lock:
+            if self.machine.state != State.READY or not self.machine.profile:
+                raise RuntimeError("session_not_ready")
+            if gpu_profiles is not None:
+                self.reload_profiles()
+            norm_gp = self._normalize_gpu_profiles(gpu_profiles)
+            cur_gpu = (self.active_accelerator or "").upper()
+            filtered = [g for g in req_list if g != cur_gpu]
+            if not filtered:
+                raise ValueError("请选择与当前运行显卡不同的目标高配显卡")
+            cur_state = self.upgrade.get("state")
+            if cur_state in ("warming", "ready", "switching"):
+                raise RuntimeError("upgrade_already_allocated")
+            ok, why = stopper.admit_wake(
+                self.settings.auto_stop,
+                self.clock(),
+                self.ledger.today(),
+                self.ledger.month(),
+                self.ledger.balance,
+            )
+            if not ok:
+                raise RuntimeError(f"budget_refused:{why}")
+            if cur_state == "hunting" and self._upgrade_task and not self._upgrade_task.done():
+                self._upgrade_candidates = list(filtered)
+                self._upgrade_gpu_profiles = dict(norm_gp)
+                self.upgrade["candidates"] = list(filtered)
+                self.upgrade["gpu_profiles"] = dict(norm_gp)
+                self.upgrade["hold_minutes"] = hold_min
+                in_gpu = self.upgrade.get("current_gpu") or ""
+                ph = self.upgrade.get("phase") or ""
+                if ((in_gpu and in_gpu not in filtered) or ph in ("cooldown", "retry_wait", "switching")) and self._upgrade_subtask and not self._upgrade_subtask.done():
+                    self._upgrade_subtask_aborted = True
+                    self._upgrade_subtask.cancel()
+                self.persist()
+                self.bus.publish("state", self.status())
+                return self.status()
+
+            standby_name = self.standby_session_name()
+            pid = self.machine.profile
+            self._upgrade_candidates = list(filtered)
+            self._upgrade_gpu_profiles = dict(norm_gp)
+            self._upgrade_ambiguous_alloc = False
+            self.standby_cu = 0.0
+            self.upgrade_history.clear()
+            self.upgrade = {
+                **self._empty_upgrade(),
+                "state": "hunting",
+                "session_name": standby_name,
+                "candidates": list(filtered),
+                "gpu_profiles": dict(norm_gp),
+                "round": 1,
+                "retries": max(1, self.settings.colab_alloc_retries),
+                "phase": "trying",
+                "started_at": self.clock(),
+                "hold_minutes": hold_min,
+            }
+            self.persist()
+            self.bus.publish("state", self.status())
+            self._upgrade_task = asyncio.create_task(self._run_upgrade_flow(standby_name, pid, hold_min))
+            return self.status()
+
+    async def extend_upgrade_hold(self, add_minutes: int = 10) -> dict[str, Any]:
+        inc_s = max(1, min(60, int(add_minutes or 10))) * 60
+        async with self.lock:
+            if self.upgrade.get("state") != "ready" or self.upgrade.get("hold_expires_at") is None:
+                raise RuntimeError("upgrade_not_ready")
+            base_t = max(self.clock(), float(self.upgrade["hold_expires_at"]))
+            self.upgrade["hold_expires_at"] = base_t + inc_s
+            self.upgrade["extends_used"] = int(self.upgrade.get("extends_used", 0)) + 1
+            self._schedule_upgrade_hold_timer()
+            self.persist()
+            self.bus.publish("state", self.status())
+            return self.status()
+
+    def _activate_tunnel_code(self) -> str:
+        secrets_map = {}
+        tok = read_secret_file(self.settings.cf_tunnel_token_file)
+        if tok:
+            secrets_map["CF_TUNNEL_TOKEN"] = tok
+        return (
+            "import os, json, runpy\n"
+            f"os.environ.update(json.loads({json.dumps(json.dumps(secrets_map))}))\n"
+            "os.environ['KIT_PLAN']='/content/kit/plan.json'\n"
+            "os.environ['KIT_ACTIVATE_TUNNEL_ONLY']='1'\n"
+            "try:\n"
+            "    _kit = runpy.run_path('/content/kit/colab/setup.py', run_name='__main__'); del _kit\n"
+            "finally:\n"
+            "    os.environ.pop('KIT_ACTIVATE_TUNNEL_ONLY', None)\n"
+        )
+
+    async def switch_to_upgrade(self, by: str = "") -> dict[str, Any]:
+        async with self.lock:
+            if self.machine.state != State.READY or self.upgrade.get("state") != "ready":
+                raise RuntimeError("upgrade_not_ready")
+            new_name = str(self.upgrade.get("session_name") or "")
+            new_gpu = str(self.upgrade.get("allocated_gpu") or "")
+            new_hm = bool(self.upgrade.get("allocated_high_mem"))
+            target_pid = str(self.upgrade.get("target_profile") or self.machine.profile or "")
+            if not new_name or not new_gpu or target_pid not in self.profiles:
+                raise RuntimeError("upgrade_not_ready")
+
+            # Step 0 (Verify-before-destroy): ensure standby VM is still live & responsive before touching active VM
+            try:
+                live_sessions = await self.colab.sessions()
+            except Exception as exc:  # noqa: BLE001
+                raise ColabError(f"failed checking Colab sessions before switch: {exc}") from exc
+            standby_alive = new_name in live_sessions and await self.colab.touch_heartbeat(new_name)
+            if not standby_alive:
+                await self._cancel_upgrade_internal("standby VM lost before manual switch")
+                raise RuntimeError("standby_unreachable")
+
+            if self._upgrade_hold_task and not self._upgrade_hold_task.done():
+                self._upgrade_hold_task.cancel()
+            self._upgrade_hold_task = None
+
+            old_name = self.active_session_name or self.settings.colab_session_name
+            old_gpu = self.active_accelerator
+            old_pid = self.machine.profile or target_pid
+            self.upgrade["state"] = "switching"
+            self.upgrade["phase"] = "switching"
+            self.bus.publish("state", self.status())
+            self._accrue()
+
+            # Step 1: Stop old VM reliably FIRST so old cloudflared disconnects and dual-tunnel split-brain never happens
+            try:
+                await self._stop_session_reliably(old_name)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("stopping old VM %s (%s) failed; aborting switch to prevent dual tunnel: %s", old_name, old_gpu, exc)
+                self.upgrade["state"] = "ready"
+                self.upgrade["phase"] = "ready"
+                self._schedule_upgrade_hold_timer()
+                self.persist()
+                self.bus.publish("state", self.status())
+                raise ColabError(f"关闭旧实例 {old_gpu} 失败，已中止切换以防止隧道冲突: {exc}") from exc
+
+            # Cancel any in-flight on-demand fetch running against the old VM
+            if self._fetch_task and not self._fetch_task.done():
+                self._fetch_task.cancel()
+            self._fetch_task = None
+            self.fetching = []
+            self.fetch_error = ""
+
+            # Step 2: Activate cloudflared tunnel on the pre-warmed standby VM & verify KIT_TUNNEL_ACTIVE marker
+            act_code = self._activate_tunnel_code()
+            fail_detail = ""
+            try:
+                activated = False
+                async for raw_line in self.colab.exec_stream(new_name, act_code, 45):
+                    s_line = str(raw_line or "").strip()
+                    if s_line.startswith("KIT_FAILED"):
+                        fail_detail = s_line[len("KIT_FAILED"):].strip() or "tunnel setup failed"
+                    elif "KIT_TUNNEL_ACTIVE" in s_line:
+                        activated = True
+                if fail_detail or not activated:
+                    raise ColabError(fail_detail or "standby tunnel did not report KIT_TUNNEL_ACTIVE")
+            except Exception as exc:  # noqa: BLE001
+                detail = fail_detail or str(exc)
+                await self._stop_session_quietly(new_name)
+                self.upgrade = self._empty_upgrade()
+                self._upgrade_gpu_profiles = {}
+                self._upgrade_on_demand = []
+                self._force(State.FAILED, f"新实例隧道激活失败: {detail}")
+                raise ColabError(f"新实例 {new_gpu} 隧道激活失败: {detail}") from exc
+
+            # Step 3: Promote standby VM and target profile to primary active session
+            promoted_on_demand = list(self.upgrade.get("on_demand") or self._upgrade_on_demand)
+            self.active_session_name = new_name
+            self.active_accelerator = new_gpu
+            self.active_high_mem = new_hm
+            if target_pid != old_pid:
+                self.machine.profile = target_pid
+                self.workflows = None
+            self.live_consumption_rate = None
+            self.session_cu = self.standby_cu
+            self.standby_cu = 0.0
+            self.on_demand = promoted_on_demand
+            self.machine.session_started = self.upgrade.get("allocated_at") or self.clock()
+            self.machine.extends_used = 0
+            self.machine.extra_session_s = 0.0
+            self.touch()
+            self.upgrade = self._empty_upgrade()
+            self._upgrade_gpu_profiles = {}
+            self.upgrade_history.clear()
+            self._upgrade_on_demand = []
+            self.persist()
+            self.ledger.save()
+
+            # Notify listeners with explicit `vm_switched:` prefix so JobManager interrupts stale jobs & resets caches
+            ev = Event(self.clock(), State.READY, f"vm_switched:{old_gpu}->{new_gpu}:{target_pid}")
+            for fn in list(self.machine.listeners):
+                if fn != self._on_state_event:
+                    fn(ev)
+            self.bus.publish("log", f"switched active GPU from {old_gpu} ({old_name}) to {new_gpu} ({new_name}, profile={target_pid})")
+            self.bus.publish("state", self.status())
+            asyncio.create_task(self.refresh_usage())
+            return self.status()
+
+    def _handle_upgrade_setup_line(self, line: str) -> bool:
+        clean = redact_secrets(line)
+        if clean.startswith("KIT_KEEPALIVE"):
+            return False
+        self.bus.publish("log", f"[upgrade] {clean}")
+        vram_hit = parse_nvidia_smi_vram(clean)
+        if vram_hit:
+            tier, vram_lbl = vram_hit
+            if self.gpu_specs.get(tier) != vram_lbl:
+                self.gpu_specs[tier] = vram_lbl
+                self._save_gpu_specs()
+        parts = clean.split(" ", 3)
+        if clean.startswith("KIT_STAGE ") and len(parts) >= 3:
+            self.upgrade["progress"] = {**self.upgrade.get("progress", {}), "stage": parts[1]}
+            self.bus.publish("state", self.status())
+        elif clean.startswith("KIT_PROGRESS ") and len(parts) >= 3:
+            try:
+                p_obj = json.loads(clean.split(" ", 2)[2])
+                prog = dict(self.upgrade.get("progress") or {})
+                prog[parts[1]] = p_obj
+                if parts[1] == "download":
+                    tot = p_obj.get("core_bytes_total") or p_obj.get("bytes_total") or (p_obj.get("total_gb") or 0) * 1e9
+                    done = p_obj.get("core_bytes_done") if p_obj.get("core_bytes_total") else (p_obj.get("bytes_done") or (p_obj.get("done_gb") or 0) * 1e9)
+                    if tot and tot > 0:
+                        prog["pct"] = min(99, max(1, int(round((done / tot) * 100))))
+                self.upgrade["progress"] = prog
+                self.bus.publish("state", self.status())
+            except ValueError:
+                pass
+        elif clean.startswith("KIT_READY"):
+            return True
+        elif clean.startswith("KIT_FAILED"):
+            raise ColabError(clean[len("KIT_FAILED"):].strip() or "upgrade setup failed")
+        return False
+
+    async def _allocate_upgrade_vm(self, name: str, profile: Profile) -> tuple[str, bool]:
+        retries = max(1, self.settings.colab_alloc_retries)
+        alloc_timeout = self.settings.colab_alloc_timeout_s
+        backoff_base = self.settings.colab_alloc_backoff_s
+        base_cd = max(0.0, self.settings.colab_loop_cooldown_s)
+
+        # Ensure any stale leftover standby session with `name` is cleaned first
+        existing = await self.colab.sessions()
+        if name in existing:
+            try:
+                await self.colab.stop(name)
+            except Exception:  # noqa: BLE001
+                pass
+
+        round_no = 1
+        cursor = 0
+        step_in_round = 0
+        saw_rate_limit = False
+
+        while True:
+            if self.machine.state != State.READY:
+                raise asyncio.CancelledError()
+            cands = [g for g in self._upgrade_candidates if g != (self.active_accelerator or "").upper()]
+            if not cands:
+                raise ColabError("no target upgrade GPUs enabled")
+            if cursor >= len(cands):
+                cursor = 0
+            gpu = cands[cursor]
+            eff_pid = self._effective_upgrade_profile_id(gpu, profile.id)
+            target_prof = self.profiles.get(eff_pid, profile)
+            use_high_mem = bool(target_prof.high_mem and gpu in ("A100", "T4", "CPU"))
+            aborted_gpu = False
+            gpu_rate_limited = False
+            gpu_network_err = False
+
+            for attempt in range(1, retries + 1):
+                if gpu not in self._upgrade_candidates:
+                    aborted_gpu = True
+                    break
+                eff_pid = self._effective_upgrade_profile_id(gpu, profile.id)
+                target_prof = self.profiles.get(eff_pid, profile)
+                use_high_mem = bool(target_prof.high_mem and gpu in ("A100", "T4", "CPU"))
+                self.upgrade.update({
+                    "round": round_no,
+                    "candidates": list(cands),
+                    "gpu_profiles": dict(self._upgrade_gpu_profiles),
+                    "current_gpu": gpu,
+                    "attempt": attempt,
+                    "retries": retries,
+                    "phase": "trying",
+                    "cooldown_until": None,
+                })
+                entry = self._push_upgrade_history(round_no, gpu, f"{attempt}/{retries}", "trying", "trying", profile_id=eff_pid)
+                self.bus.publish("state", self.status())
+                self.bus.publish("log", f"[upgrade] hunting Colab {gpu} VM (round {round_no}, profile={eff_pid}) …")
+                try:
+                    await self._run_upgrade_subtask(
+                        self._colab_new(name, gpu, high_mem=use_high_mem, timeout=alloc_timeout)
+                    )
+                    entry["state"] = "allocated"
+                    entry["detail"] = "allocated"
+                    return gpu, use_high_mem
+                except asyncio.CancelledError:
+                    self._upgrade_ambiguous_alloc = True
+                    if not self._upgrade_subtask_aborted:
+                        raise
+                    self._upgrade_subtask_aborted = False
+                    entry["state"] = "skipped"
+                    entry["detail"] = "skipped"
+                    aborted_gpu = True
+                    try:
+                        after_names = await self.colab.sessions()
+                    except Exception:  # noqa: BLE001
+                        after_names = []
+                    if name in after_names:
+                        detected, detected_hm = await self._detect_session_specs(name)
+                        actual = detected or gpu
+                        if actual in self._upgrade_candidates and actual != (self.active_accelerator or "").upper():
+                            act_pid = self._effective_upgrade_profile_id(actual, profile.id)
+                            act_prof = self.profiles.get(act_pid, profile)
+                            actual_hm = detected_hm or (act_prof.high_mem and actual in ("A100", "T4", "CPU"))
+                            entry["state"] = "allocated"
+                            entry["detail"] = "allocated"
+                            return actual, actual_hm
+                        await self._stop_session_quietly(name)
+                    self.bus.publish("state", self.status())
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    is_to = is_ambiguous_timeout_error(exc)
+                    if is_to:
+                        self._upgrade_ambiguous_alloc = True
+                        try:
+                            after_names = await self.colab.sessions()
+                        except Exception:  # noqa: BLE001
+                            after_names = []
+                        if name in after_names:
+                            detected, detected_hm = await self._detect_session_specs(name)
+                            actual = detected or gpu
+                            actual_hm = detected_hm or use_high_mem
+                            entry["state"] = "allocated"
+                            entry["detail"] = "allocated"
+                            return actual, actual_hm
+                    if not is_retryable_alloc_error(exc):
+                        entry["state"] = "error"
+                        entry["detail"] = "fatal"
+                        self.bus.publish("state", self.status())
+                        raise
+                    if is_rate_limit_alloc_error(exc):
+                        saw_rate_limit = True
+                        gpu_rate_limited = True
+                        entry["state"] = "rate_limited"
+                        entry["detail"] = "rate_limited"
+                    elif is_transient_network_error(exc):
+                        gpu_network_err = True
+                        entry["state"] = "network"
+                        entry["detail"] = "network_reset"
+                    else:
+                        entry["state"] = "timeout" if is_to else "full"
+                        entry["detail"] = "timeout" if is_to else "no_capacity"
+                    self.bus.publish("state", self.status())
+                    if gpu not in self._upgrade_candidates:
+                        aborted_gpu = True
+                        break
+                    if attempt < retries:
+                        r_delay = backoff_base * attempt * random.uniform(0.75, 1.25)
+                        if r_delay > 0:
+                            self.upgrade.update({"phase": "retry_wait", "cooldown_until": self.clock() + r_delay})
+                            self.bus.publish("state", self.status())
+                            try:
+                                await self._run_upgrade_subtask(asyncio.sleep(r_delay))
+                            except asyncio.CancelledError:
+                                if not self._upgrade_subtask_aborted:
+                                    raise
+                                self._upgrade_subtask_aborted = False
+                                if gpu not in self._upgrade_candidates:
+                                    aborted_gpu = True
+                                    break
+
+            cands_after = [g for g in self._upgrade_candidates if g != (self.active_accelerator or "").upper()]
+            next_idx = (cands_after.index(gpu) + 1) if gpu in cands_after else cursor
+            if next_idx < len(cands_after):
+                cursor = next_idx
+                next_gpu = cands_after[cursor]
+                if not aborted_gpu:
+                    raw_step = backoff_base * (2 ** min(step_in_round, 3))
+                    if backoff_base >= 1.0:
+                        raw_step = min(25.0, raw_step)
+                    if gpu_rate_limited:
+                        sw_delay = max(60.0, backoff_base * 12.0) if backoff_base >= 1.0 else backoff_base * 12.0
+                    elif gpu_network_err:
+                        net_floor = 8.0 if backoff_base >= 1.0 else backoff_base * 2.0
+                        sw_delay = max(net_floor, raw_step) * random.uniform(0.9, 1.1)
+                    else:
+                        sw_delay = raw_step * random.uniform(0.9, 1.1)
+                    step_in_round += 1
+                    if sw_delay > 0:
+                        self.upgrade.update({"phase": "switching", "current_gpu": next_gpu, "cooldown_until": self.clock() + sw_delay})
+                        self.bus.publish("state", self.status())
+                        try:
+                            await self._run_upgrade_subtask(asyncio.sleep(sw_delay))
+                        except asyncio.CancelledError:
+                            if not self._upgrade_subtask_aborted:
+                                raise
+                            self._upgrade_subtask_aborted = False
+                continue
+
+            head_gpu = cands_after[0] if cands_after else gpu
+            if len(cands_after) >= 2 and not saw_rate_limit:
+                head_delay = 0.0 if aborted_gpu else (
+                    (backoff_base * random.uniform(0.9, 1.1)) if backoff_base > 0 else (min(0.02, base_cd) if base_cd > 0 else 0.0)
+                )
+                if head_delay > 0:
+                    self.upgrade.update({"phase": "switching", "current_gpu": head_gpu, "cooldown_until": self.clock() + head_delay})
+                    self.bus.publish("state", self.status())
+                    try:
+                        await self._run_upgrade_subtask(asyncio.sleep(head_delay))
+                    except asyncio.CancelledError:
+                        if not self._upgrade_subtask_aborted:
+                            raise
+                        self._upgrade_subtask_aborted = False
+                round_no += 1
+                cursor = 0
+                step_in_round = 0
+                continue
+
+            cooldown = (max(60.0, base_cd * 2.0) if base_cd >= 1.0 else base_cd * 2.0) if saw_rate_limit else (
+                (min(15.0, base_cd) if base_cd >= 1.0 else base_cd) * random.uniform(0.9, 1.1)
+            )
+            saw_rate_limit = False
+            if cooldown > 0:
+                self.upgrade.update({"phase": "cooldown", "current_gpu": "", "cooldown_until": self.clock() + cooldown})
+                self.bus.publish("state", self.status())
+                try:
+                    await self._run_upgrade_subtask(asyncio.sleep(cooldown))
+                except asyncio.CancelledError:
+                    if not self._upgrade_subtask_aborted:
+                        raise
+                    self._upgrade_subtask_aborted = False
+            round_no += 1
+            cursor = 0
+            step_in_round = 0
+
+    async def _run_upgrade_flow(self, standby_name: str, pid: str, hold_min: int) -> None:
+        try:
+            base_profile = self.profiles[pid]
+            alloc_gpu, alloc_hm = await self._allocate_upgrade_vm(standby_name, base_profile)
+            if self.machine.state != State.READY:
+                raise ColabError("primary session stopped during upgrade allocation")
+            target_pid = self._effective_upgrade_profile_id(alloc_gpu, pid)
+            target_profile = self.profiles[target_pid]
+            now = self.clock()
+            self._accrue()
+            self.upgrade.update({
+                "state": "warming",
+                "phase": "warming",
+                "target_profile": target_pid,
+                "current_gpu": alloc_gpu,
+                "allocated_gpu": alloc_gpu,
+                "allocated_high_mem": alloc_hm,
+                "allocated_at": now,
+                "cooldown_until": None,
+                "progress": {"stage": "bootstrap", "pct": 5},
+            })
+            self.persist()
+            self.bus.publish("state", self.status())
+
+            plan_wfs = self.workflows if target_pid == self.machine.profile else None
+            plan = build_plan(target_profile, self.settings, plan_wfs, actual_accelerator=alloc_gpu, defer_tunnel=True)
+            self._upgrade_on_demand = sorted(plan.get("on_demand") or {})
+            self.upgrade["on_demand"] = list(self._upgrade_on_demand)
+            tgz = self._kit_tarball(plan)
+            try:
+                await self.colab.upload(standby_name, tgz, "/content/kit.tgz")
+            finally:
+                Path(tgz).unlink(missing_ok=True)
+            if not await self.colab.wait_for_kernel(standby_name):
+                raise ColabError("standby kernel did not become ready after upload")
+
+            timeout = self.settings.auto_stop.boot_timeout_min * 60
+            got_ready = False
+            async for line in self.colab.exec_stream(standby_name, self._bootstrap_code(), min(timeout, 900)):
+                if self._handle_upgrade_setup_line(line):
+                    got_ready = True
+            if not got_ready:
+                raise ColabError("standby setup ended without KIT_READY")
+            if self.machine.state != State.READY:
+                raise ColabError("primary session stopped during standby pre-warm")
+
+            ready_now = self.clock()
+            eff_hold = int(self.upgrade.get("hold_minutes") or hold_min)
+            self.upgrade.update({
+                "state": "ready",
+                "phase": "ready",
+                "target_profile": target_pid,
+                "ready_at": ready_now,
+                "hold_expires_at": ready_now + eff_hold * 60,
+                "progress": {"stage": "ready", "pct": 100},
+            })
+            self._schedule_upgrade_hold_timer()
+            self.persist()
+            self.bus.publish("state", self.status())
+            self._emit_event("upgrade_ready", {
+                "profile": target_pid,
+                "profile_title": target_profile.title,
+                "accelerator": alloc_gpu,
+                "current_accelerator": self.active_accelerator,
+                "hold_minutes": eff_hold,
+            })
+            asyncio.create_task(self.refresh_usage())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("background upgrade flow failed: %s", exc)
+            self.bus.publish("log", f"[upgrade] error: {exc}")
+            # Accrue any CU consumed by the standby VM before wiping upgrade state
+            if self._accrue():
+                self.ledger.save()
+            # Safely release any half-allocated standby VM so it never leaks CU
+            had_vm = bool(self.upgrade.get("allocated_gpu") or self._upgrade_ambiguous_alloc)
+            if had_vm:
+                self.live_consumption_rate = None
+                await self._stop_session_quietly(standby_name)
+                if self.machine.state == State.READY:
+                    asyncio.create_task(self.refresh_usage())
+            self.upgrade.update({
+                **self._empty_upgrade(),
+                "error": str(exc)[:240],
+            })
+            self._upgrade_gpu_profiles = {}
+            self._upgrade_ambiguous_alloc = False
+            self.standby_cu = 0.0
+            self.persist()
+            self.bus.publish("state", self.status())

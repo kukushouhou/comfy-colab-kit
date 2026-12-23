@@ -2,7 +2,10 @@
 # qwen-research license and are only referenced by URL. Edit-2511/2512 templates are excluded (20 GB weights / superseded).
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: qwen-image
-title: Qwen-Image 2.1（8位量化 INT8 · 默认 Turbo 极速 / 可切标准高画质 · 文生图与改图）
+family: Qwen-Image 2.1
+title: Qwen-Image 2.1
+quant: INT8
+description: 默认 Turbo 极速 / 可切标准高画质 · 文生图与改图
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
