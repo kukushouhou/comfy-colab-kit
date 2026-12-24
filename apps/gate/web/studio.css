@@ -199,14 +199,21 @@ body.app-ready .nav-container {
 }
 .gpu-q-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 0;
   padding: 6px 10px;
   border-radius: 10px;
   border: 1px solid var(--line2);
   background: rgba(127, 127, 127, 0.05);
   transition: border-color 0.15s, opacity 0.15s, background-color 0.15s;
+}
+.gpu-q-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
 }
 .gpu-q-row.enabled {
   border-color: rgba(249, 171, 0, 0.55);
@@ -221,8 +228,9 @@ body.app-ready .nav-container {
   gap: 8px;
   margin: 0;
   cursor: pointer;
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
   font: 500 12.5px var(--mono);
   color: var(--fg);
   text-transform: none;
@@ -248,17 +256,36 @@ body.app-ready .nav-container {
   font: 700 12.5px var(--mono);
   color: var(--fg);
   min-width: 44px;
+  flex-shrink: 0;
 }
 .gpu-q-vram {
   font: 500 11.5px var(--mono);
   color: var(--muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .gpu-q-moves {
   display: flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+.gpu-q-subrow {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px dashed rgba(249, 171, 0, 0.3);
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+.gpu-q-subrow .gpu-prof-chip {
+  width: 100%;
+  max-width: none;
+  height: 26px;
+  padding: 0 8px;
+  justify-content: space-between;
+  flex-shrink: 1;
 }
 .gpu-move-btn {
   width: 26px;
@@ -1716,14 +1743,21 @@ dialog.notify-dialog::backdrop {
 }
 .upg-gpu-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  flex-direction: column;
+  gap: 0;
   padding: 6px 9px;
   border-radius: 9px;
   border: 1px solid var(--line2);
   background: rgba(127, 127, 127, 0.05);
   font-size: 12px;
+}
+.upg-gpu-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
 }
 .upg-gpu-row.enabled {
   border-color: rgba(249, 171, 0, 0.55);
@@ -1735,10 +1769,11 @@ dialog.notify-dialog::backdrop {
   gap: 6px;
   min-width: 0;
   flex: 1;
+  overflow: hidden;
   cursor: pointer;
 }
-.upg-gpu-lbl input { accent-color: var(--y); margin: 0; }
-.upg-gpu-name { font: 700 12px var(--mono); color: var(--fg); }
+.upg-gpu-lbl input { accent-color: var(--y); margin: 0; flex-shrink: 0; }
+.upg-gpu-name { font: 700 12px var(--mono); color: var(--fg); flex-shrink: 0; }
 .upg-gpu-vram { font: 500 11px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .upg-order-btns { display: flex; gap: 3px; flex-shrink: 0; }
 .upg-order-btn {
@@ -1889,10 +1924,18 @@ dialog.notify-dialog::backdrop {
   color: var(--fg);
   font-weight: 600;
 }
+.gpu-prof-chip-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
 .gpu-prof-chip-txt {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 .kit-cascade-menu {
   position: fixed;

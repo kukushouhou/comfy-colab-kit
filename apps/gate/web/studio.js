@@ -603,12 +603,19 @@
     renderCascadeMenu();
   }
 
-  function formatGpuProfileChipHtml(overrideProf, defaultText) {
+  function formatGpuProfileChipHtml(overrideProf, defaultText, baseProf = null) {
     if (!overrideProf) {
       return `<span class="gpu-prof-chip-txt">${esc(defaultText)}</span><span>▾</span>`;
     }
+    const sameFam = Boolean(
+      baseProf &&
+      baseProf.family &&
+      overrideProf.family &&
+      baseProf.family === overrideProf.family
+    );
+    const labelTxt = (sameFam && overrideProf.short_title) ? overrideProf.short_title : overrideProf.title;
     const q = overrideProf.quant ? `<span class="kit-quant-badge">${esc(overrideProf.quant)}</span>` : "";
-    return `<span class="gpu-prof-chip-txt">${esc(overrideProf.title)}</span>${q}<span>▾</span>`;
+    return `<span class="gpu-prof-chip-left"><span class="gpu-prof-chip-txt">${esc(labelTxt)}</span>${q}</span><span>▾</span>`;
   }
 
   async function pushHotHuntUpdate(pid) {
@@ -672,27 +679,34 @@
     box.dataset.structKey = sig;
 
     const defaultLbl = isZh() ? "默认" : "Default";
+    const baseProfObj = findProfileById(pid);
     let orderRank = 0;
     box.innerHTML = queue.map((item, idx) => {
       const meta = catalogMap.get(item.id) || { id: item.id, name: item.id, vram: "" };
       const rank = item.enabled ? (++orderRank) : "—";
       const ovPid = hasServerMap ? (serverHuntMap[item.id] || "") : (st.wakeGpuProfiles[item.id] || "");
       const ovProf = (ovPid && ovPid !== pid) ? findProfileById(ovPid) : null;
+      const chipBtn = `
+        <button type="button" class="gpu-prof-chip ${ovProf ? "custom" : ""}" data-wake-prof-gpu="${esc(item.id)}" title="${esc(ovProf ? `${ovProf.title} ${ovProf.quant || ""}`.trim() : (isZh() ? "点击为该显卡单独指定模型预设" : "Assign model for this GPU"))}">
+          ${formatGpuProfileChipHtml(ovProf, defaultLbl, baseProfObj)}
+        </button>
+      `;
       return `
-        <div class="gpu-q-row ${item.enabled ? "enabled" : "disabled"}" data-gpu="${esc(item.id)}">
-          <label class="gpu-q-lbl">
-            <input type="checkbox" class="gpu-q-chk" data-idx="${idx}" ${item.enabled ? "checked" : ""}>
-            <span class="gpu-q-rank">${rank}</span>
-            <span class="gpu-q-name">${esc(meta.name || item.id)}</span>
-            ${meta.vram ? `<span class="gpu-q-vram">${esc(meta.vram)}</span>` : ""}
-          </label>
-          <div class="gpu-q-moves">
-            <button type="button" class="gpu-prof-chip ${ovProf ? "custom" : ""}" data-wake-prof-gpu="${esc(item.id)}" title="${esc(ovProf ? `${ovProf.title} ${ovProf.quant || ""}`.trim() : (isZh() ? "点击为该显卡单独指定模型预设" : "Assign model for this GPU"))}">
-              ${formatGpuProfileChipHtml(ovProf, defaultLbl)}
-            </button>
-            <button type="button" class="gpu-move-btn" data-dir="-1" data-idx="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="上移">↑</button>
-            <button type="button" class="gpu-move-btn" data-dir="1" data-idx="${idx}" ${idx === queue.length - 1 ? "disabled" : ""} aria-label="下移">↓</button>
+        <div class="gpu-q-row ${item.enabled ? "enabled" : "disabled"} ${ovProf ? "has-custom-prof" : ""}" data-gpu="${esc(item.id)}">
+          <div class="gpu-q-top">
+            <label class="gpu-q-lbl">
+              <input type="checkbox" class="gpu-q-chk" data-idx="${idx}" ${item.enabled ? "checked" : ""}>
+              <span class="gpu-q-rank">${rank}</span>
+              <span class="gpu-q-name">${esc(meta.name || item.id)}</span>
+              ${meta.vram ? `<span class="gpu-q-vram">${esc(meta.vram)}</span>` : ""}
+            </label>
+            <div class="gpu-q-moves">
+              ${ovProf ? "" : chipBtn}
+              <button type="button" class="gpu-move-btn" data-dir="-1" data-idx="${idx}" ${idx === 0 ? "disabled" : ""} aria-label="上移">↑</button>
+              <button type="button" class="gpu-move-btn" data-dir="1" data-idx="${idx}" ${idx === queue.length - 1 ? "disabled" : ""} aria-label="下移">↓</button>
+            </div>
           </div>
+          ${ovProf ? `<div class="gpu-q-subrow">${chipBtn}</div>` : ""}
         </div>
       `;
     }).join("");
@@ -1601,24 +1615,31 @@
     if (uState === "idle") {
       const enabledIds = st.upgQueue.filter((x) => x.enabled).map((x) => x.id);
       const curModelLbl = isZh() ? "当前模型" : "Current";
+      const activeProfObj = findProfileById(activePid);
       const rowsHtml = st.upgQueue.map((item, idx) => {
         const meta = catalogMap.get(item.id) || { id: item.id, vram: "" };
         const ovPid = st.upgGpuProfiles[item.id] || "";
         const ovProf = (ovPid && ovPid !== activePid) ? findProfileById(ovPid) : null;
+        const chipBtn = `
+          <button type="button" class="gpu-prof-chip ${ovProf ? "custom" : ""}" data-upg-prof-gpu="${esc(item.id)}" title="${esc(ovProf ? `${ovProf.title} ${ovProf.quant || ""}`.trim() : (isZh() ? "点击为该显卡单独指定切换后的模型预设" : "Assign model for this GPU"))}">
+            ${formatGpuProfileChipHtml(ovProf, curModelLbl, activeProfObj)}
+          </button>
+        `;
         return `
-          <div class="upg-gpu-row ${item.enabled ? "enabled" : ""}">
-            <label class="upg-gpu-lbl">
-              <input type="checkbox" data-upg-chk="${idx}" ${item.enabled ? "checked" : ""}>
-              <span class="upg-gpu-name">${esc(item.id)}</span>
-              <span class="upg-gpu-vram">${esc(meta.vram || "")}</span>
-            </label>
-            <div class="upg-order-btns" style="align-items:center;gap:5px">
-              <button type="button" class="gpu-prof-chip ${ovProf ? "custom" : ""}" data-upg-prof-gpu="${esc(item.id)}" title="${esc(ovProf ? `${ovProf.title} ${ovProf.quant || ""}`.trim() : (isZh() ? "点击为该显卡单独指定切换后的模型预设" : "Assign model for this GPU"))}">
-                ${formatGpuProfileChipHtml(ovProf, curModelLbl)}
-              </button>
-              <button type="button" class="upg-order-btn" data-upg-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
-              <button type="button" class="upg-order-btn" data-upg-dn="${idx}" ${idx === st.upgQueue.length - 1 ? "disabled" : ""}>↓</button>
+          <div class="upg-gpu-row ${item.enabled ? "enabled" : ""} ${ovProf ? "has-custom-prof" : ""}">
+            <div class="upg-gpu-top">
+              <label class="upg-gpu-lbl">
+                <input type="checkbox" data-upg-chk="${idx}" ${item.enabled ? "checked" : ""}>
+                <span class="upg-gpu-name">${esc(item.id)}</span>
+                <span class="upg-gpu-vram">${esc(meta.vram || "")}</span>
+              </label>
+              <div class="upg-order-btns" style="align-items:center;gap:5px">
+                ${ovProf ? "" : chipBtn}
+                <button type="button" class="upg-order-btn" data-upg-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
+                <button type="button" class="upg-order-btn" data-upg-dn="${idx}" ${idx === st.upgQueue.length - 1 ? "disabled" : ""}>↓</button>
+              </div>
             </div>
+            ${ovProf ? `<div class="gpu-q-subrow">${chipBtn}</div>` : ""}
           </div>
         `;
       }).join("");

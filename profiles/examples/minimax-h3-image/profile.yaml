@@ -285,8 +285,8 @@ variants:
     q3vl-int8: q3vl-bf16
     pe-gptq: pe-27b
 - id: minimax-h3-image-heretic-w4a8
-  title: MiniMax-H3-Image 低审查版
-  short_title: 低审查版
+  title: MiniMax-H3-Image 低审查省显存版
+  short_title: 低审查省显存版
   quant: W4A8
   description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位省显存底模 · 适配 L4 24GB 零爆显存
   accelerator: L4
@@ -295,6 +295,31 @@ variants:
   - G4
   models_map:
     q3vl-int8: te-heretic-int8
+- id: minimax-h3-image-heretic-int8
+  title: MiniMax-H3-Image 低审查高画质版
+  short_title: 低审查高画质版
+  quant: INT8
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + 8位高精度底模 + 27B 扩写 · 推荐 A100 / G4 / H100
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    dit-w4a8: dit-int8
+    q3vl-int8: te-heretic-int8
+    pe-gptq: pe-27b
+- id: minimax-h3-image-heretic-nvfp4
+  title: MiniMax-H3-Image 低审查 G4 极速版
+  short_title: 低审查 G4 极速版
+  quant: NVFP4
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + G4 (96GB) 原生 NVFP4 加速 + 27B 扩写（仅限 G4 运行）
+  accelerator: G4
+  fallback_accelerators: []
+  models_map:
+    dit-w4a8: dit-nvfp4
+    q3vl-int8: te-heretic-int8
+    pe-gptq: pe-27b
 - id: minimax-h3-image-heretic-bf16
   title: MiniMax-H3-Image 低审查满血版
   short_title: 低审查满血版

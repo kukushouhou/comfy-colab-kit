@@ -646,6 +646,21 @@ variants:
     dit-triprism-int8: dit-triprism-w4a8
     video-vae-fp16: video-vae-int8
   model_aliases_by_gpu: {}
+- id: minimax-h3-video-heretic-w4a8
+  title: MiniMax-H3-Video 低审查省显存版
+  short_title: 低审查省显存版
+  quant: W4A8
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位混合量化 TriPRISM + INT8 视频解码 · 适配 L4 24GB
+  accelerator: L4
+  high_mem: false
+  fallback_accelerators:
+  - A100
+  - G4
+  models_map:
+    dit-triprism-int8: dit-triprism-w4a8
+    q3vl-nvfp4: te-heretic-int8
+    video-vae-fp16: video-vae-int8
+  model_aliases_by_gpu: {}
 - id: minimax-h3-video-heretic
   title: MiniMax-H3-Video 低审查版
   short_title: 低审查版
