@@ -2196,6 +2196,88 @@ dialog.notify-dialog::backdrop {
   line-clamp: 2;
   overflow: hidden;
 }
+.sess-prof-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sess-switch-btn {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(249, 171, 0, 0.55);
+  background: rgba(249, 171, 0, 0.12);
+  color: var(--fg);
+  font: 600 11.5px system-ui, -apple-system, sans-serif;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s, border-color 0.14s;
+}
+.sess-switch-btn:hover {
+  background: rgba(249, 171, 0, 0.22);
+  border-color: var(--y);
+}
+.sess-switch-confirm {
+  margin-top: 6px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(249, 171, 0, 0.55);
+  background: rgba(249, 171, 0, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.sess-switch-confirm.danger {
+  border-color: rgba(255, 107, 74, 0.5);
+  background: rgba(255, 107, 74, 0.07);
+}
+.sess-switch-target {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.sess-switch-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  font: 500 11px var(--mono);
+}
+.sess-switch-pill {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line2);
+  background: var(--card);
+  color: var(--fg);
+}
+.sess-switch-pill.good {
+  border-color: rgba(46, 204, 113, 0.45);
+  color: var(--ok);
+}
+.sess-switch-warn {
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  border: 1px solid rgba(249, 171, 0, 0.45);
+  background: rgba(249, 171, 0, 0.13);
+  color: var(--fg);
+}
+.sess-switch-warn.err {
+  border-color: rgba(255, 107, 74, 0.45);
+  background: rgba(255, 107, 74, 0.12);
+  color: var(--bad);
+}
+.sess-switch-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
 .sess-cu-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

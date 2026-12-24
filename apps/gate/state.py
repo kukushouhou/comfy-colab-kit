@@ -43,7 +43,7 @@ TRANSITIONS: dict[State, frozenset[State]] = {
     State.BOOTING: frozenset({State.SMOKE_TESTING, State.READY, State.FAILED, State.STOPPING}),
     State.SMOKE_TESTING: frozenset({State.READY, State.FAILED, State.STOPPING}),
     State.READY: frozenset({State.SWITCHING, State.STOPPING, State.FAILED}),
-    State.SWITCHING: frozenset({State.DOWNLOADING, State.BOOTING, State.READY, State.FAILED, State.STOPPING}),
+    State.SWITCHING: frozenset({State.INSTALLING, State.DOWNLOADING, State.BOOTING, State.READY, State.FAILED, State.STOPPING}),
     State.STOPPING: frozenset({State.SLEEPING, State.FAILED}),
     State.FAILED: frozenset({State.STOPPING, State.ALLOCATING}),
 }

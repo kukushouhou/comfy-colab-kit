@@ -59,6 +59,12 @@
     sessExtBusy: false,
     sessExtMsg: "",
     sessStopConfirm: false,
+    sessSwitchTarget: "",
+    sessSwitchPreview: null,
+    sessSwitchLoading: false,
+    sessSwitchBusy: false,
+    sessSwitchErr: "",
+    _sessSwitchSeq: 0,
     _sessStopTimer: null,
     _sessToastTimer: null,
     activeWorkflowId: "",
@@ -403,6 +409,18 @@
       }
       saveMap("kit.upg_gpu_profiles", st.upgGpuProfiles);
       syncHeaderAndViewport();
+    } else if (ctx.kind === "hot-switch") {
+      const activePid = currentStatus()?.profile || "";
+      if (!chosenPid || chosenPid === activePid) {
+        st.sessSwitchTarget = "";
+        st.sessSwitchPreview = null;
+        st.sessSwitchLoading = false;
+        st.sessSwitchErr = "";
+        const pop = $("sess-popover");
+        if (pop && !pop.hidden && currentStatus()) renderSessionPopoverBody(pop, currentStatus(), true);
+      } else {
+        loadHotSwitchPreview(chosenPid);
+      }
     }
     closeCascadeMenu();
   }
@@ -502,15 +520,17 @@
         </button>`
       : "";
 
-    const headTitle = ctx.gpu
-      ? (isZh() ? `为 ${ctx.gpu} 指定模型预设` : `Model for ${ctx.gpu}`)
-      : (isZh() ? "选择模型家族" : "Select Model Family");
+    const headTitle = ctx.kind === "hot-switch"
+      ? (isZh() ? "原地切换模型预设" : "Switch Model In-Place")
+      : ctx.gpu
+        ? (isZh() ? `为 ${ctx.gpu} 指定模型预设` : `Model for ${ctx.gpu}`)
+        : (isZh() ? "选择模型家族" : "Select Model Family");
 
     l1.innerHTML = `
       <div class="kit-cas-head"><span>${esc(headTitle)}</span></div>
       ${resetHtml}
       ${groups.map((g, idx) => {
-        const hasSelected = g.items.some((p) => p.id === ctx.currentPid) && (ctx.kind === "main" || ctx.hasOverride);
+        const hasSelected = g.items.some((p) => p.id === ctx.currentPid) && (ctx.kind === "main" || ctx.kind === "hot-switch" || ctx.hasOverride);
         const isHovered = !isNarrow && g.name === ctx.activeFamily;
         const badgeHtml = g.items.length > 1
           ? `<span class="kit-cas-fam-cnt">${isZh() ? `${g.items.length} 档` : `${g.items.length}`}</span>`
@@ -1157,6 +1177,62 @@
     }
   }
 
+  async function loadHotSwitchPreview(targetPid) {
+    if (!targetPid) return;
+    const reqSeq = ++st._sessSwitchSeq;
+    st.sessSwitchTarget = targetPid;
+    st.sessSwitchPreview = null;
+    st.sessSwitchLoading = true;
+    st.sessSwitchErr = "";
+    const pop = $("sess-popover");
+    if (pop && !pop.hidden && currentStatus()) renderSessionPopoverBody(pop, currentStatus(), true);
+    try {
+      const data = await gateApi(`/_gate/switch/preview?profile=${encodeURIComponent(targetPid)}`);
+      if (st._sessSwitchSeq !== reqSeq || st.sessSwitchTarget !== targetPid) return;
+      st.sessSwitchPreview = data;
+    } catch (err) {
+      if (st._sessSwitchSeq !== reqSeq || st.sessSwitchTarget !== targetPid) return;
+      st.sessSwitchErr = err.message || String(err);
+    } finally {
+      if (st._sessSwitchSeq === reqSeq && st.sessSwitchTarget === targetPid) {
+        st.sessSwitchLoading = false;
+        const pNow = $("sess-popover");
+        if (pNow && !pNow.hidden && currentStatus()) {
+          renderSessionPopoverBody(pNow, currentStatus(), true);
+          positionSessionPopover();
+        }
+      }
+    }
+  }
+
+  async function executeHotSwitch(targetPid) {
+    if (!targetPid || st.sessSwitchBusy) return;
+    st.sessSwitchBusy = true;
+    st.sessSwitchErr = "";
+    const pop = $("sess-popover");
+    if (pop && !pop.hidden && currentStatus()) renderSessionPopoverBody(pop, currentStatus(), true);
+    try {
+      await gateApi("/_gate/switch", {
+        method: "POST",
+        body: JSON.stringify({ profile: targetPid }),
+      });
+      st.sessSwitchTarget = "";
+      st.sessSwitchPreview = null;
+      st.sessOpen = false;
+      if (pop) pop.hidden = true;
+      const hGpu = $("h-gpu");
+      if (hGpu) {
+        hGpu.classList.remove("open");
+        hGpu.setAttribute("aria-expanded", "false");
+      }
+    } catch (err) {
+      st.sessSwitchErr = err.message || String(err);
+      if (pop && !pop.hidden && currentStatus()) renderSessionPopoverBody(pop, currentStatus(), true);
+    } finally {
+      st.sessSwitchBusy = false;
+    }
+  }
+
   function renderSessionPopoverBody(pop, s, forceRebuild = false) {
     if (!pop || !s) return;
     const nowSec = (Date.now() / 1000) + _serverClockOffset;
@@ -1186,6 +1262,7 @@
     const standbyRate = cu?.standby_per_hour != null ? Number(cu.standby_per_hour) : 0;
     const totalRate = activeRate + standbyRate;
     const canExtendAny = Boolean(s.can_extend_any !== false && (s.you?.owner || !(s.owner_only || []).includes("extend")));
+    const canSwitch = Boolean(s.you?.owner || !(s.owner_only || []).includes("switch"));
     const canStop = s.can_stop !== false;
     const acfg = s.auto_stop || {};
     const busyQueue = Boolean(
@@ -1196,8 +1273,10 @@
 
     const structKey = [
       gpu, vram, Boolean(s.high_mem), prof.id, prof.title, prof.quant,
-      standbyGpu, Boolean(cu), canExtendAny, canStop, st.sessExtBusy,
-      st.sessExtMsg, st.sessStopConfirm, isWarn, busyQueue, isZh() ? "zh" : "en",
+      standbyGpu, Boolean(cu), canExtendAny, canSwitch, canStop, st.sessExtBusy,
+      st.sessExtMsg, st.sessStopConfirm, st.sessSwitchTarget, st.sessSwitchLoading,
+      st.sessSwitchBusy, st.sessSwitchErr, Boolean(st.sessSwitchPreview),
+      isWarn, busyQueue, isZh() ? "zh" : "en",
     ].join("|");
 
     // If user is typing in custom input and structure hasn't changed, update live numbers in-place without losing focus!
@@ -1317,11 +1396,48 @@
           <span>${isZh() ? "当前模型" : "Active Model"}</span>
           ${s.woken_by ? `<span class="sess-prof-by" title="${esc(s.woken_by)}">${esc(isZh() ? `开机账号：${s.woken_by}` : `By: ${s.woken_by}`)}</span>` : ""}
         </div>
-        <div class="sess-prof-name">
-          <span>${esc(prof.title)}</span>
-          ${prof.quant ? `<span class="kit-quant-badge">${esc(prof.quant)}</span>` : ""}
+        <div class="sess-prof-head-row">
+          <div class="sess-prof-name">
+            <span>${esc(prof.title)}</span>
+            ${prof.quant ? `<span class="kit-quant-badge">${esc(prof.quant)}</span>` : ""}
+          </div>
+          ${canSwitch ? `<button type="button" class="sess-switch-btn" id="sess-switch-btn">${isZh() ? "切换预设 ▾" : "Switch ▾"}</button>` : ""}
         </div>
         ${prof.description ? `<div class="sess-prof-desc">${esc(prof.description)}</div>` : ""}
+        ${st.sessSwitchTarget ? (() => {
+          const tgtProf = findProfileById(st.sessSwitchTarget);
+          const pv = st.sessSwitchPreview;
+          const tTitle = pv?.target_title || tgtProf?.title || st.sessSwitchTarget;
+          const tQuant = pv?.target_quant || tgtProf?.quant || "";
+          const hasVramWarn = Boolean(pv && pv.vram_warning);
+          const hasJobWarn = Boolean((pv && pv.active_jobs > 0) || busyQueue);
+          return `
+            <div class="sess-switch-confirm ${hasVramWarn ? "danger" : ""}">
+              <div class="sess-switch-target">
+                <span>${esc(isZh() ? `切换至：${tTitle}` : `Switch to: ${tTitle}`)}</span>
+                ${tQuant ? `<span class="kit-quant-badge">${esc(tQuant)}</span>` : ""}
+              </div>
+              ${st.sessSwitchLoading ? `<div class="sess-prof-desc">${isZh() ? "正在计算共享权重与下载体积…" : "Calculating weight reuse…"}</div>` : (pv ? `
+                <div class="sess-switch-stats">
+                  <span class="sess-switch-pill good">${esc(isZh() ? `保留当前 ${gpu} 显卡` : `Keep ${gpu}`)}</span>
+                  ${pv.shared_gb > 0 ? `<span class="sess-switch-pill good">${esc(isZh() ? `复用共享权重 ${pv.shared_gb} GB` : `Reuse ${pv.shared_gb} GB`)}</span>` : ""}
+                  <span class="sess-switch-pill">${esc(isZh() ? `需补下 ${pv.download_gb} GB` : `Download ${pv.download_gb} GB`)}</span>
+                </div>
+                ${hasVramWarn ? `<div class="sess-switch-warn err">${esc(pv.vram_warning)}</div>` : ""}
+                ${hasJobWarn ? `<div class="sess-switch-warn">${esc(isZh() ? "当前有任务正在运行或排队，切换将中断当前任务并自动清理不再使用的旧模型文件以腾出空间。" : "Active job will be interrupted and unused weights pruned.")}</div>` : ""}
+              ` : "")}
+              ${st.sessSwitchErr ? `<div class="sess-switch-warn err">${esc(st.sessSwitchErr)}</div>` : ""}
+              <div class="sess-switch-acts">
+                <button type="button" class="sess-ext-btn" id="sess-sw-cancel" ${st.sessSwitchBusy ? "disabled" : ""}>${isZh() ? "取消" : "Cancel"}</button>
+                <button type="button" class="sess-ext-apply" id="sess-sw-confirm" ${st.sessSwitchLoading || st.sessSwitchBusy ? "disabled" : ""}>
+                  ${esc(st.sessSwitchBusy
+                    ? (isZh() ? "正在发起切换…" : "Switching…")
+                    : (hasVramWarn ? (isZh() ? "仍要原地切换" : "Switch Anyway") : (isZh() ? "确认原地切换" : "Switch In-Place")))}
+                </button>
+              </div>
+            </div>
+          `;
+        })() : ""}
       </div>
 
       ${cuGridHtml}
@@ -1357,6 +1473,38 @@
       </div>
     `;
 
+    const swBtn = pop.querySelector("#sess-switch-btn");
+    if (swBtn) {
+      swBtn.onclick = (e) => {
+        e.stopPropagation();
+        openCascadeMenu({
+          kind: "hot-switch",
+          gpu: "",
+          anchorEl: swBtn,
+          anchorSelector: "#sess-switch-btn",
+          currentPid: st.sessSwitchTarget || s.profile || "",
+          hasOverride: false,
+        });
+      };
+    }
+    const swCancel = pop.querySelector("#sess-sw-cancel");
+    if (swCancel) {
+      swCancel.onclick = (e) => {
+        e.stopPropagation();
+        st.sessSwitchTarget = "";
+        st.sessSwitchPreview = null;
+        st.sessSwitchLoading = false;
+        st.sessSwitchErr = "";
+        renderSessionPopoverBody(pop, s, true);
+      };
+    }
+    const swConfirm = pop.querySelector("#sess-sw-confirm");
+    if (swConfirm) {
+      swConfirm.onclick = (e) => {
+        e.stopPropagation();
+        executeHotSwitch(st.sessSwitchTarget);
+      };
+    }
     pop.querySelectorAll("[data-sess-ext]").forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
@@ -1423,6 +1571,10 @@
       pop.hidden = true;
       st.sessOpen = false;
       st.sessStopConfirm = false;
+      st.sessSwitchTarget = "";
+      st.sessSwitchPreview = null;
+      st.sessSwitchLoading = false;
+      st.sessSwitchErr = "";
       return;
     }
     updateSessionHeaderPill(hGpu, s);
@@ -4187,9 +4339,17 @@
       if (st.sessOpen) {
         const hGpu = $("h-gpu");
         const sPop = $("sess-popover");
-        if (hGpu && !hGpu.contains(ev.target) && (!sPop || !sPop.contains(ev.target))) {
+        const l1 = $("kit-cascade-l1");
+        const l2 = $("kit-cascade-l2");
+        const inCascade = (l1 && !l1.hidden && l1.contains(ev.target)) || (l2 && !l2.hidden && l2.contains(ev.target));
+        if (!inCascade && hGpu && !hGpu.contains(ev.target) && (!sPop || !sPop.contains(ev.target))) {
           st.sessOpen = false;
           st.sessStopConfirm = false;
+          st._sessSwitchSeq += 1;
+          st.sessSwitchTarget = "";
+          st.sessSwitchPreview = null;
+          st.sessSwitchLoading = false;
+          st.sessSwitchErr = "";
           if (sPop) sPop.hidden = true;
           hGpu.classList.remove("open");
           hGpu.setAttribute("aria-expanded", "false");

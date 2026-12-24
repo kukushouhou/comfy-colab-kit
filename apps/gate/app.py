@@ -49,6 +49,7 @@ from .notify import (
     parse_channel_config,
     send_notification_channel,
 )
+from .plan import estimate_switch_delta
 from .profiles import Profile, load_all
 from .proxy import Proxy
 from .queue import JobManager, extract_prompt_text, is_poisoned_prompt_text
@@ -490,6 +491,28 @@ async def fetch(request: web.Request) -> web.Response:
     return web.json_response({"fetching": wids}, status=202)
 
 
+async def switch_preview_route(request: web.Request) -> web.Response:
+    s = request.app[SESSION]
+    s.reload_profiles()
+    target_id = (request.query.get("profile") or "").strip()
+    if not target_id or target_id not in request.app[PROFILES]:
+        return err(404, "unknown_profile", "unknown profile")
+    target = request.app[PROFILES][target_id]
+    cur = request.app[PROFILES].get(s.machine.profile or "") if s.machine.profile else None
+    delta = estimate_switch_delta(cur, target, accelerator=s.active_accelerator or None)
+    q_counts = request.app[DB_KEY].count_jobs_by_status()
+    active_jobs = int(q_counts.get("running", 0)) + int(q_counts.get("archiving", 0))
+    return web.json_response({
+        "current_profile": s.machine.profile or "",
+        "target_profile": target.id,
+        "target_title": target.title,
+        "target_quant": target.quant,
+        "accelerator": s.active_accelerator or "",
+        "active_jobs": active_jobs,
+        **delta,
+    })
+
+
 async def switch(request: web.Request) -> web.Response:
     ident = _ident(request)
     try:
@@ -498,13 +521,15 @@ async def switch(request: web.Request) -> web.Response:
         return err(e.status, e.code, e.msg)
     body = await _body(request)
     client_ip = get_client_ip(request)
+    s = request.app[SESSION]
+    cold = bool(body.get("cold", False))
     try:
-        res = await request.app[SESSION].switch(str(body.get("profile", "")), by=ident.email, ip=client_ip)
+        res = await s.switch(str(body.get("profile", "")), by=ident.email, ip=client_ip, cold=cold)
     except KeyError:
         return err(404, "unknown_profile", "unknown profile")
     if res.refused:
         return err(409, res.refused, f"switch refused: {res.refused}")
-    mode = "hot_hunt" if request.app[SESSION].machine.state == State.ALLOCATING and not request.app[SESSION].active_accelerator else "cold"
+    mode = res.mode or "cold"
     return web.json_response({"state": res.state, "profile": res.profile, "mode": mode}, status=202)
 
 
@@ -1842,6 +1867,7 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_post("/_gate/upgrade/cancel", upgrade_cancel_route)
     r.add_post("/_gate/upgrade/switch", upgrade_switch_route)
     r.add_post("/_gate/switch", switch)
+    r.add_get("/_gate/switch/preview", switch_preview_route)
     r.add_post("/_gate/fetch", fetch)
     r.add_post("/_gate/stop", stop)
     r.add_post("/_gate/extend", extend)

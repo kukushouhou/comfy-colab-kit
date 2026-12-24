@@ -6,7 +6,8 @@ from .profiles import Profile, hf_to_https
 
 
 def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | None = None,
-               actual_accelerator: str | None = None, *, defer_tunnel: bool = False) -> dict:
+               actual_accelerator: str | None = None, *, defer_tunnel: bool = False,
+               in_place_switch: bool = False) -> dict:
     wf_ids = workflow_ids or [w.id for w in profile.workflows.values() if not w.optional]
     if profile.app_default and profile.app_default not in wf_ids:
         wf_ids = [profile.app_default, *wf_ids]
@@ -71,6 +72,7 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
         "smoke": ({"api_url": hf_to_https(profile.smoke.api_url), "timeout_s": profile.smoke.timeout_s}
                   if (settings.enable_smoke_test and profile.smoke and not defer_tunnel) else None),
         "defer_tunnel": bool(defer_tunnel),
+        "in_place_switch": bool(in_place_switch),
         "model_aliases": {
             f: dest
             for f, mid in effective_aliases.items()
@@ -103,3 +105,54 @@ def build_fetch_plan(profile: Profile, settings: Settings, workflow_ids: list[st
     full["fetch_only"] = True
     full["smoke"] = None
     return full
+
+
+def estimate_switch_delta(
+    cur_profile: Profile | None,
+    target_profile: Profile,
+    accelerator: str | None = None,
+) -> dict:
+    """Estimate shared-weight reuse, incremental download size, and VRAM compatibility for an in-place switch."""
+    accel = (accelerator or "").strip().upper() or None
+    cur_models = (
+        cur_profile.models_for([cur_profile.app_default], accelerator=accel)
+        if (cur_profile and cur_profile.app_default)
+        else []
+    )
+    tgt_models = (
+        target_profile.models_for([target_profile.app_default], accelerator=accel)
+        if target_profile.app_default
+        else []
+    )
+    cur_dests = {m.dest for m in cur_models}
+    shared_gb = 0.0
+    download_gb = 0.0
+    for m in tgt_models:
+        sz = float(m.size_gb or 0.0)
+        if m.dest in cur_dests:
+            shared_gb += sz
+        else:
+            download_gb += sz
+    total_gb = round(shared_gb + download_gb, 2)
+    shared_gb = round(shared_gb, 2)
+    download_gb = round(download_gb, 2)
+
+    vram_warning = ""
+    if accel:
+        supported = {target_profile.accelerator.upper(), *(x.upper() for x in target_profile.fallback_accelerators)}
+        if target_profile.accelerator.upper() == "G4" and not target_profile.fallback_accelerators and accel != "G4":
+            vram_warning = f"当前显卡为 {accel}，该预设依赖 G4 (Blackwell 96 GB) 原生硬件加速，其他显卡无法运行。"
+        elif accel in ("L4", "T4") and (
+            target_profile.high_mem
+            or (target_profile.accelerator.upper() in ("A100", "G4", "H100") and accel not in supported)
+            or total_gb >= 65.0
+        ):
+            vram_label = "24 GB" if accel == "L4" else "16 GB"
+            vram_warning = f"当前显卡为 {accel} ({vram_label})，该预设面向 80 GB 以上大显存实例（A100 / G4 / H100），强行切换可能导致显存不足无法出图。"
+
+    return {
+        "shared_gb": shared_gb,
+        "download_gb": download_gb,
+        "total_gb": total_gb,
+        "vram_warning": vram_warning,
+    }

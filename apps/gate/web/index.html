@@ -1875,7 +1875,7 @@ function render(){
  if(S.you&&S.you.email)updateUserUI(S.you);
  const serverNow = S.server_time ? S.server_time + ((Date.now() - (render.lastSyncTime || Date.now())) / 1000) : (Date.now() / 1000);
  const st=S.state,waking=BOOT.includes(st)||st==="switching",now=serverNow;
- if(st!==lastSt){stageT[st]=now;lastSt=st;window.kitBg&&kitBg.set({amp:waking?1.6:1})}
+ if(st!==lastSt){if(st==="switching"||st==="allocating"){render.maxPct=0;}stageT[st]=now;lastSt=st;window.kitBg&&kitBg.set({amp:waking?1.6:1})}
  const cls=st==="ready"?"ready":st==="failed"?"failed":waking||st==="stopping"?"waking":"";
  $("badge").className="badge "+cls;
  $("btext").textContent={sleeping:t("badge_sleeping"),ready:t("badge_ready"),failed:t("badge_failed"),stopping:t("badge_stopping"),switching:t("badge_switching")}[st]||t("badge_waking");
@@ -1894,7 +1894,7 @@ function render(){
  const isPureHunting=st==="allocating"&&!(S&&S.accelerator);
  const stages = (S && S.enable_smoke_test === false) ? STAGES_KEYS.filter(s => s[0] !== "smoke_testing") : STAGES_KEYS;
  const bootKeys = stages.map(s => s[0]);
- const ol=$("stages");ol.hidden=!waking||isPureHunting;const ci=bootKeys.indexOf(st);const d=dlp(S.progress&&S.progress.download);
+ const ol=$("stages");ol.hidden=!waking||isPureHunting;const ci=st==="switching"?1:bootKeys.indexOf(st);const d=dlp(S.progress&&S.progress.download);
  const durs=(S&&S.stage_durations)||{};
  // steps that run concurrently with the current one (ComfyUI boots while the models download)
  const par=(S&&S.parallel)||{};
@@ -1940,6 +1940,7 @@ function render(){
  if(waking&&!isPureHunting&&ci>=0){
   const BRACKETS={
    allocating:[0,12],
+   switching:[12,24],
    installing:[12,28],
    downloading:[28,88],
    booting:[88,(S&&S.enable_smoke_test===false)?99:97],
@@ -1954,7 +1955,7 @@ function render(){
    frac=Math.min(1,Math.max(0,d.done/d.total));
   }else if(st==="allocating"){
    frac=Math.min(0.95,elapsed/15);
-  }else if(st==="installing"){
+  }else if(st==="switching"||st==="installing"){
    frac=Math.min(0.95,elapsed/35);
   }else if(st==="booting"){
    frac=Math.min(0.95,elapsed/30);

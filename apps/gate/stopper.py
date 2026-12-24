@@ -25,6 +25,7 @@ class Snapshot:
     cu_balance: float | None
     hunting: bool = False
     extra_session_s: float = 0.0
+    boot_started: float | None = None
 
 
 @dataclass(frozen=True)
@@ -61,8 +62,12 @@ def evaluate(cfg: AutoStop, s: Snapshot) -> Decision:
         return Decision(False)
     if s.state == State.FAILED:
         return Decision(True, "failed")
-    boot_like = s.state in (State.ALLOCATING, State.INSTALLING, State.DOWNLOADING, State.BOOTING, State.SMOKE_TESTING)
-    if boot_like and not s.hunting and s.now - (s.session_started or s.state_since) > cfg.boot_timeout_min * 60:
+    boot_like = s.state in (
+        State.ALLOCATING, State.SWITCHING, State.INSTALLING,
+        State.DOWNLOADING, State.BOOTING, State.SMOKE_TESTING,
+    )
+    boot_origin = s.boot_started if s.boot_started is not None else (s.session_started or s.state_since)
+    if boot_like and not s.hunting and s.now - boot_origin > cfg.boot_timeout_min * 60:
         return Decision(True, "boot_timeout")
     t = datetime.fromtimestamp(s.now).time()
     if in_quiet_hours(cfg.quiet_hours, t):

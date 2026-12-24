@@ -83,6 +83,7 @@ class WakeResult:
     state: str
     profile: str | None
     refused: str = ""
+    mode: str = ""
 
 
 class Broadcaster:
@@ -157,6 +158,7 @@ class Session:
         self.active_session_name: str = settings.colab_session_name
         self.active_accelerator: str = ""
         self.active_high_mem: bool = False
+        self.boot_started: float | None = None
         self.session_cu: float = 0.0
         self.standby_cu: float = 0.0
         self.live_consumption_rate: float | None = None
@@ -545,6 +547,7 @@ class Session:
         if st == State.SLEEPING:
             m.session_started = None
             m.extra_session_s = 0.0
+            self.boot_started = None
             self.active_accelerator = ""
             self.active_high_mem = False
             self.session_cu = 0.0
@@ -872,19 +875,93 @@ class Session:
             self.bus.publish("state", self.status())
             return True
 
-    async def switch(self, profile_id: str, by: str = "", ip: str = "") -> WakeResult:
-        """Hot-update target profile if still queued in ALLOCATING; else cold switch (stop, then wake)."""
+    async def switch(self, profile_id: str, by: str = "", ip: str = "", *, cold: bool = False) -> WakeResult:
+        """Hot-update target profile if queued in ALLOCATING; in-place hot switch if READY on an active GPU; else cold switch."""
         self.reload_profiles()
         if profile_id not in self.profiles:
             raise KeyError(profile_id)
         if self.machine.state == State.ALLOCATING and not self.active_accelerator:
             await self.update_hunt(profile_id=profile_id)
-            return WakeResult(False, self.machine.state.value, profile_id)
+            return WakeResult(False, self.machine.state.value, profile_id, mode="hot_hunt")
         async with self.lock:
-            if self.machine.state == State.READY:
-                self.machine.to(State.SWITCHING, f"switch to {profile_id} by {by or ip}")
+            m = self.machine
+            if (
+                m.state in (
+                    State.SWITCHING, State.ALLOCATING, State.INSTALLING,
+                    State.DOWNLOADING, State.BOOTING, State.SMOKE_TESTING, State.STOPPING,
+                )
+                or self.upgrade.get("state") == "switching"
+            ):
+                return WakeResult(False, m.state.value, m.profile, refused="switch_in_progress")
+            if m.state == State.READY:
+                if profile_id == m.profile:
+                    return WakeResult(True, m.state.value, profile_id, mode="noop")
+                if not cold and self.active_accelerator:
+                    if self._fetch_task and not self._fetch_task.done():
+                        self._fetch_task.cancel()
+                    m.profile = profile_id
+                    self.workflows = None
+                    self.progress = {}
+                    self.parallel = {}
+                    self.stage_durations = {}
+                    self.on_demand = []
+                    self.fetching = []
+                    self.fetch_error = ""
+                    self.boot_started = self.clock()
+                    m.to(State.SWITCHING, f"in-place switch to {profile_id} by {by or ip}")
+                    self.persist()
+                    self.bus.publish("log", f"in-place profile switch -> {profile_id} (keeping {self.active_accelerator})")
+                    self._task = asyncio.create_task(self._switch_in_place(profile_id))
+                    return WakeResult(False, m.state.value, profile_id, mode="in_place")
+                m.to(State.SWITCHING, f"switch to {profile_id} by {by or ip}")
                 await self._stop_locked(f"switch to {profile_id}")
-        return await self.wake(profile_id, by=by, ip=ip)
+        res = await self.wake(profile_id, by=by, ip=ip)
+        return WakeResult(res.joined, res.state, res.profile, refused=res.refused, mode="cold")
+
+    async def _switch_in_place(self, profile_id: str) -> None:
+        name = self.active_session_name or self.settings.colab_session_name
+        gpu = self.active_accelerator or self.profiles[profile_id].accelerator
+        try:
+            profile = self.profiles[profile_id]
+            plan = build_plan(
+                profile,
+                self.settings,
+                self.workflows,
+                actual_accelerator=gpu,
+                in_place_switch=True,
+            )
+            self.on_demand, self.fetching, self.fetch_error = sorted(plan.get("on_demand") or {}), [], ""
+            tgz = self._kit_tarball(plan)
+            try:
+                await self.colab.upload(name, tgz, "/content/kit.tgz")
+            finally:
+                Path(tgz).unlink(missing_ok=True)
+            if not await self.colab.wait_for_kernel(name):
+                raise ColabError("kernel did not become ready after upload")
+            timeout = self.settings.auto_stop.boot_timeout_min * 60
+            for attempt in range(1, 4):
+                try:
+                    async for line in self.colab.exec_stream(name, self._bootstrap_code(), min(timeout, 900)):
+                        self.handle_line(line)
+                    break
+                except ColabError as ce:
+                    if self.machine.state not in (State.READY, State.FAILED) and attempt < 3 and not self.progress.get("stage"):
+                        self.bus.publish("log", f"Colab kernel connection reset during switch; retrying ({attempt}/3) in 3s …")
+                        await asyncio.sleep(3)
+                        continue
+                    raise
+            if self.machine.state not in (State.READY, State.FAILED):
+                self.machine.to(State.FAILED, "in-place switch ended without KIT_READY")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.exception("in-place switch failed")
+            self.bus.publish("log", f"switch error: {e}")
+            if self.machine.state not in (State.FAILED, State.STOPPING, State.SLEEPING):
+                self.machine.to(State.FAILED, str(e)[:300])
+        finally:
+            self.persist()
+            self.bus.publish("state", self.status())
 
     async def fetch(self, workflow_ids: list[str]) -> str:
         """Download the models of extra workflows onto the running VM (on demand). Returns '' or a refusal."""
@@ -1042,7 +1119,7 @@ class Session:
             last_activity=self.last_activity, queue_busy=self.queue_busy, open_clients=self.open_clients,
             clients_zero_since=self.clients_zero_since, extends_used=m.extends_used,
             cu_today=self.ledger.today(), cu_month=self.ledger.month(), cu_balance=self.ledger.balance,
-            hunting=is_hunting, extra_session_s=m.extra_session_s)
+            hunting=is_hunting, extra_session_s=m.extra_session_s, boot_started=self.boot_started)
 
     async def tick(self) -> stopper.Decision:
         accrued = self._accrue()
@@ -1156,6 +1233,7 @@ class Session:
         elif clean.startswith("KIT_READY"):
             if self.machine.state != State.READY and self.machine.can(State.READY):
                 self.clients_zero_since = self.clock() if self.open_clients == 0 else None
+                self.boot_started = None
                 self.touch()
                 self.machine.to(State.READY, "ComfyUI ready")
                 prof_obj = self.profiles.get(self.machine.profile or "")
@@ -1576,6 +1654,7 @@ class Session:
             profile = self.profiles[pid]
             now = self.clock()
             self.machine.session_started = now
+            self.boot_started = now
             self._last_accrual = now
             self.active_accelerator = allocated_gpu
             self.active_high_mem = allocated_high_mem

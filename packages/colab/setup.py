@@ -364,6 +364,8 @@ def setup_model_store(plan):
         if rc:
             print("  model store: tmpfs mount failed -> disk", flush=True)
             return None
+    else:
+        sh(f"mount -o remount,size={size_mb}M {root}", check=False, quiet=True)
     os.makedirs(f"{root}/models", exist_ok=True)
     print(f"  model store: RAM tmpfs at {root} ({total / 1e9:.1f} GB models, {size_mb / 1024:.0f} GB tmpfs)", flush=True)
     return root
@@ -1443,6 +1445,18 @@ def _is_comfy_busy() -> bool:
     return False
 
 
+WATCHDOG_PID_FILE = "/content/.kit_watchdog.pid"
+
+
+def _watchdog_running():
+    try:
+        pid = int(open(WATCHDOG_PID_FILE).read().strip())
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
 def spawn_watchdog():
     """Run the gate-loss watchdog in its own process.
 
@@ -1450,11 +1464,17 @@ def spawn_watchdog():
     Jupyter kernel stays free for follow-up execs (the gate's heartbeat and the on-demand fetch
     both need the kernel). A separate process keeps the cost guard alive.
     """
+    if _watchdog_running():
+        return
     env = {**os.environ, "KIT_WATCHDOG_ONLY": "1", "KIT_T0": str(T0)}
     try:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=env,
-                         stdout=open(f"{LOG}/watchdog.log", "w"), stderr=subprocess.STDOUT,
-                         start_new_session=True)
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=env,
+                             stdout=open(f"{LOG}/watchdog.log", "w"), stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        try:
+            open(WATCHDOG_PID_FILE, "w").write(str(p.pid))
+        except OSError:
+            pass
     except Exception as e:  # noqa: BLE001
         print(f"[watchdog] spawn failed: {e!r}", flush=True)
 
@@ -1574,12 +1594,73 @@ def fetch_only():
     print(f"KIT_FETCHED {json.dumps({'workflows': ids})}", flush=True)
 
 
+def _stop_comfyui_for_switch():
+    """Stop the running ComfyUI process in-place while keeping cloudflared tunnel and watchdog alive."""
+    sh("pkill -f 'main.py --listen' || true", check=False, quiet=True)
+    for _ in range(30):
+        if not up():
+            return
+        time.sleep(0.5)
+    sh("pkill -9 -f 'main.py --listen' || true", check=False, quiet=True)
+    for _ in range(10):
+        if not up():
+            return
+        time.sleep(0.5)
+
+
+def _prune_unused_models(keep_dests, extra_roots=None):
+    """Remove cached model weights not needed by the target profile so Colab disk/RAM does not fill up."""
+    keep_norm = {d.lstrip("/") for d in keep_dests}
+    candidates = []
+    for r in (extra_roots or ()):
+        if r and os.path.isdir(r):
+            candidates.append(r)
+    if STORE_ROOT and os.path.isdir(f"{STORE_ROOT}/models"):
+        candidates.append(f"{STORE_ROOT}/models")
+    if os.path.isdir("/mnt/ram/models"):
+        candidates.append("/mnt/ram/models")
+    comfy_models = f"{COMFY}/models"
+    if os.path.isdir(comfy_models):
+        candidates.append(comfy_models)
+    roots = []
+    seen_real = set()
+    for r in candidates:
+        rp = os.path.realpath(r)
+        if rp not in seen_real:
+            seen_real.add(rp)
+            roots.append(r)
+    removed_bytes = 0
+    for root in roots:
+        for dirpath, _, filenames in os.walk(root):
+            for fname in filenames:
+                if fname.startswith("put_") or fname in (".gitkeep", "README.md", ".DS_Store"):
+                    continue
+                fpath = os.path.join(dirpath, fname)
+                rel = os.path.relpath(fpath, root).replace("\\", "/")
+                if rel in keep_norm:
+                    continue
+                try:
+                    if os.path.islink(fpath):
+                        os.unlink(fpath)
+                    else:
+                        sz = os.path.getsize(fpath)
+                        if sz < (1 << 20):
+                            continue
+                        removed_bytes += sz
+                        os.unlink(fpath)
+                except OSError:
+                    pass
+    if removed_bytes > 0:
+        print(f"  pruned {removed_bytes / 1e9:.2f} GB of unused model weights before switch", flush=True)
+
+
 def main():
     os.makedirs(LOG, exist_ok=True)
     if PLAN.get("fetch_only"):
         return fetch_only()
     cfg = PLAN["comfyui"]
-    if up():
+    is_switch = bool(PLAN.get("in_place_switch"))
+    if up() and not is_switch:
         print("ComfyUI already running on this VM; skipping setup.", flush=True)
         print("KIT_READY " + json.dumps({"reused": True}), flush=True)
         return
@@ -1595,12 +1676,24 @@ def main():
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"  # tqdm bars flood the wake-page log
 
     with Stage("bootstrap"):
+        if is_switch:
+            print(f"In-place profile switch -> {PLAN.get('profile')}: stopping current ComfyUI …", flush=True)
+            _stop_comfyui_for_switch()
+            _prune_unused_models({m["dest"] for m in PLAN.get("models") or []})
+            wf_dir = f"{COMFY}/user/default/workflows"
+            if os.path.isdir(wf_dir):
+                for wf_f in os.listdir(wf_dir):
+                    if wf_f.endswith(".json"):
+                        try:
+                            os.unlink(os.path.join(wf_dir, wf_f))
+                        except OSError:
+                            pass
         if not os.path.isdir(f"{COMFY}/.git"):
             if os.path.exists(COMFY):
                 shutil.rmtree(COMFY)
             sh(f"git clone -q {cfg['repo']} {COMFY} && cd {COMFY} && git checkout -q {cfg['commit']}")
         else:
-            sh(f"cd {COMFY} && git checkout -q {cfg['commit']}")
+            sh(f"cd {COMFY} && (git checkout -q {cfg['commit']} || (git fetch -q origin && git checkout -q {cfg['commit']}))")
 
         store = setup_model_store(PLAN)
         if store:
@@ -1622,16 +1715,18 @@ def main():
             if p.wait() != 0:
                 raise RuntimeError("bootstrap step failed")
         dl.sync_links()
-        try:
-            os.unlink("/content/.max_session_s")
-        except FileNotFoundError:
-            pass
-        if PLAN.get("defer_tunnel"):
+        if not is_switch:
             try:
-                os.unlink("/content/.tunnel_enabled")
+                os.unlink("/content/.max_session_s")
             except FileNotFoundError:
                 pass
-        start_tunnel()  # cloudflared retries until :8188 answers, so start it early
+            if PLAN.get("defer_tunnel"):
+                try:
+                    os.unlink("/content/.tunnel_enabled")
+                except FileNotFoundError:
+                    pass
+        if not is_switch or os.system("pgrep -f 'cloudflared tunnel' > /dev/null") != 0:
+            start_tunnel()  # cloudflared retries until :8188 answers, so start it early
         sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", check=False)
         pip_uv.wait()  # uv must be on PATH before the deps stage uses it
 

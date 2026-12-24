@@ -249,3 +249,98 @@ async def test_owner_only_control_mode(tmp_path):
         await c.close()
 
 
+async def test_in_place_hot_switch_keeps_gpu_and_estimates_shared_weights(tmp_path):
+    import asyncio
+    from gate.profiles import load_all
+
+    s = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path),
+        "DEFAULT_PROFILE": "minimax-h3-image-heretic-w4a8",
+        "AGENT_TOKEN_FILE": "",
+    })
+    profs, errs = load_all(s.profiles, ROOT)
+    assert not errs
+    colab = FakeColab()
+    app = build_app(s, colab, profs, run_background=False)
+    c = TestClient(TestServer(app))
+    await c.start_server()
+    try:
+        r = await c.post("/_gate/wake", json={"profile": "minimax-h3-image-heretic-w4a8", "accelerator": "L4"})
+        assert r.status == 202
+        sess = app[SESSION]
+        for _ in range(200):
+            if sess.machine.state == State.READY:
+                break
+            await asyncio.sleep(0.01)
+        assert sess.machine.state == State.READY
+        assert sess.active_accelerator == "L4"
+        orig_started = sess.machine.session_started
+        new_calls_before = [x for x in colab.calls if x.startswith("new:")]
+        stop_calls_before = [x for x in colab.calls if x.startswith("stop:")]
+
+        # 1. Preview shared-weight reuse when switching L4 H3-Image Heretic -> H3-Video Heretic W4A8
+        rp = await c.get("/_gate/switch/preview?profile=minimax-h3-video-heretic-w4a8")
+        assert rp.status == 200
+        pv = await rp.json()
+        assert pv["shared_gb"] == 24.55
+        assert pv["download_gb"] == 14.94
+        assert pv["vram_warning"] == ""
+
+        # 2. Preview VRAM warning when switching L4 -> BF16 80G+ tier
+        rp_warn = await c.get("/_gate/switch/preview?profile=minimax-h3-image-heretic-bf16")
+        assert rp_warn.status == 200
+        pv_warn = await rp_warn.json()
+        assert "L4" in pv_warn["vram_warning"] and "80 GB" in pv_warn["vram_warning"]
+
+        # 3. Preview G4-only NVFP4 warning on L4
+        rp_nv = await c.get("/_gate/switch/preview?profile=minimax-h3-image-heretic-nvfp4")
+        assert rp_nv.status == 200
+        assert "G4" in (await rp_nv.json())["vram_warning"]
+
+        # 4. Execute in-place hot switch -> keeps GPU (zero stop/new calls!)
+        rsw = await c.post("/_gate/switch", json={"profile": "minimax-h3-video-heretic-w4a8"})
+        assert rsw.status == 202
+        sw_body = await rsw.json()
+        assert sw_body["mode"] == "in_place"
+        assert sw_body["profile"] == "minimax-h3-video-heretic-w4a8"
+
+        for _ in range(200):
+            if sess.machine.state == State.READY and sess.machine.profile == "minimax-h3-video-heretic-w4a8":
+                break
+            await asyncio.sleep(0.01)
+        assert sess.machine.state == State.READY
+        assert sess.machine.profile == "minimax-h3-video-heretic-w4a8"
+        assert sess.active_accelerator == "L4"
+        assert sess.machine.session_started == orig_started
+        assert [x for x in colab.calls if x.startswith("new:")] == new_calls_before
+        assert [x for x in colab.calls if x.startswith("stop:")] == stop_calls_before
+
+        # 5. Verify boot_timeout does NOT kill an old session (> boot_timeout_min) during a fresh in-place switch
+        from gate import stopper
+        from gate.config import AutoStop
+        cfg = AutoStop(boot_timeout_min=20, max_session_hours=6.0)
+        d_ok = stopper.evaluate(cfg, stopper.Snapshot(
+            now=4000.0, state=State.INSTALLING, state_since=3990.0,
+            session_started=1000.0, boot_started=3980.0,
+            last_activity=3980.0, queue_busy=False, open_clients=1,
+            clients_zero_since=None, extends_used=0, cu_today=0.0, cu_month=0.0, cu_balance=100.0,
+        ))
+        assert d_ok.stop is False
+        d_timeout = stopper.evaluate(cfg, stopper.Snapshot(
+            now=6000.0, state=State.SWITCHING, state_since=4000.0,
+            session_started=1000.0, boot_started=4000.0,
+            last_activity=5900.0, queue_busy=False, open_clients=1,
+            clients_zero_since=None, extends_used=0, cu_today=0.0, cu_month=0.0, cu_balance=100.0,
+        ))
+        assert d_timeout.stop is True and d_timeout.reason == "boot_timeout"
+
+        # 6. Verify concurrent switch while SWITCHING is rejected with 409 switch_in_progress
+        sess.machine.to(State.SWITCHING, "busy switch")
+        r_dup = await c.post("/_gate/switch", json={"profile": "moss-image"})
+        assert r_dup.status == 409
+        assert (await r_dup.json())["error"] == "switch_in_progress"
+    finally:
+        await c.close()
+
+
