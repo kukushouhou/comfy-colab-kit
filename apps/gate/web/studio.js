@@ -3453,6 +3453,7 @@
       if (fnameEl) fnameEl.textContent = isZh() ? "准备就绪" : "Ready";
       if (metaEl) metaEl.textContent = "";
       if (actsEl) actsEl.innerHTML = "";
+      clearHeroZoomState(heroEl);
       heroEl.innerHTML = `<div class="easy-hero-empty"><span>${isZh() ? "在左侧输入提示词并点击「运行」，生成结果与历史缩略图将显示在这里" : "Enter a prompt and click Run to see outputs here."}</span></div>`;
       return;
     }
@@ -3518,6 +3519,7 @@
           };
         }
       }
+      clearHeroZoomState(heroEl);
       heroEl.innerHTML = `
         <div class="easy-top-progress">
           <div class="overall-fill" style="width:${overallVal}%"></div>
@@ -3587,6 +3589,7 @@
           : "");
       const errDetail = curJob.error_message || (isZh() ? "节点运行异常，请点击右上角「详情」查看记录。" : "Execution failed.");
 
+      clearHeroZoomState(heroEl);
       heroEl.innerHTML = `
         <div class="easy-error-stage">
           <div class="easy-error-card">
@@ -3666,10 +3669,13 @@
 
     if (actsEl) {
       actsEl.innerHTML = `
+        ${!isVid ? `<button type="button" class="arch-btn" id="easy-fs-btn">${isZh() ? "全屏" : "Fullscreen"}</button>` : ""}
         ${!isVid ? `<button type="button" class="arch-btn" id="easy-use-ref-btn">${isZh() ? "用作参考图" : "Use as Ref"}</button>` : ""}
         <button type="button" class="arch-btn" id="easy-open-lb-btn">${isZh() ? "详情" : "Details"}</button>
         <a class="arch-btn primary" href="${esc(assetUrl)}?download=1" download="${esc(out.filename || "output")}">${isZh() ? "下载" : "Download"}</a>
       `;
+      const fsBtn = $("easy-fs-btn");
+      if (fsBtn) fsBtn.onclick = () => openEasyFullscreen(assetUrl, `${out.filename || "output"}${metaEl?.textContent ? ` · ${metaEl.textContent}` : ""}`);
       const refBtn = $("easy-use-ref-btn");
       if (refBtn) refBtn.onclick = () => useCurrentOutputAsReference(out);
       const lbBtn = $("easy-open-lb-btn");
@@ -3698,9 +3704,36 @@
       `
       : "";
 
+    const zoomBarHtml = !isVid
+      ? `
+        <div class="easy-zoom-bar" id="easy-inline-zbar">
+          <button type="button" class="easy-zoom-btn" data-ez="out" title="${isZh() ? "缩小" : "Zoom out"}">−</button>
+          <button type="button" class="easy-zoom-btn" data-ez="fit" id="easy-inline-zpct" title="${isZh() ? "恢复适配" : "Fit"}">${isZh() ? "适配" : "Fit"}</button>
+          <button type="button" class="easy-zoom-btn" data-ez="in" title="${isZh() ? "放大" : "Zoom in"}">+</button>
+          <span class="easy-zoom-sep"></span>
+          <button type="button" class="easy-zoom-btn" data-ez="1to1" title="${isZh() ? "1:1 原图" : "1:1 Original"}">1:1</button>
+          <button type="button" class="easy-zoom-btn" data-ez="fs" title="${isZh() ? "全屏查看" : "Fullscreen"}">${isZh() ? "全屏" : "Full"}</button>
+        </div>
+      `
+      : "";
+
+    const sameZoomAsset = !isVid && heroEl.dataset.zoomAssetUrl === assetUrl;
+    heroEl.classList.toggle("has-zoom-img", !isVid);
+    heroEl.classList.toggle("has-bottom-overlay", Boolean(curJob.warning_message || activeJobs.length > 0));
+    heroEl.dataset.zoomAssetUrl = isVid ? "" : assetUrl;
+    heroEl.dataset.zoomAssetTitle = `${out.filename || "output"}${metaEl?.textContent ? ` · ${metaEl.textContent}` : ""}`;
+
     heroEl.innerHTML = (isVid
       ? `<video src="${esc(assetUrl)}" controls playsinline loop></video>`
-      : `<img src="${esc(assetUrl)}" alt="${esc(out.filename || "")}">`) + warnBanner + liveBanner;
+      : `<img class="easy-zoom-img" src="${esc(assetUrl)}" alt="${esc(out.filename || "")}">`) + zoomBarHtml + warnBanner + liveBanner;
+
+    if (!isVid) {
+      const zCtrl = ensureHeroZoomController(heroEl);
+      if (!sameZoomAsset) zCtrl.reset();
+      else zCtrl.apply();
+    } else {
+      clearHeroZoomState(heroEl);
+    }
 
     const warnReseedBtn = $("easy-warn-reseed-btn");
     if (warnReseedBtn) {
@@ -3745,6 +3778,185 @@
         }
       };
     }
+  }
+
+  // ── Easy Mode Image Zoom, Pan & Fullscreen Viewer ────────────────────────
+  function createPanZoomController(vpEl, getImgEl, getPctEl, onFullscreen) {
+    const z = { scale: 1, tx: 0, ty: 0, dragging: false, sx: 0, sy: 0, stx: 0, sty: 0 };
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    function apply() {
+      const imgEl = getImgEl();
+      if (!imgEl) {
+        vpEl.classList.remove("is-zoomed", "is-dragging");
+        return;
+      }
+      imgEl.style.transform = `translate(${z.tx}px, ${z.ty}px) scale(${z.scale})`;
+      vpEl.classList.toggle("is-zoomed", z.scale > 1.01);
+      vpEl.classList.toggle("is-dragging", z.dragging);
+      const pctEl = getPctEl();
+      if (pctEl) {
+        pctEl.textContent = Math.abs(z.scale - 1) < 0.02
+          ? (isZh() ? "适配" : "Fit")
+          : `${Math.round(z.scale * 100)}%`;
+      }
+    }
+    function reset() {
+      z.scale = 1;
+      z.tx = 0;
+      z.ty = 0;
+      z.dragging = false;
+      apply();
+    }
+    function zoomTo(nextScale, cx, cy) {
+      if (!getImgEl()) return;
+      const clamped = clamp(nextScale, 1, 8);
+      if (clamped <= 1.01) {
+        reset();
+        return;
+      }
+      const rect = vpEl.getBoundingClientRect();
+      const ox = (cx != null ? cx - rect.left : rect.width / 2) - rect.width / 2;
+      const oy = (cy != null ? cy - rect.top : rect.height / 2) - rect.height / 2;
+      const ratio = clamped / z.scale;
+      z.tx = ox - (ox - z.tx) * ratio;
+      z.ty = oy - (oy - z.ty) * ratio;
+      z.scale = clamped;
+      apply();
+    }
+    function zoom1to1() {
+      const imgEl = getImgEl();
+      if (!imgEl) return;
+      const nw = imgEl.naturalWidth || 0;
+      const rect = imgEl.getBoundingClientRect();
+      const dispW = rect.width / z.scale;
+      if (nw > 0 && dispW > 0 && nw > dispW) {
+        zoomTo(Math.min(8, nw / dispW));
+      } else {
+        zoomTo(2);
+      }
+    }
+    vpEl.addEventListener("wheel", (e) => {
+      if (!getImgEl() || e.target.closest(".easy-zoom-bar, .easy-warn-overlay")) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+      zoomTo(z.scale * factor, e.clientX, e.clientY);
+    }, { passive: false });
+    vpEl.addEventListener("dblclick", (e) => {
+      if (!getImgEl() || e.target.closest(".easy-zoom-bar, .easy-warn-overlay, button, a")) return;
+      if (z.scale > 1.05) reset();
+      else zoomTo(2.2, e.clientX, e.clientY);
+    });
+    vpEl.addEventListener("pointerdown", (e) => {
+      if (!getImgEl() || e.button !== 0 || z.scale <= 1.01 || e.target.closest(".easy-zoom-bar, .easy-warn-overlay, button, a")) return;
+      z.dragging = true;
+      z.sx = e.clientX;
+      z.sy = e.clientY;
+      z.stx = z.tx;
+      z.sty = z.ty;
+      try { vpEl.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+      apply();
+    });
+    vpEl.addEventListener("pointermove", (e) => {
+      if (!z.dragging) return;
+      z.tx = z.stx + (e.clientX - z.sx);
+      z.ty = z.sty + (e.clientY - z.sy);
+      apply();
+    });
+    const endDrag = () => {
+      if (!z.dragging) return;
+      z.dragging = false;
+      apply();
+    };
+    vpEl.addEventListener("pointerup", endDrag);
+    vpEl.addEventListener("pointercancel", endDrag);
+    vpEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-ez]");
+      if (!btn) return;
+      e.stopPropagation();
+      const act = btn.dataset.ez;
+      if (act === "in") zoomTo(z.scale * 1.35);
+      else if (act === "out") zoomTo(z.scale / 1.35);
+      else if (act === "fit") reset();
+      else if (act === "1to1") zoom1to1();
+      else if (act === "fs" && typeof onFullscreen === "function") onFullscreen();
+    });
+    return { apply, reset };
+  }
+
+  let _heroZoomCtrl = null;
+  function clearHeroZoomState(heroEl) {
+    if (!heroEl) return;
+    heroEl.classList.remove("has-zoom-img", "has-bottom-overlay", "is-zoomed", "is-dragging");
+    heroEl.dataset.zoomAssetUrl = "";
+    heroEl.dataset.zoomAssetTitle = "";
+    if (_heroZoomCtrl) _heroZoomCtrl.reset();
+  }
+  function ensureHeroZoomController(heroEl) {
+    if (_heroZoomCtrl) return _heroZoomCtrl;
+    _heroZoomCtrl = createPanZoomController(
+      heroEl,
+      () => heroEl.querySelector("img.easy-zoom-img"),
+      () => $("easy-inline-zpct"),
+      () => {
+        if (heroEl.dataset.zoomAssetUrl) {
+          openEasyFullscreen(heroEl.dataset.zoomAssetUrl, heroEl.dataset.zoomAssetTitle || "");
+        }
+      },
+    );
+    return _heroZoomCtrl;
+  }
+
+  let _fsZoomCtrl = null;
+  function ensureEasyFullscreenModal() {
+    let modal = $("easy-fs-modal");
+    if (modal) return modal;
+    modal = document.createElement("div");
+    modal.id = "easy-fs-modal";
+    modal.className = "easy-fs-modal";
+    modal.hidden = true;
+    modal.innerHTML = `
+      <div class="easy-fs-head">
+        <span class="easy-fs-title" id="easy-fs-title"></span>
+        <button type="button" class="easy-fs-close" id="easy-fs-close"></button>
+      </div>
+      <div class="easy-fs-body" id="easy-fs-body">
+        <img id="easy-fs-img" alt="fullscreen preview" />
+        <div class="easy-zoom-bar" id="easy-fs-zbar">
+          <button type="button" class="easy-zoom-btn" data-ez="out">−</button>
+          <button type="button" class="easy-zoom-btn" data-ez="fit" id="easy-fs-zpct"></button>
+          <button type="button" class="easy-zoom-btn" data-ez="in">+</button>
+          <span class="easy-zoom-sep"></span>
+          <button type="button" class="easy-zoom-btn" data-ez="1to1">1:1</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    const closeFn = () => { modal.hidden = true; };
+    $("easy-fs-close").onclick = closeFn;
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !modal.hidden) closeFn();
+    });
+    _fsZoomCtrl = createPanZoomController(
+      $("easy-fs-body"),
+      () => $("easy-fs-img"),
+      () => $("easy-fs-zpct"),
+      null,
+    );
+    return modal;
+  }
+
+  function openEasyFullscreen(url, title) {
+    if (!url) return;
+    closeCascadeMenu();
+    const modal = ensureEasyFullscreenModal();
+    const titleEl = $("easy-fs-title");
+    const closeBtn = $("easy-fs-close");
+    const imgEl = $("easy-fs-img");
+    if (titleEl) titleEl.textContent = title || "";
+    if (closeBtn) closeBtn.textContent = isZh() ? "退出全屏 (Esc)" : "Close (Esc)";
+    if (imgEl) imgEl.src = url;
+    modal.hidden = false;
+    if (_fsZoomCtrl) _fsZoomCtrl.reset();
   }
 
   // ── 10-Provider Notification Settings Modal ──────────────────────────────
