@@ -64,11 +64,28 @@ background. `prefetch: true` on a workflow does the same on every wake.
 | `deband-l37-41` | `loras/moss_image_sft_banding_fix_L37-41_bf16.safetensors` | [MATLOWAI/MOSS-Image-SFT-DeBand](https://huggingface.co/MATLOWAI/MOSS-Image-SFT-DeBand) | apache-2.0 | 1.13 | wake (core) |
 | `deband-l32-36` | `loras/moss_image_sft_banding_fix_L32-36_extra_bf16.safetensors` | [MATLOWAI/MOSS-Image-SFT-DeBand](https://huggingface.co/MATLOWAI/MOSS-Image-SFT-DeBand) | apache-2.0 | 1.13 | wake (core) |
 | `chinoll-edit-patch` | `model_patches/moss_image_edit.safetensors` | [chinoll/Moss-Image-Edit](https://huggingface.co/chinoll/Moss-Image-Edit) | unspecified (link-only, never mirrored) | 0.3 | on demand |
+| `te-w4a8` | `text_encoders/qwen3.5_9b_w4a8_gptq.safetensors` | [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image) | apache-2.0 | 6.84 | shelf — lighter shared encoder |
+| `te-bf16` | `text_encoders/qwen3.5_9b_bf16.safetensors` | [Comfy-Org/MOSS-Image](https://huggingface.co/Comfy-Org/MOSS-Image) | apache-2.0 | 17.98 | shelf — max-fidelity shared encoder |
 
 `wake (core)` models are the default workflow's and the smoke test's; boot waits for them. Everything else is
 downloaded only when a workflow that needs it is fetched (or prefetched). Background downloads pause while a prompt
 is running. Model aliases: `moss_image_sft_int8_convrot` → `sft-bf16`, `qwen3.5_9b_w4a8_gptq` / `qwen3.5_9b_bf16` →
 `te-int8`, `flux2-vae_small` → `vae`, `moss_image_base_int8_convrot` → `base-bf16`, `darask0_moss_sft_4step_dmad_lora` → `akhaliq-4step-v2`.
+
+### Optional shelf
+
+Rows marked `shelf` are declared but never downloaded by a plain wake — default downloads stay exactly as
+above. To swap the shared text-encoder/enhancer precision, add a per-GPU `model_aliases_by_gpu` block in a
+copy of this profile under `profiles/custom/` with **both** filenames re-pointed to the new id (a single
+line leaves the alias chain looping back to `te-int8` and the switch silently no-ops):
+
+```yaml
+model_aliases_by_gpu:
+  L4:
+    qwen3.5_9b_int8_convrot.safetensors: te-w4a8
+    qwen3.5_9b_w4a8_gptq.safetensors: te-w4a8
+    qwen3.5_9b_bf16.safetensors: te-bf16   # if switching to te-bf16 instead
+```
 
 ## ComfyUI settings in this profile
 

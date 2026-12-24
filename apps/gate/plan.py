@@ -71,8 +71,11 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
         "smoke": ({"api_url": hf_to_https(profile.smoke.api_url), "timeout_s": profile.smoke.timeout_s}
                   if (settings.enable_smoke_test and profile.smoke and not defer_tunnel) else None),
         "defer_tunnel": bool(defer_tunnel),
-        "model_aliases": {f: profile.models[mid].dest.rsplit("/", 1)[-1]
-                          for f, mid in effective_aliases.items()},
+        "model_aliases": {
+            f: dest
+            for f, mid in effective_aliases.items()
+            if (dest := profile.models[mid].dest.rsplit("/", 1)[-1]) != f
+        },
         "default_view": settings.default_view,
         "fast_start": settings.fast_start,
         "download_concurrency": settings.download_concurrency,

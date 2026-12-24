@@ -202,3 +202,176 @@ def test_fetch_plan_only_lists_requested_models():
     assert [w["id"] for w in plan["workflows"]] == ["akhaliq-4step"]
     with pytest.raises(ValueError):
         build_fetch_plan(p, s, ["nope"])
+
+
+H3_IMAGE_SHELF = {
+    "dit-nvfp4", "dit-bf16", "q3vl-bf16", "te-heretic-int8", "te-heretic-bf16",
+    "pe-2b", "pe-4b", "pe-9b-int8", "pe-9b-bf16", "pe-27b",
+    "tail-heretic-bf16", "tail-stock-int8", "tail-instruct-bf16", "tail-instruct-int8", "tail-instruct-nvfp4",
+}
+H3_VIDEO_SHELF = {
+    "te-heretic-int8", "te-heretic-bf16", "q3vl-bf16",
+    "dit-fl2va-pruned-fp8", "dit-ref2va-pruned-fp8", "dit-fl2va-pruned-int8", "dit-ref2va-pruned-int8",
+    "dit-fl2va-pruned-bf16", "dit-ref2va-pruned-bf16",
+    "dit-triprism-w4a8", "dit-triprism-h3tiny-w4a8",
+    "lora-fl2v-turbo-8step", "lora-fl2v-turbo-4step-768p", "lora-pika-fl2va", "lora-pika-ref2va",
+    "fun-controlnet-union-2-0-bf16",
+}
+
+
+def test_h3_optional_shelf_declared_and_default_free():
+    img = load_profile(EXAMPLES_DIR / "minimax-h3-image")
+    vid = load_profile(EXAMPLES_DIR / "minimax-h3-video")
+    # key shelf entries with their verified upstream LFS hashes / GiB sizes
+    for mid, sha in {
+        "dit-nvfp4": "62006e3974873e34e6f80f8fffad67e28843afe9d62a2aa93403bbf530797506",
+        "te-heretic-int8": "d84547412144b7c50a6ec77437a889b869d3ace88da77ef1775d3d2a4901c192",
+        "te-heretic-bf16": "bbcd92a732e911cfafd86960e0e26aacc6efe949e02f16a9641f201c62984860",
+        "pe-27b": "296e29695661323009f220a52eef0f58e981400b4c324fc8e8a19f46cdbf0fac",
+        "tail-heretic-bf16": "dac2060bfe1c3a8919878d5a316ca6511e8e6f77db6cd134491ab87b1b39ab83",
+    }.items():
+        m = img.models[mid]
+        assert m.sha256 == sha and m.size_gb and not m.core, mid
+    for mid, sha in {
+        "dit-triprism-w4a8": "ec237d8f0ea5966a31491604b5f581ffc4dcfb9300f0934e5b30299f87fcc011",
+        "dit-ref2va-pruned-bf16": "37c0da793e20ca735272ec2be655f08a2e10f97a3ec8fdfb40f5b39a736ed6fe",
+    }.items():
+        m = vid.models[mid]
+        assert m.sha256 == sha and m.size_gb and not m.core, mid
+    for mid, gb in {"te-heretic-int8": 24.55, "pe-2b": 4.24, "tail-instruct-nvfp4": 5.03}.items():
+        assert img.models[mid].size_gb == gb, mid
+    for mid, gb in {"dit-fl2va-pruned-fp8": 19.52, "dit-triprism-h3tiny-w4a8": 10.12}.items():
+        assert vid.models[mid].size_gb == gb, mid
+    # a plain wake — on any tier — never downloads a shelf entry
+    s = Settings.from_env({"AUTH_DISABLED": "true"})
+    for p, shelf in ((img, H3_IMAGE_SHELF), (vid, H3_VIDEO_SHELF)):
+        for accel in (None, "L4", "A100", "G4", "H100"):
+            plan = build_plan(p, s, actual_accelerator=accel)
+            ids = {m["id"] for m in plan["models"]}
+            assert not ids & shelf, (p.id, accel, ids & shelf)
+            for wf_ids in plan["on_demand"].values():
+                assert not set(wf_ids) & shelf, (p.id, accel)
+        assert p.wake_size_gb() == p.total_size_gb([p.app_default])  # shelf never inflates wake size
+    assert img.wake_size_gb() == 44.9
+    assert vid.wake_size_gb() == 39.63
+    # the proven per-GPU fallback keeps working with the shelf present
+    plan_l4 = build_plan(vid, s, actual_accelerator="L4")
+    assert {"dit-triprism-w6a8", "video-vae-int8"} <= {m["id"] for m in plan_l4["models"]}
+
+
+def test_h3_shelf_alias_switch_activates_per_gpu():
+    import dataclasses
+    s = Settings.from_env({"AUTH_DISABLED": "true"})
+    img = load_profile(EXAMPLES_DIR / "minimax-h3-image")
+    img2 = dataclasses.replace(img, model_aliases_by_gpu={
+        "L4": {
+            "qwen3.5_9b_w4a8_gptq.safetensors": "pe-27b",
+            "qwen3vl_32b_minimax_h3_int8_convrot.safetensors": "te-heretic-int8",
+        },
+    })
+    plan = build_plan(img2, s, actual_accelerator="L4")
+    ids = {m["id"] for m in plan["models"]}
+    assert {"pe-27b", "te-heretic-int8"} <= ids
+    assert "pe-gptq" not in ids and "q3vl-int8" not in ids
+    assert plan["model_aliases"]["qwen3.5_9b_w4a8_gptq.safetensors"] == "qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors"
+    assert plan["model_aliases"]["qwen3vl_32b_minimax_h3_int8_convrot.safetensors"] == "qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors"
+    assert {"pe-27b", "te-heretic-int8"} <= {m["id"] for m in plan["models"] if m["core"]}  # fetched at T0
+    # an unmodified wake on the same profile copy keeps stock defaults
+    assert "pe-27b" not in {m["id"] for m in build_plan(img, s, actual_accelerator="L4")["models"]}
+
+    vid = load_profile(EXAMPLES_DIR / "minimax-h3-video")
+    te_lines = {
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors": "te-heretic-int8",
+        "qwen3vl_32b_minimax_h3_int4_convrot.safetensors": "te-heretic-int8",
+    }
+    vid2 = dataclasses.replace(vid, model_aliases_by_gpu={**vid.model_aliases_by_gpu, "A100": dict(te_lines)})
+    plan_a100 = build_plan(vid2, s, actual_accelerator="A100")
+    ids_a100 = {m["id"] for m in plan_a100["models"]}
+    assert "te-heretic-int8" in ids_a100 and "q3vl-nvfp4" not in ids_a100
+    assert plan_a100["model_aliases"]["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"] == "qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors"
+    assert plan_a100["model_aliases"]["qwen3vl_32b_minimax_h3_int4_convrot.safetensors"] == "qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors"
+    # tiers without the block stay on stock defaults
+    assert "te-heretic-int8" not in {m["id"] for m in build_plan(vid, s, actual_accelerator="A100")["models"]}
+
+
+def test_qwen_and_moss_shelf_declared_and_default_free():
+    s = Settings.from_env({"AUTH_DISABLED": "true"})
+    qw = load_profile(EXAMPLES_DIR / "qwen-image")
+    mo = load_profile(EXAMPLES_DIR / "moss-image")
+    assert qw.models["pe-t2i-w4a8"].size_gb == 6.26 and qw.models["q3vl-8b-bf16"].size_gb == 16.33
+    assert mo.models["te-w4a8"].size_gb == 6.84 and mo.models["te-bf16"].size_gb == 17.98
+    shelf_q = {"pe-t2i-w4a8", "pe-i2i-w4a8", "q3vl-8b-w4a8", "q3vl-8b-bf16"}
+    shelf_m = {"te-w4a8", "te-bf16"}
+    for accel in (None, "L4"):
+        assert not {m["id"] for m in build_plan(qw, s, actual_accelerator=accel)["models"]} & shelf_q
+        assert not {m["id"] for m in build_plan(mo, s, actual_accelerator=accel)["models"]} & shelf_m
+    assert qw.wake_size_gb() == 26.76
+    assert mo.wake_size_gb() == 24.89
+
+
+def test_variants_expand_into_first_class_profiles_and_plans():
+    s = Settings.from_env({"AUTH_DISABLED": "true"})
+    ok, errors = load_all(s.profiles, ROOT)
+    assert not errors
+    expected_variants = {
+        "minimax-h3-image-int8": ("MiniMax-H3-Image", "INT8", 62.01, {"dit-int8", "q3vl-int8", "pe-27b", "h3-vae"}),
+        "minimax-h3-image-nvfp4": ("MiniMax-H3-Image", "NVFP4", 54.15, {"dit-nvfp4", "q3vl-int8", "pe-27b", "h3-vae"}),
+        "minimax-h3-image-bf16": ("MiniMax-H3-Image", "BF16", 102.63, {"dit-bf16", "q3vl-bf16", "pe-27b", "h3-vae"}),
+        "minimax-h3-image-heretic-w4a8": ("MiniMax-H3-Image", "W4A8", 44.17, {"dit-w4a8", "te-heretic-int8", "pe-gptq", "h3-vae"}),
+        "minimax-h3-image-heretic-bf16": ("MiniMax-H3-Image", "BF16", 102.63, {"dit-bf16", "te-heretic-bf16", "pe-27b", "h3-vae"}),
+        "minimax-h3-video-w4a8": ("MiniMax-H3-Video", "W4A8", 29.55, {"dit-triprism-w4a8", "q3vl-nvfp4", "video-vae-int8", "audio-vae"}),
+        "minimax-h3-video-heretic": ("MiniMax-H3-Video", "INT8", 49.57, {"dit-triprism-int8", "te-heretic-int8", "video-vae-fp16", "audio-vae"}),
+        "minimax-h3-video-heretic-bf16": ("MiniMax-H3-Video", "BF16", 72.99, {"dit-triprism-int8", "te-heretic-bf16", "video-vae-fp16", "audio-vae"}),
+        "moss-image-w4a8": ("MOSS-Image", "W4A8", 21.98, {"sft-bf16", "te-w4a8", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
+        "moss-image-bf16-full": ("MOSS-Image", "BF16", 33.12, {"sft-bf16", "te-bf16", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
+        "qwen-image-w4a8": ("Qwen-Image 2.1", "W4A8", 20.08, {"q21-turbo-int8", "q3vl-8b-w4a8", "pe-t2i-w4a8", "q21-vae"}),
+        "qwen-image-bf16": ("Qwen-Image 2.1", "BF16", 33.74, {"q21-turbo-int8", "q3vl-8b-bf16", "pe-t2i", "q21-vae"}),
+    }
+    for vid, (fam, quant, wake_gb, expected_core_ids) in expected_variants.items():
+        assert vid in ok, vid
+        vp = ok[vid]
+        assert vp.family == fam and vp.quant == quant
+        assert vp.wake_size_gb() == wake_gb
+        plan = build_plan(vp, s, actual_accelerator=vp.accelerator)
+        assert {m["id"] for m in plan["models"]} == expected_core_ids, vid
+        assert all(m["core"] for m in plan["models"]), vid
+        # Ensure zero self-alias loops in generated plan across primary and all fallback GPUs
+        for accel in (vp.accelerator, *vp.fallback_accelerators):
+            fplan = build_plan(vp, s, actual_accelerator=accel)
+            for src_fname, dst_fname in fplan["model_aliases"].items():
+                assert src_fname != dst_fname, (vid, accel, src_fname)
+
+    # Verify minimax-h3-video-heretic on L4 fallback cleanly resolves video-vae-int8 (no fp16<->int8 cycle)
+    p_vid_heretic_l4 = build_plan(ok["minimax-h3-video-heretic"], s, actual_accelerator="L4")
+    assert {m["id"] for m in p_vid_heretic_l4["models"]} == {
+        "dit-triprism-w6a8", "te-heretic-int8", "video-vae-int8", "audio-vae",
+    }
+    assert "minimax_h3_video_vae_int8_convrot.safetensors" not in p_vid_heretic_l4["model_aliases"]
+    assert p_vid_heretic_l4["model_aliases"]["minimax_h3_video_vae_fp16.safetensors"] == "minimax_h3_video_vae_int8_convrot.safetensors"
+
+    # Verify alias targets on key variants rewrite upstream workflow loader filenames
+    p_h3_bf16 = build_plan(ok["minimax-h3-image-heretic-bf16"], s, actual_accelerator="G4")
+    assert p_h3_bf16["model_aliases"]["minimax_h3_image_pruned_int8_convrot.safetensors"] == "minimax_h3_image_pruned_bf16.safetensors"
+    assert p_h3_bf16["model_aliases"]["qwen3vl_32b_minimax_h3_int8_convrot.safetensors"] == "qwen3vl_32b_h3_ultra_uncensored_heretic_bf16.safetensors"
+    assert p_h3_bf16["model_aliases"]["qwen3.5_9b_w4a8_gptq.safetensors"] == "qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors"
+
+    # Verify moss-image-w4a8 rewrites all three upstream TE filenames without looping
+    p_moss_w4 = build_plan(ok["moss-image-w4a8"], s, actual_accelerator="L4")
+    assert p_moss_w4["model_aliases"]["qwen3.5_9b_int8_convrot.safetensors"] == "qwen3.5_9b_w4a8_gptq.safetensors"
+    assert p_moss_w4["model_aliases"]["qwen3.5_9b_bf16.safetensors"] == "qwen3.5_9b_w4a8_gptq.safetensors"
+
+    # Verify minimax-h3-video-w4a8 stays on W4A8 on L4 (does not revert to w6a8)
+    p_vid_w4 = build_plan(ok["minimax-h3-video-w4a8"], s, actual_accelerator="L4")
+    assert "dit-triprism-w4a8" in {m["id"] for m in p_vid_w4["models"]}
+    assert "dit-triprism-w6a8" not in {m["id"] for m in p_vid_w4["models"]}
+
+    # Verify invalid variant definitions are rejected by parse_profile
+    d_dup = copy.deepcopy(raw("tiny"))
+    d_dup["variants"] = [{"id": "tiny", "title": "Dup"}]
+    with pytest.raises(ProfileError, match="duplicate profile id"):
+        parse_profile(d_dup, FIXTURES / "tiny")
+
+    d_bad_map = copy.deepcopy(raw("tiny"))
+    d_bad_map["variants"] = [{"id": "tiny-alt", "title": "Alt", "models_map": {"nope": "sd"}}]
+    with pytest.raises(ProfileError, match="unknown base model"):
+        parse_profile(d_bad_map, FIXTURES / "tiny")

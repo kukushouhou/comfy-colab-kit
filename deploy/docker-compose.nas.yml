@@ -3,7 +3,7 @@
 # via gate.file_keyring.FileKeyring, and drops root privileges before serving.
 services:
   comfy-gate:
-    image: ${GATE_IMAGE:-ghcr.io/kukushouhou/comfy-colab-kit:0.7.6}
+    image: ${GATE_IMAGE:-ghcr.io/kukushouhou/comfy-colab-kit:0.7.7}
     container_name: comfy-colab-kit
     restart: unless-stopped
     user: "0:0"

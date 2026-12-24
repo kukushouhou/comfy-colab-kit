@@ -360,7 +360,7 @@
     const vh = window.innerHeight || document.documentElement.clientHeight || 800;
     const r1 = l1.getBoundingClientRect();
     const rRow = rowEl ? rowEl.getBoundingClientRect() : r1;
-    const subW = Math.min(312, vw - 20);
+    const subW = Math.min(436, vw - 20);
     l2.style.width = `${Math.round(subW)}px`;
     let left = r1.right + 6;
     if (left + subW > vw - 10) {
@@ -410,11 +410,12 @@
   function buildCascadeTierButtonHtml(p, isSelected) {
     const wfCount = Array.isArray(p.workflows) ? p.workflows.filter((w) => !w.optional).length : 0;
     const quantHtml = p.quant ? `<span class="kit-quant-badge">${esc(p.quant)}</span>` : "";
+    const tierLabel = p.short_title || p.title || p.id;
     const metaTxt = `${isZh() ? `${wfCount} 个工作流` : `${wfCount} workflows`} · ~${esc(p.size_gb_default)} GB`;
     return `
       <button type="button" class="kit-cas-tier ${isSelected ? "active" : ""}" data-cas-pid="${esc(p.id)}">
         <div class="kit-cas-tier-top">
-          <span class="kit-cas-tier-title"><span>${esc(p.title)}</span>${quantHtml}</span>
+          <span class="kit-cas-tier-title"><span>${esc(tierLabel)}</span>${quantHtml}</span>
           ${isSelected ? `<span style="color:var(--y);font-weight:700;font-size:12px">✓</span>` : ""}
         </div>
         ${p.description ? `<div class="kit-cas-tier-desc">${esc(p.description)}</div>` : ""}
@@ -434,6 +435,7 @@
       </div>
       ${famGroup.items.map((p) => buildCascadeTierButtonHtml(p, p.id === ctx.currentPid)).join("")}
     `;
+    l2.scrollTop = 0;
     l2.hidden = false;
     l2.querySelectorAll("[data-cas-pid]").forEach((btn) => {
       btn.onclick = (e) => {

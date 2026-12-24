@@ -9,7 +9,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: ${GATE_IMAGE:-ghcr.io/kukushouhou/comfy-colab-kit:0.7.6}
+    image: ${GATE_IMAGE:-ghcr.io/kukushouhou/comfy-colab-kit:0.7.7}
     container_name: comfy-gate-local
     restart: unless-stopped
     ports:

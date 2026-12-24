@@ -227,7 +227,8 @@ docker compose -f deploy/docker-compose.yml up -d
 | [`wan-ltx-video`](profiles/examples/wan-ltx-video/) | Wan 2.2 5B TI2V（文生视频 + 首帧图生视频）、Wan 2.1 1.3B 文生视频（后台预取）与 Lightricks LTX-Video 2B（可选） | 核心约 16.9 GB / 约 30.6 GB |
 | [`sd-latest`](profiles/examples/sd-latest/) | Stable Diffusion 3.5：默认 Large fp8，TurboX 8 步，Medium 加速（需授权，可选） | 核心约 15 GB / 约 22 GB |
 | [`qwen-image`](profiles/examples/qwen-image/) | Qwen-Image 2.1：默认 Turbo 文生图，完整文生图，Turbo / 完整编辑 | 核心约 27 GB / 约 43 GB |
-| [`minimax-h3-image`](profiles/examples/minimax-h3-image/) | MiniMax-H3-Image：33.1B DiT W4A8 L4 专属极速默认，Qwen3-VL 32B INT8，6 步原生 4K 文生图与多参考图编辑 | 核心约 44.9 GB / 约 79 GB |
+| [`minimax-h3-image`](profiles/examples/minimax-h3-image/) | MiniMax-H3-Image：33.1B DiT W4A8 L4 专属极速默认，Qwen3-VL 32B INT8，6 步原生 4K 文生图与多参考图编辑；可选货架（仅声明、别名切换）：DiT NVFP4/BF16、原版编码器 BF16、Ultra-Heretic 去审查编码器（int8/bf16）、2B–27B 提示词增强器与 32B 生成尾部 | 核心约 44.9 GB / 约 79 GB |
+| [`minimax-h3-video`](profiles/examples/minimax-h3-video/) | MiniMax-H3-Video（TriPRISM）：6 套工作流——8 步 Ref2V/I2V/T2V 原生双声道音频、`h3-extend`（`ColorTransfer` 防变暗锚点 + RelayVSR/潜空间放大）、`h3-extender-latent`（零 MP4 转码衰减续写）、Fun ControlNet-Union 2.0 V2V；`A100 (80G) → G4 (96G) → L4 (24G)` 自动回退 + 按显卡分辨率（`overrides_by_gpu`）；可选货架（仅声明）：Ultra-Heretic 去审查编码器、官方 FP8/INT8/BF16 DiT、TriPRISM W4A8/42-block Tiny、Pika LoRA | 核心约 39.63 GB（L4 约 32.76 GB）/ 全集约 49.25 GB |
 
 工作流**只用**社区已发布的版本，从作者处下载并记录来源与许可证。格式与透传选项见 [docs/PROFILES.md](docs/PROFILES.md)。
 

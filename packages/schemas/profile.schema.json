@@ -113,7 +113,11 @@
     },
     "title": {
       "type": "string",
-      "description": "Edition or variant display name (e.g. official standard vs community fine-tune)."
+      "description": "Full edition or variant display name used outside the cascading family menu."
+    },
+    "short_title": {
+      "type": "string",
+      "description": "Concise tier label shown inside the Level-2 cascading menu under its family header."
     },
     "quant": {
       "type": "string",
@@ -287,6 +291,9 @@
           "title": {
             "type": "string"
           },
+          "short_title": {
+            "type": "string"
+          },
           "source": {
             "type": "string",
             "description": "source_url: page of the original author (required)."
@@ -439,6 +446,78 @@
         "timeout_s": {
           "type": "integer",
           "minimum": 30
+        }
+      }
+    },
+    "variants": {
+      "type": "array",
+      "description": "First-class precision or edition tiers derived from this profile (expanded into selectable profiles sharing the same family in the UI).",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "family": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "short_title": {
+            "type": "string"
+          },
+          "quant": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "accelerator": {
+            "$ref": "#/$defs/acceleratorTier"
+          },
+          "fallback_accelerators": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/acceleratorTier"
+            }
+          },
+          "high_mem": {
+            "type": "boolean"
+          },
+          "models_map": {
+            "type": "object",
+            "description": "Map of base model id -> replacement model id from this profile's models list.",
+            "additionalProperties": {
+              "$ref": "#/$defs/id"
+            }
+          },
+          "model_aliases_by_gpu": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "L4": {
+                "$ref": "#/$defs/modelAliasMap"
+              },
+              "A100": {
+                "$ref": "#/$defs/modelAliasMap"
+              },
+              "T4": {
+                "$ref": "#/$defs/modelAliasMap"
+              },
+              "H100": {
+                "$ref": "#/$defs/modelAliasMap"
+              },
+              "G4": {
+                "$ref": "#/$defs/modelAliasMap"
+              }
+            }
+          }
         }
       }
     }

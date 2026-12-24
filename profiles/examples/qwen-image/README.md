@@ -43,9 +43,26 @@ Optional workflows are enabled per wake: `POST /_gate/wake {"profile": "qwen-ima
 | `pe-t2i` | `text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors` | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | qwen-research license (see model card; check commercial use) | 9.47 | core |
 | `pe-i2i` | `text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors` | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | qwen-research license (see model card; check commercial use) | 9.47 | |
 | `q21-vae` | `vae/qwen_image_2.1_vae_bf16.safetensors` | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | qwen-research license (see model card; check commercial use) | 0.68 | core |
+| `pe-t2i-w4a8` | `text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i_w4a8.safetensors` | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | qwen-research license (see model card; check commercial use) | 6.26 | shelf — lighter T2I enhancer |
+| `pe-i2i-w4a8` | `text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i_w4a8.safetensors` | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | qwen-research license (see model card; check commercial use) | 6.26 | shelf — lighter I2I enhancer |
+| `q3vl-8b-w4a8` | `text_encoders/qwen3vl_8b_w4a8.safetensors` | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | qwen-research license (see model card; check commercial use) | 5.88 | shelf — smaller main encoder |
+| `q3vl-8b-bf16` | `text_encoders/qwen3vl_8b_bf16.safetensors` | [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | qwen-research license (see model card; check commercial use) | 16.33 | shelf — max-fidelity main encoder |
 
 `core` models are fetched first; with `FAST_START=true` ComfyUI boots as soon as they are in place and the
 rest keeps downloading in the background.
+
+### Optional shelf
+
+Rows marked `shelf` are declared but never downloaded by a plain wake — default downloads stay exactly
+as above. Swap a slot with a per-GPU `model_aliases_by_gpu` block in a copy of this profile under
+`profiles/custom/` (resolved per allocated GPU on the next wake), e.g. the lighter enhancer:
+
+```yaml
+model_aliases_by_gpu:
+  L4:
+    qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors: pe-t2i-w4a8
+    qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors: pe-i2i-w4a8
+```
 
 ## ComfyUI settings in this profile
 

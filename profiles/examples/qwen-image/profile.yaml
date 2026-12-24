@@ -3,7 +3,8 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: qwen-image
 family: Qwen-Image 2.1
-title: Qwen-Image 2.1
+title: Qwen-Image 2.1 标准版
+short_title: 标准版
 quant: INT8
 description: 默认 Turbo 极速 / 可切标准高画质 · 文生图与改图
 accelerator: L4
@@ -65,6 +66,40 @@ models:
   sha256: bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9
   size_gb: 0.68
   core: true
+# ── Optional shelf: declared but never downloaded by a plain wake. Swap the enhancer/TE slot on the
+# next wake by adding a per-GPU block under model_aliases_by_gpu (resolved per allocated GPU), e.g.
+#   model_aliases_by_gpu:
+#     L4:
+#       qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors: pe-t2i-w4a8
+# Keep edited copies under profiles/custom/ so git updates do not overwrite your picks.
+- id: pe-t2i-w4a8
+  dest: text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i_w4a8.safetensors
+  url: hf://Comfy-Org/Qwen-Image-2.1/text_encoders/qwen3.5_9b_qwen_image_2.1_pe_t2i_w4a8.safetensors
+  license: qwen-research license (see model card; check commercial use)
+  sha256: bdc244869e71e91f9e66638dd85872d8906ac26ce24ef9f32fecbc488e6bc708
+  size_gb: 6.26
+  # Lighter W4A8 build of the default T2I prompt enhancer (-3.2 GB wake download when aliased).
+- id: pe-i2i-w4a8
+  dest: text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i_w4a8.safetensors
+  url: hf://Comfy-Org/Qwen-Image-2.1/text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i_w4a8.safetensors
+  license: qwen-research license (see model card; check commercial use)
+  sha256: 3c7c88f786f1bac5baf2c4b314fe28172cc03d93b29dfc8b445e85a655cbabb1
+  size_gb: 6.26
+  # Same for the I2I enhancer (alias the pe_i2i int8 filename to this id).
+- id: q3vl-8b-w4a8
+  dest: text_encoders/qwen3vl_8b_w4a8.safetensors
+  url: hf://Comfy-Org/Qwen-Image-2.1/text_encoders/qwen3vl_8b_w4a8.safetensors
+  license: qwen-research license (see model card; check commercial use)
+  sha256: 7754425e55e7bea2bfde4dde59a4cc236cb44e5ee9c215ea66ef8d47012824eb
+  size_gb: 5.88
+  # Smaller main text encoder (alias qwen3vl_8b_int8_convrot.safetensors to this id).
+- id: q3vl-8b-bf16
+  dest: text_encoders/qwen3vl_8b_bf16.safetensors
+  url: hf://Comfy-Org/Qwen-Image-2.1/text_encoders/qwen3vl_8b_bf16.safetensors
+  license: qwen-research license (see model card; check commercial use)
+  sha256: 68bdc82bc1b66851162ae656225e7e2068166b603db19bd5d5a3b90eb12669a9
+  size_gb: 16.33
+  # Max-fidelity main text encoder (largest; TE offload keeps it usable on L4).
 workflows:
 - id: qwen21-turbo-t2i
   title: 极速文生图（Turbo 蒸馏加速 INT8 · 官方模板）
@@ -199,3 +234,25 @@ workflows:
       - seed
       - "随机种子 (Seed)"
 app_default: qwen21-turbo-t2i
+variants:
+- id: qwen-image-w4a8
+  title: Qwen-Image 2.1 省显存版
+  short_title: 省显存版
+  quant: W4A8
+  description: 4位量化视觉编码器与提示词扩写（启动少下 6.7 GB）· 适合 L4 快速启动
+  accelerator: L4
+  models_map:
+    q3vl-te: q3vl-8b-w4a8
+    pe-t2i: pe-t2i-w4a8
+    pe-i2i: pe-i2i-w4a8
+- id: qwen-image-bf16
+  title: Qwen-Image 2.1 高精编码版
+  short_title: 高精编码版
+  quant: BF16
+  description: 无损 BF16 Qwen3-VL 8B 主编码器 · 更强文字排版与细节理解，推荐 A100 / G4 / L4
+  accelerator: A100
+  fallback_accelerators:
+  - G4
+  - L4
+  models_map:
+    q3vl-te: q3vl-8b-bf16

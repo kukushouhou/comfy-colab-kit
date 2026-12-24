@@ -101,7 +101,7 @@ def save_config(cfg):
             pass
 
 
-CLI_VERSION = "0.7.6"
+CLI_VERSION = "0.7.7"
 DEFAULT_UA = f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 (ckit/{CLI_VERSION})"
 
 
@@ -454,7 +454,7 @@ def do_validate(a):
 
     try:
         from pathlib import Path
-        from gate.profiles import ProfileError, load_profile
+        from gate.profiles import ProfileError, expand_profile_variants, load_profile
         target = Path(a.extra_arg or os.path.join(os.getcwd(), "profiles", "examples"))
         targets = [target] if (target.is_file() or (target / "profile.yaml").is_file()) else sorted(target.iterdir())
         bad = 0
@@ -462,7 +462,9 @@ def do_validate(a):
             f = t / "profile.yaml" if t.is_dir() else t
             try:
                 p = load_profile(f)
-                print(f"ok  {p.id:<16} {len(p.workflows)} workflows, wake download ~{p.wake_size_gb()} GB")
+                for item in expand_profile_variants(p):
+                    tag = f" [{item.quant}]" if item.quant else ""
+                    print(f"ok  {item.id:<30} {len(item.workflows)} workflows, wake download ~{item.wake_size_gb()} GB{tag}")
             except (ProfileError, OSError) as e:
                 bad = 1
                 print(f"ERR {f}: {e}")

@@ -7,6 +7,7 @@ rejected, and URLs may not carry query strings (where tokens tend to hide).
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -126,8 +127,10 @@ class Profile:
     high_mem: bool = False
     model_aliases_by_gpu: dict[str, dict[str, str]] = field(default_factory=dict)
     family: str = ""
+    short_title: str = ""
     quant: str = ""
     description: str = ""
+    variants: tuple["Profile", ...] = ()
 
     def effective_model_aliases(self, accelerator: str | None = None) -> dict[str, str]:
         aliases = dict(self.model_aliases)
@@ -185,6 +188,7 @@ class Profile:
             "id": self.id,
             "family": eff_family,
             "title": self.title,
+            "short_title": self.short_title,
             "quant": self.quant,
             "description": self.description,
             "accelerator": self.accelerator,
@@ -390,6 +394,9 @@ def parse_profile(data: dict, path: Path) -> Profile:
             cleaned[str(fname)] = str(mid)
         gpu_aliases[str(gpu)] = cleaned
     raw_title = str(data.get("title", pid))
+    raw_short_title = data.get("short_title", "")
+    if not isinstance(raw_short_title, str):
+        raise ProfileError(f"{pid}.short_title must be a string")
     raw_family = data.get("family", "")
     if not isinstance(raw_family, str):
         raise ProfileError(f"{pid}.family must be a string")
@@ -399,12 +406,13 @@ def parse_profile(data: dict, path: Path) -> Profile:
     raw_desc = data.get("description", "")
     if not isinstance(raw_desc, str):
         raise ProfileError(f"{pid}.description must be a string")
-    return Profile(
+    base_profile = Profile(
         model_aliases={str(k): str(v) for k, v in aliases.items()},
         fallback_accelerators=tuple(raw_fallbacks),
         high_mem=raw_high_mem,
         model_aliases_by_gpu=gpu_aliases,
         family=raw_family.strip(),
+        short_title=raw_short_title.strip(),
         quant=raw_quant.strip(),
         description=raw_desc.strip(),
         id=pid, title=raw_title, path=path,
@@ -416,6 +424,145 @@ def parse_profile(data: dict, path: Path) -> Profile:
         models=models, custom_nodes=nodes, workflows=workflows,
         app_default=app_default, smoke=smoke, raw=data,
     )
+    raw_variants = data.get("variants") or []
+    if not isinstance(raw_variants, list):
+        raise ProfileError(f"{pid}.variants must be a list")
+    seen_ids = {pid}
+    parsed_variants: list[Profile] = []
+    for idx, vraw in enumerate(raw_variants):
+        vctx = f"{pid}.variants[{idx}]"
+        if not isinstance(vraw, dict):
+            raise ProfileError(f"{vctx} must be a mapping")
+        vid = _req(vraw, "id", vctx)
+        if not ID_RE.match(vid):
+            raise ProfileError(f"{vctx}: invalid variant id {vid!r}")
+        if vid in seen_ids:
+            raise ProfileError(f"{vctx}: duplicate profile id {vid!r}")
+        seen_ids.add(vid)
+        vtitle = str(_req(vraw, "title", vctx))
+        vshort_raw = vraw.get("short_title", "")
+        if not isinstance(vshort_raw, str):
+            raise ProfileError(f"{vctx}.short_title must be a string")
+        vfamily_raw = vraw.get("family", base_profile.family)
+        if not isinstance(vfamily_raw, str):
+            raise ProfileError(f"{vctx}.family must be a string")
+        vquant_raw = vraw.get("quant", base_profile.quant)
+        if not isinstance(vquant_raw, str):
+            raise ProfileError(f"{vctx}.quant must be a string")
+        vdesc_raw = vraw.get("description", base_profile.description)
+        if not isinstance(vdesc_raw, str):
+            raise ProfileError(f"{vctx}.description must be a string")
+        vfamily = vfamily_raw.strip()
+        vquant = vquant_raw.strip()
+        vdesc = vdesc_raw.strip()
+        vaccel = str(vraw.get("accelerator", base_profile.accelerator))
+        if vaccel not in VALID_ACCELERATORS:
+            raise ProfileError(f"{vctx}.accelerator must be one of {list(VALID_ACCELERATORS)}, got {vaccel!r}")
+        if "fallback_accelerators" in vraw:
+            vfb_raw = vraw.get("fallback_accelerators") or []
+            if not isinstance(vfb_raw, list) or not all(isinstance(x, str) and x in VALID_ACCELERATORS for x in vfb_raw):
+                raise ProfileError(f"{vctx}.fallback_accelerators must be a list of {list(VALID_ACCELERATORS)}")
+            vfb = tuple(vfb_raw)
+        else:
+            vfb = base_profile.fallback_accelerators
+        if "high_mem" in vraw:
+            vhigh = vraw.get("high_mem")
+            if not isinstance(vhigh, bool):
+                raise ProfileError(f"{vctx}.high_mem must be a boolean")
+        else:
+            vhigh = base_profile.high_mem
+        mmap_raw = vraw.get("models_map") or {}
+        if not isinstance(mmap_raw, dict):
+            raise ProfileError(f"{vctx}.models_map must map base model id -> replacement model id")
+        mmap: dict[str, str] = {}
+        for old_mid, new_mid in mmap_raw.items():
+            old_s, new_s = str(old_mid), str(new_mid)
+            if old_s not in models:
+                raise ProfileError(f"{vctx}.models_map: unknown base model '{old_s}'")
+            if new_s not in models:
+                raise ProfileError(f"{vctx}.models_map: unknown replacement model '{new_s}'")
+            mmap[old_s] = new_s
+
+        def _remap_tuple(mids: tuple[str, ...]) -> tuple[str, ...]:
+            out_m: list[str] = []
+            for m_id in mids:
+                mapped = mmap.get(m_id, m_id)
+                if mapped not in out_m:
+                    out_m.append(mapped)
+            return tuple(out_m)
+
+        vworkflows = {
+            wid: dataclasses.replace(wf, models=_remap_tuple(wf.models))
+            for wid, wf in workflows.items()
+        }
+        vsmoke = (
+            dataclasses.replace(smoke, models=_remap_tuple(smoke.models))
+            if smoke is not None else None
+        )
+        # Build variant model_aliases: remap existing aliases + alias replaced base filenames -> new models
+        valiases: dict[str, str] = {}
+        for fname, mid in base_profile.model_aliases.items():
+            target_mid = mmap.get(mid, mid)
+            if fname != models[target_mid].dest.rsplit("/", 1)[-1]:
+                valiases[fname] = target_mid
+        for old_mid, new_mid in mmap.items():
+            old_fname = models[old_mid].dest.rsplit("/", 1)[-1]
+            new_fname = models[new_mid].dest.rsplit("/", 1)[-1]
+            if old_fname != new_fname:
+                valiases[old_fname] = new_mid
+        # Variant model_aliases_by_gpu: explicit override (including {}) replaces base; omitted remaps base
+        if "model_aliases_by_gpu" in vraw:
+            raw_vgpu = vraw.get("model_aliases_by_gpu") or {}
+            if not isinstance(raw_vgpu, dict):
+                raise ProfileError(f"{vctx}.model_aliases_by_gpu must map GPU tier to filename->model id")
+            vgpu_aliases: dict[str, dict[str, str]] = {}
+            for gpu, amap in raw_vgpu.items():
+                if gpu not in VALID_ACCELERATORS:
+                    raise ProfileError(f"{vctx}.model_aliases_by_gpu: unknown accelerator {gpu!r}")
+                if not isinstance(amap, dict):
+                    raise ProfileError(f"{vctx}.model_aliases_by_gpu.{gpu} must map a filename to a model id")
+                cleaned_v: dict[str, str] = {}
+                for fname, mid in amap.items():
+                    if str(mid) not in models:
+                        raise ProfileError(f"{vctx}.model_aliases_by_gpu.{gpu}: unknown model '{mid}' for '{fname}'")
+                    cleaned_v[str(fname)] = str(mid)
+                vgpu_aliases[str(gpu)] = cleaned_v
+        else:
+            vgpu_aliases = {}
+            for gpu, amap in base_profile.model_aliases_by_gpu.items():
+                remapped_g: dict[str, str] = {}
+                for fname, mid in amap.items():
+                    target_mid = mmap.get(mid, mid)
+                    if fname in valiases or fname != models[target_mid].dest.rsplit("/", 1)[-1]:
+                        remapped_g[fname] = target_mid
+                if remapped_g:
+                    vgpu_aliases[gpu] = remapped_g
+
+        parsed_variants.append(dataclasses.replace(
+            base_profile,
+            id=vid,
+            family=vfamily,
+            title=vtitle,
+            short_title=vshort_raw.strip(),
+            quant=vquant,
+            description=vdesc,
+            accelerator=vaccel,
+            fallback_accelerators=vfb,
+            high_mem=vhigh,
+            workflows=vworkflows,
+            smoke=vsmoke,
+            model_aliases=valiases,
+            model_aliases_by_gpu=vgpu_aliases,
+            variants=(),
+        ))
+    if parsed_variants:
+        return dataclasses.replace(base_profile, variants=tuple(parsed_variants))
+    return base_profile
+
+
+def expand_profile_variants(profile: Profile) -> list[Profile]:
+    """Return [profile, *profile.variants] as flat selectable Profile instances."""
+    return [profile, *profile.variants]
 
 
 def load_profile(ref: str | Path, root: Path | None = None) -> Profile:
@@ -430,7 +577,7 @@ def load_profile(ref: str | Path, root: Path | None = None) -> Profile:
             f = alt_f
     if not f.is_file():
         raise ProfileError(f"profile not found: {f}")
-    return parse_profile(yaml.safe_load(f.read_text()), f.parent)
+    return parse_profile(yaml.safe_load(f.read_text(encoding="utf-8")), f.parent)
 
 
 def load_all(refs: list[str] | tuple[str, ...], root: Path) -> tuple[dict[str, Profile], dict[str, str]]:
@@ -439,7 +586,8 @@ def load_all(refs: list[str] | tuple[str, ...], root: Path) -> tuple[dict[str, P
     for r in refs:
         try:
             prof = load_profile(r, root)
-            ok[prof.id] = prof
+            for item in expand_profile_variants(prof):
+                ok[item.id] = item
         except (ProfileError, yaml.YAMLError) as e:
             errors[r] = str(e)
     return ok, errors

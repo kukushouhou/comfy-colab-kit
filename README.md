@@ -155,7 +155,7 @@ sed -i '' 's/PUBLIC_HOST=comfy.example.com/PUBLIC_HOST=localhost:8080/' .env
 
 # 1. One-time Google Colab login & directories setup
 mkdir -p data secrets && chmod 777 data
-docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.6 colab sessions
+docker run --rm -it -v $(pwd)/data:/data -e HOME=/data/home ghcr.io/kukushouhou/comfy-colab-kit:0.7.7 colab sessions
 
 # 2. Start the gateway locally
 docker compose -f deploy/docker-compose.local.yml up -d
@@ -182,7 +182,7 @@ docker compose -f deploy/docker-compose.yml up -d
 # add deploy/Caddyfile.snippet to Caddy, reload, open https://$PUBLIC_HOST
 ```
 
-Pre-built multi-arch (`linux/amd64`, `linux/arm64`) container images are published on GHCR (`docker pull ghcr.io/kukushouhou/comfy-colab-kit:0.7.6`), and the operator CLI / MCP client can be installed standalone via `uv tool install git+https://github.com/kukushouhou/comfy-colab-kit.git` (or from the `.whl` attached to [GitHub Releases](https://github.com/kukushouhou/comfy-colab-kit/releases)).
+Pre-built multi-arch (`linux/amd64`, `linux/arm64`) container images are published on GHCR (`docker pull ghcr.io/kukushouhou/comfy-colab-kit:0.7.7`), and the operator CLI / MCP client can be installed standalone via `uv tool install git+https://github.com/kukushouhou/comfy-colab-kit.git` (or from the `.whl` attached to [GitHub Releases](https://github.com/kukushouhou/comfy-colab-kit/releases)).
 
 Full walkthroughs: [docs/DEPLOY_LOCAL.md](docs/DEPLOY_LOCAL.md) (local standalone), [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md) (VPS), [docs/ACCESS.md](docs/ACCESS.md) (browser, guest link, LAN & agent access), [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md), and [docs/AGENT.md](docs/AGENT.md) (comprehensive credential guide).
 
@@ -228,8 +228,8 @@ Autonomous coding agents (Claude Code, Cursor, OpenClaw, Codex, LangGraph) can w
 | [`wan-ltx-video`](profiles/examples/wan-ltx-video/) | Wan 2.2 5B TI2V (Text/Image-to-Video), Wan 2.1 1.3B T2V (`prefetch: true`), and Lightricks LTX-Video 2B T2V/I2V (optional) | ~16.9 GB core / ~30.6 GB |
 | [`sd-latest`](profiles/examples/sd-latest/) | Stable Diffusion 3.5: Large fp8 default, TurboX 8-step, Medium turbo (gated, optional) | ~15 GB core / ~22 GB |
 | [`qwen-image`](profiles/examples/qwen-image/) | Qwen-Image 2.1: Turbo T2I default, full T2I, Turbo / full Edit | ~27 GB core / ~43 GB |
-| [`minimax-h3-image`](profiles/examples/minimax-h3-image/) | MiniMax-H3-Image: 33.1B DiT W4A8 fast L4 default, Qwen3-VL 32B INT8, 6-step native 4K T2I & Multi-Ref Edit | ~44.9 GB core / ~79 GB |
-| [`minimax-h3-video`](profiles/examples/minimax-h3-video/) | MiniMax-H3-Video (TriPRISM): 6 workflows — 8-step Ref2V/I2V/T2V w/ native stereo audio, `h3-extend` (`ColorTransfer` anchor + RelayVSR/Latent upscaler), `h3-extender-latent` (zero-MP4 latent chaining), Fun ControlNet-Union 2.0 V2V; `A100 (80G) → G4 (96G) → L4 (24G)` auto-fallback + per-GPU `megapixels` (`overrides_by_gpu`) | ~39.63 GB core (~32.76 GB L4) / ~49.25 GB full |
+| [`minimax-h3-image`](profiles/examples/minimax-h3-image/) | MiniMax-H3-Image: 33.1B DiT W4A8 fast L4 default, Qwen3-VL 32B INT8, 6-step native 4K T2I & Multi-Ref Edit; optional shelf: Heretic uncensored encoder (int8/bf16), encoder BF16, DiT NVFP4/BF16, 2B–27B enhancer builds + 32B generation tails (declared-only, alias-switchable) | ~44.9 GB core / ~79 GB |
+| [`minimax-h3-video`](profiles/examples/minimax-h3-video/) | MiniMax-H3-Video (TriPRISM): 6 workflows — 8-step Ref2V/I2V/T2V w/ native stereo audio, `h3-extend` (`ColorTransfer` anchor + RelayVSR/Latent upscaler), `h3-extender-latent` (zero-MP4 latent chaining), Fun ControlNet-Union 2.0 V2V; `A100 (80G) → G4 (96G) → L4 (24G)` auto-fallback + per-GPU `megapixels` (`overrides_by_gpu`); optional shelf: Heretic uncensored TE, official FP8/INT8/BF16 DiTs, TriPRISM W4A8/Tiny, Pika LoRAs (declared-only) | ~39.63 GB core (~32.76 GB L4) / ~49.25 GB full |
 
 Workflows are **only** community-published ones, fetched from the author with source and license recorded.
 Format and passthrough options: [docs/PROFILES.md](docs/PROFILES.md).

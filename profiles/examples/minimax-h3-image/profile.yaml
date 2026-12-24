@@ -5,7 +5,8 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: minimax-h3-image
 family: MiniMax-H3-Image
-title: MiniMax-H3-Image
+title: MiniMax-H3-Image 省显存版
+short_title: 省显存版
 quant: W4A8
 description: 4位量化省显存 · 视觉理解 Qwen3-VL 32B · 文生图与多图编辑
 accelerator: L4
@@ -69,6 +70,118 @@ models:
   sha256: d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af
   size_gb: 1.09
   core: true
+# ── Optional shelf: declared but never downloaded by a plain wake. Swap any slot on the next wake by
+# adding a per-GPU block under model_aliases_by_gpu (aliases resolve against the allocated GPU at plan
+# time), e.g.
+#   model_aliases_by_gpu:
+#     L4:
+#       qwen3vl_32b_minimax_h3_int8_convrot.safetensors: te-heretic-int8   # encoder → Heretic (uncensored)
+#       qwen3.5_9b_w4a8_gptq.safetensors: pe-27b                           # enhancer → official 27B PE
+# Keep edited copies under profiles/custom/ so git updates do not overwrite your picks.
+- id: dit-nvfp4
+  dest: diffusion_models/minimax_h3_image_pruned_nvfp4.safetensors
+  url: hf://Comfy-Org/MiniMax-H3-Image/diffusion_models/minimax_h3_image_pruned_nvfp4.safetensors
+  license: minimax-h3-image-community-license-agreement
+  sha256: 62006e3974873e34e6f80f8fffad67e28843afe9d62a2aa93403bbf530797506
+  size_gb: 11.68
+  # NVFP4 DiT needs a Blackwell GPU (Colab G4 / RTX PRO 6000); the NVFP4 *text encoder* below does not.
+- id: dit-bf16
+  dest: diffusion_models/minimax_h3_image_pruned_bf16.safetensors
+  url: hf://Comfy-Org/MiniMax-H3-Image/diffusion_models/minimax_h3_image_pruned_bf16.safetensors
+  license: minimax-h3-image-community-license-agreement
+  sha256: a767f5325db019588b3491a93d80288d336c826a7aeb87bec67675e554367222
+  size_gb: 37.47
+  # Fits A100 80G / G4 96G / H100 80G only; unquantized pruned backbone (max fidelity, slowest).
+- id: q3vl-bf16
+  dest: text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors
+  url: hf://Comfy-Org/MiniMax-H3/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors
+  license: minimax-h3-community-license-agreement
+  sha256: 600d567f6a9629c8574e8e7041b199bdd9c59a986afa7906910a81919610607d
+  size_gb: 47.97
+  # Stock Qwen3-VL-32B at BF16 (max encoder fidelity); VRAM-resident only on 80G+ tiers.
+- id: te-heretic-int8
+  dest: text_encoders/qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors
+  url: hf://ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot/qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors
+  license: apache-2.0
+  sha256: d84547412144b7c50a6ec77437a889b869d3ace88da77ef1775d3d2a4901c192
+  size_gb: 24.55
+  # Ultra-Heretic uncensored encoder (drop-in for the stock INT8 slot, same CLIPLoader):
+  # refusals 4/100 vs 99/100 stock, KL 0.0421, MMLU 79.87 (upstream card).
+- id: te-heretic-bf16
+  dest: text_encoders/qwen3vl_32b_h3_ultra_uncensored_heretic_bf16.safetensors
+  url: hf://ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot/qwen3vl_32b_h3_ultra_uncensored_heretic_bf16.safetensors
+  license: apache-2.0
+  sha256: bbcd92a732e911cfafd86960e0e26aacc6efe949e02f16a9641f201c62984860
+  size_gb: 47.97
+  # Heretic BF16: max-fidelity uncensored encoder for 80G+ tiers.
+- id: pe-2b
+  dest: text_encoders/qwen3.5_2b_bf16.safetensors
+  url: hf://Comfy-Org/Qwen3.5/text_encoders/qwen3.5_2b_bf16.safetensors
+  license: apache-2.0
+  sha256: aa33250c4fc64891ddfaba3a314fd9542ea371843c387178b425fbcc5ed680b1
+  size_gb: 4.24
+  # Lightest prompt enhancer (same CLIPLoader "minimax" slot as the default 9B).
+- id: pe-4b
+  dest: text_encoders/qwen3.5_4b_bf16.safetensors
+  url: hf://Comfy-Org/Qwen3.5/text_encoders/qwen3.5_4b_bf16.safetensors
+  license: apache-2.0
+  sha256: 9fb3ae42003750fe2d16350259a3ec07761d6d13a8e2b244a6e22fa9d8050841
+  size_gb: 8.68
+- id: pe-9b-int8
+  dest: text_encoders/qwen3.5_9b_int8_convrot.safetensors
+  url: hf://Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_int8_convrot.safetensors
+  license: apache-2.0
+  sha256: 32e3787472f708fa5f83624acbf5ef23f7fc89c439e05065ea57cfe5a97f025a
+  size_gb: 9.08
+  # Higher-precision build of the default 9B enhancer.
+- id: pe-9b-bf16
+  dest: text_encoders/qwen3.5_9b_bf16.safetensors
+  url: hf://Comfy-Org/Qwen3.5/text_encoders/qwen3.5_9b_bf16.safetensors
+  license: apache-2.0
+  sha256: 7e6e9f08d598f829cb940e60ac0c698e1f1c27a47daffd7e598cd78c78b4cc53
+  size_gb: 17.98
+  # Unquantized 9B enhancer.
+- id: pe-27b
+  dest: text_encoders/qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors
+  url: hf://Comfy-Org/MiniMax-H3-Image/text_encoders/qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors
+  license: minimax-h3-image-community-license-agreement
+  sha256: 296e29695661323009f220a52eef0f58e981400b4c324fc8e8a19f46cdbf0fac
+  size_gb: 16.1
+  # Official "best results" enhancer per the Comfy-Org card (the stock 9B exists so it fits beside
+  # the DiT on one 24G GPU). Official system prompts: MiniMaxAI/MiniMax-H3-Image-PE (prompt/ folder).
+- id: tail-heretic-bf16
+  dest: text_encoders/qwen3vl_32b_h3_ultra_uncensored_heretic_generation_tail_50_63_bf16.safetensors
+  url: hf://ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot/qwen3vl_32b_h3_ultra_uncensored_heretic_generation_tail_50_63_bf16.safetensors
+  license: apache-2.0
+  sha256: dac2060bfe1c3a8919878d5a316ca6511e8e6f77db6cd134491ab87b1b39ab83
+  size_gb: 14.16
+  # Advanced: 32B-as-enhancer tails (layers 50-63 + LM head). Need the "H3 Prompt Enhancer" node or
+  # ethanfel/ComfyUI-H3-Qwen3VL-TextGen (license unspecified — link-only, not auto-installed); the
+  # vendored official templates use the separate small-PE route and cannot alias to tails.
+- id: tail-stock-int8
+  dest: text_encoders/qwen3vl_32b_h3_generation_tail_50_63_int8_convrot.safetensors
+  url: hf://ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot/qwen3vl_32b_h3_generation_tail_50_63_int8_convrot.safetensors
+  license: apache-2.0
+  sha256: b5bb9bb8dc87cf11cbee241a2d95d6d42fe52cf695ed26c093ac321f31160b20
+  size_gb: 7.09
+- id: tail-instruct-bf16
+  dest: text_encoders/qwen3vl_32b_h3_instruct_generation_tail_50_63_bf16.safetensors
+  url: hf://ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot/qwen3vl_32b_h3_instruct_generation_tail_50_63_bf16.safetensors
+  license: apache-2.0
+  sha256: c3bd172983077787f4c29a2113ff7ce1964778cbec51401048375dc9141b5899
+  size_gb: 14.16
+- id: tail-instruct-int8
+  dest: text_encoders/qwen3vl_32b_h3_instruct_generation_tail_50_63_int8_convrot.safetensors
+  url: hf://ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot/qwen3vl_32b_h3_instruct_generation_tail_50_63_int8_convrot.safetensors
+  license: apache-2.0
+  sha256: 8af81d26e9cd62b3f45b42df92f33247459e5c9e46c82752a26632ad9540e0d4
+  size_gb: 7.09
+- id: tail-instruct-nvfp4
+  dest: text_encoders/qwen3vl_32b_h3_instruct_generation_tail_50_63_nvfp4_awq.safetensors
+  url: hf://ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot/qwen3vl_32b_h3_instruct_generation_tail_50_63_nvfp4_awq.safetensors
+  license: apache-2.0
+  sha256: 40a9a12feb0822b6eaa39bfb03f7f41415fc1f0fd041315391ea968627e01480
+  size_gb: 5.03
 workflows:
 - id: h3-t2i
   title: 文生图（6步加速 W4A8 · 官方模板）
@@ -133,3 +246,66 @@ workflows:
     outputs:
     - 9
 app_default: h3-t2i
+variants:
+- id: minimax-h3-image-int8
+  title: MiniMax-H3-Image 高画质版
+  short_title: 高画质版
+  quant: INT8
+  description: 8位高精度底模 + 官方 27B 强效提示词扩写 · 推荐 A100 / G4 / H100 大显存实例
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    dit-w4a8: dit-int8
+    pe-gptq: pe-27b
+- id: minimax-h3-image-nvfp4
+  title: MiniMax-H3-Image G4 极速版
+  short_title: G4 极速版
+  quant: NVFP4
+  description: 专为 G4 (96GB) 显卡原生 NVFP4 硬件加速 + 27B 提示词扩写（仅限 G4 运行）
+  accelerator: G4
+  fallback_accelerators: []
+  models_map:
+    dit-w4a8: dit-nvfp4
+    pe-gptq: pe-27b
+- id: minimax-h3-image-bf16
+  title: MiniMax-H3-Image 满血全精度版
+  short_title: 满血全精度版
+  quant: BF16
+  description: 无损 BF16 底模与 32B 视觉编码器 + 27B 扩写 · 最高画质，仅限 A100 / G4 / H100
+  accelerator: G4
+  high_mem: true
+  fallback_accelerators:
+  - A100
+  - H100
+  models_map:
+    dit-w4a8: dit-bf16
+    q3vl-int8: q3vl-bf16
+    pe-gptq: pe-27b
+- id: minimax-h3-image-heretic-w4a8
+  title: MiniMax-H3-Image 低审查版
+  short_title: 低审查版
+  quant: W4A8
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位省显存底模 · 适配 L4 24GB 零爆显存
+  accelerator: L4
+  fallback_accelerators:
+  - A100
+  - G4
+  models_map:
+    q3vl-int8: te-heretic-int8
+- id: minimax-h3-image-heretic-bf16
+  title: MiniMax-H3-Image 低审查满血版
+  short_title: 低审查满血版
+  quant: BF16
+  description: 无损 BF16 底模 + Ultra-Heretic 低审查 BF16 编码器 + 27B 扩写 · 仅限 A100 / G4 / H100
+  accelerator: G4
+  high_mem: true
+  fallback_accelerators:
+  - A100
+  - H100
+  models_map:
+    dit-w4a8: dit-bf16
+    q3vl-int8: te-heretic-bf16
+    pe-gptq: pe-27b

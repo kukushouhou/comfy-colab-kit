@@ -483,7 +483,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 .lb-err-box{padding:8px 10px;border-radius:8px;border:1px solid rgba(255,107,74,.35);background:rgba(255,107,74,.1);color:var(--bad);font:12px/1.4 var(--mono);word-break:break-word}
 .lb-foot{display:flex;flex-wrap:wrap;gap:8px;margin-top:auto;padding-top:8px;border-top:1px solid var(--line)}
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.7.6">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.7.7">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -2885,6 +2885,6 @@ checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
 setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
 </script>
-<script src="/_gate/static/studio.js?v=0.7.6"></script>
+<script src="/_gate/static/studio.js?v=0.7.7"></script>
 </body>
 </html>

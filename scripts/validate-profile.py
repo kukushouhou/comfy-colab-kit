@@ -11,19 +11,21 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "apps"))
 sys.path.insert(0, str(ROOT))
-from gate.profiles import ProfileError, load_profile  # noqa: E402
+from gate.profiles import ProfileError, expand_profile_variants, load_profile  # noqa: E402
 
 schema_path = ROOT / "packages/schemas/profile.schema.json" if (ROOT / "packages/schemas/profile.schema.json").is_file() else ROOT / "schemas/profile.schema.json"
-schema = json.loads(schema_path.read_text())
+schema = json.loads(schema_path.read_text(encoding="utf-8"))
 default_dir = ROOT / "profiles/examples" if (ROOT / "profiles/examples").is_dir() else ROOT / "examples/profiles"
 targets = [Path(a) for a in sys.argv[1:]] or sorted(default_dir.iterdir())
 bad = 0
 for t in targets:
     f = t / "profile.yaml" if t.is_dir() else t
     try:
-        jsonschema.validate(yaml.safe_load(f.read_text()), schema)
+        jsonschema.validate(yaml.safe_load(f.read_text(encoding="utf-8")), schema)
         p = load_profile(f)
-        print(f"ok  {p.id:<16} {len(p.workflows)} workflows, wake download ~{p.wake_size_gb()} GB")
+        for item in expand_profile_variants(p):
+            tag = f" [{item.quant}]" if item.quant else ""
+            print(f"ok  {item.id:<30} {len(item.workflows)} workflows, wake download ~{item.wake_size_gb()} GB{tag}")
     except (jsonschema.ValidationError, ProfileError, OSError) as e:
         bad = 1
         print(f"ERR {f}: {getattr(e, 'message', e)}")

@@ -50,3 +50,65 @@ The default workflow is **`h3-r2v` (8-step Ref2V + native stereo audio)**; **`h3
 | `relayvsr-x2` | `diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors` | [Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR) | apache-2.0 | 4.81 | on-demand (`h3-extend`) |
 | `relayvsr-vae` | `vae/relayvsr_flash_vae_x2_fp32.safetensors` | [Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR) | apache-2.0 | 0.12 | on-demand (`h3-extend`) |
 | `h3-latent-upscaler` | `latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors` | [LBH-123-AI/Minimax_h3_latent_Upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler) | apache-2.0 | 0.64 | on-demand (`h3-extend`) |
+| `te-heretic-int8` | `text_encoders/qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors` | [ethanfel/Ultra-Heretic-H3](https://huggingface.co/ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot) | apache-2.0 | 24.55 | shelf — uncensored encoder (drop-in) |
+| `te-heretic-bf16` | `text_encoders/qwen3vl_32b_h3_ultra_uncensored_heretic_bf16.safetensors` | [ethanfel/Ultra-Heretic-H3](https://huggingface.co/ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot) | apache-2.0 | 47.97 | shelf — uncensored encoder BF16 |
+| `q3vl-bf16` | `text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 47.97 | shelf — stock encoder BF16 |
+| `dit-fl2va-pruned-fp8` | `diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 19.52 | shelf — official FP8 (H100/G4 native) |
+| `dit-ref2va-pruned-fp8` | `diffusion_models/minimax_h3_ref2va_pruned_fp8_scaled.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 19.52 | shelf — official FP8 |
+| `dit-fl2va-pruned-int8` | `diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 19.53 | shelf — official INT8 ConvRot |
+| `dit-ref2va-pruned-int8` | `diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 19.53 | shelf — official INT8 ConvRot |
+| `dit-fl2va-pruned-bf16` | `diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 37.47 | shelf — official BF16 (80G+ tiers) |
+| `dit-ref2va-pruned-bf16` | `diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 37.47 | shelf — official BF16 |
+| `dit-triprism-w4a8` | `diffusion_models/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_pruned_w4a8_mixed.safetensors` | [OliviaRossi/TriPrism-TurboFusion](https://huggingface.co/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion) | minimax-h3-community-license-agreement | 11.76 | shelf — 50-block W4A8, 8-step baked |
+| `dit-triprism-h3tiny-w4a8` | `diffusion_models/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_h3tiny17b_w4a8_mixed.safetensors` | [OliviaRossi/TriPrism-TurboFusion](https://huggingface.co/OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion) | minimax-h3-community-license-agreement | 10.12 | shelf — 42-block, no ControlNet |
+| `lora-fl2v-turbo-8step` | `loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 1.82 | shelf — for official DiT builds |
+| `lora-fl2v-turbo-4step-768p` | `loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 1.82 | shelf — for official DiT builds |
+| `lora-pika-fl2va` | `loras/pika_h3_flex_fl2va_v1_bf16.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 1.82 | shelf — Pika H3 Flex |
+| `lora-pika-ref2va` | `loras/pika_h3_flex_ref2va_v1_bf16.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 1.82 | shelf — Pika H3 Flex |
+| `fun-controlnet-union-2-0-bf16` | `model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_bf16.safetensors` | [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) | minimax-h3-community-license-agreement | 7.81 | shelf — ControlNet 2.0 BF16 |
+
+## Optional shelf: quant / encoder / variant switching
+
+Everything marked `shelf` above is **declared but never downloaded by a plain wake** — the per-tier
+defaults (and this profile's sizes) stay exactly as listed in the core rows. To swap a slot, add alias
+lines in a copy of this profile under `profiles/custom/`; they resolve against the allocated GPU on the
+next wake.
+
+- **Encoder → Ultra-Heretic uncensored** (Apache-2.0 abliteration of
+  `llmfan46/Qwen3-VL-32B-Instruct-ultra-uncensored-heretic` ← `Qwen/Qwen3-VL-32B-Instruct`; refusals
+  4/100 vs 99/100 stock, KL 0.0421, MMLU 79.87). Add **both** filenames under a `model_aliases_by_gpu`
+  block for **each tier** you may land on (aliases resolve per allocated GPU) — `h3-extender-latent`
+  loads the encoder via the int4 filename while the other templates use nvfp4:
+
+  ```yaml
+  model_aliases_by_gpu:
+    L4:
+      qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors: te-heretic-int8
+      qwen3vl_32b_minimax_h3_int4_convrot.safetensors: te-heretic-int8
+    A100:
+      qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors: te-heretic-int8
+      qwen3vl_32b_minimax_h3_int4_convrot.safetensors: te-heretic-int8
+  ```
+
+  The same two Heretic files are mirrored at `eraiko/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI` (identical
+  SHA-256 — do not download twice). GGUF variants of the model are not loadable by the vendored
+  templates' `CLIPLoader` and are excluded.
+- **Stock encoder BF16** (`q3vl-bf16`, 47.97 GB): max encoder fidelity on 80G+ tiers — alias the same
+  nvfp4/int4 filenames to `q3vl-bf16`.
+- **Official DiT quants (FP8 / INT8 / BF16)**: these are **not** TriPRISM merges — they have no baked
+  8-step acceleration. Swapping them into the TriPRISM-tuned workflows also requires raising the
+  template's turbo-LoRA strength override to ~1 and using the stock step counts (20, or the turbo LoRA
+  step counts), otherwise output is under-denoised. FP8 is native/fast on H100 and G4 only; INT8
+  ConvRot is Comfy-Org's preferred precision on cu130 PyTorch; BF16 fits 80G+ tiers.
+- **TriPRISM W4A8 (50-block, 11.76 GB)**: smaller sibling of the L4 w6a8 fallback, keeps 8-step baked
+  and ControlNet skip-block alignment — drop-in via the same alias pattern as the existing L4 block.
+  The **42-block H3-Tiny (10.12 GB)** must **not** be aliased into `h3-controlnet` (skip blocks
+  `(0,10,20,30,40)` assume 50-block alignment).
+- **Pika H3 Flex / official turbo LoRAs**: companion LoRAs for the official builds and the upstream
+  Pika templates; the kit does not vendor those workflows (declare them in your custom copy if wanted).
+
+## ComfyUI settings in this profile
+
+`--reserve-vram 1.5` plus `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` keep sampling stable
+across all four tiers, and `Comfy.LinkRenderMode: 2` renders links as polylines for the App-mode
+overlay — see [docs/PROFILES.md](../../../docs/PROFILES.md#comfyui-passthrough).

@@ -3,7 +3,8 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: moss-image
 family: MOSS-Image
-title: MOSS-Image
+title: MOSS-Image 标准版
+short_title: 标准版
 quant: BF16
 description: 16位高精底模 + 抗色带 DeBand · 4~25步多档 · 海报排版与图生图
 accelerator: L4
@@ -117,6 +118,29 @@ models:
   license: unspecified (link-only, never mirrored)
   sha256: 17a48b8c605dcffdedb92a2b887d18cf316505be90802717669fb6556098dcdf
   size_gb: 0.3
+# ── Optional shelf: declared but never downloaded by a plain wake. Swap the shared TE/enhancer
+# precision by adding a per-GPU block under model_aliases_by_gpu with BOTH filenames re-pointed to the
+# new id (a single line would leave the alias chain looping back to te-int8 and silently no-op):
+#   model_aliases_by_gpu:
+#     L4:
+#       qwen3.5_9b_int8_convrot.safetensors: te-w4a8
+#       qwen3.5_9b_w4a8_gptq.safetensors: te-w4a8
+#       qwen3.5_9b_bf16.safetensors: te-bf16   # if switching to te-bf16 instead
+# Keep edited copies under profiles/custom/ so git updates do not overwrite your picks.
+- id: te-w4a8
+  dest: text_encoders/qwen3.5_9b_w4a8_gptq.safetensors
+  url: hf://Comfy-Org/MOSS-Image/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors
+  license: apache-2.0
+  sha256: 4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c
+  size_gb: 6.84
+  # Lighter shared text encoder / enhancer (-2.9 GB vs the default int8 build).
+- id: te-bf16
+  dest: text_encoders/qwen3.5_9b_bf16.safetensors
+  url: hf://Comfy-Org/MOSS-Image/text_encoders/qwen3.5_9b_bf16.safetensors
+  license: apache-2.0
+  sha256: 7e6e9f08d598f829cb940e60ac0c698e1f1c27a47daffd7e598cd78c78b4cc53
+  size_gb: 17.98
+  # Unquantized shared text encoder / enhancer (max fidelity).
 custom_nodes:
 - id: moss-image-edit
   url: https://github.com/Chenkin-x/ComfyUI-Moss-Image-Edit
@@ -424,3 +448,24 @@ smoke:
   - lodestones-8step-as-lora
   - akhaliq-4step-v2
   timeout_s: 600
+variants:
+- id: moss-image-w4a8
+  title: MOSS-Image 省显存版
+  short_title: 省显存版
+  quant: W4A8
+  description: 16位底模 + 4位量化 Qwen3.5 9B 文本编码器（启动少下 2.9 GB）· 适合 L4 快速启动
+  accelerator: L4
+  models_map:
+    te-int8: te-w4a8
+- id: moss-image-bf16-full
+  title: MOSS-Image 满血全精度版
+  short_title: 满血全精度版
+  quant: BF16
+  description: 无损 BF16 底模 + 无损 BF16 9B 文本编码器 · 最高理解精度，推荐 A100 / G4 / H100
+  accelerator: A100
+  fallback_accelerators:
+  - G4
+  - H100
+  - L4
+  models_map:
+    te-int8: te-bf16
