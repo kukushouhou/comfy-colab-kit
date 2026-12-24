@@ -487,7 +487,10 @@ def hero_panel(add) -> None:
     ``content-security-policy: default-src 'none'``, which blocks a ``data:``
     image inside an SVG opened directly, so the bench is pure vector.
     """
-    src = (ROOT / "assets" / "architecture" / "hero.svg").read_text(encoding="utf-8")
+    hero_path = ROOT / "assets" / "architecture" / "hero.svg"
+    if not hero_path.is_file():
+        subprocess.run(["node", str(ROOT / "scripts" / "build-hero.mjs")], cwd=ROOT, check=True)
+    src = hero_path.read_text(encoding="utf-8")
     inner = src[src.index(">") + 1:src.rindex("</svg>")]
     # the palette variables live on `.iso`, which the hero's root element
     # carries; stripping that root would drop every colour back to black

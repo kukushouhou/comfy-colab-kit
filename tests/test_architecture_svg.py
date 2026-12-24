@@ -394,8 +394,13 @@ def test_layout_checker_catches_real_defects(tmp_path):
 
 
 def test_hero_is_reproducible():
-    """The bench is generated; rebuilding it must not change the committed file."""
-    before = HERO.read_bytes()
-    r = subprocess.run(["node", str(HERO_BUILD)], cwd=ROOT, capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr
-    assert HERO.read_bytes() == before, "hero.svg drifted from build-hero.mjs"
+    """The bench is generated as an untracked intermediate; rebuilding it must be deterministic and match flow.svg."""
+    r1 = subprocess.run(["node", str(HERO_BUILD)], cwd=ROOT, capture_output=True, text=True)
+    assert r1.returncode == 0, r1.stderr
+    first = HERO.read_bytes()
+    r2 = subprocess.run(["node", str(HERO_BUILD)], cwd=ROOT, capture_output=True, text=True)
+    assert r2.returncode == 0, r2.stderr
+    assert HERO.read_bytes() == first, "build-hero.mjs is not deterministic"
+    src = first.decode("utf-8")
+    inner = src[src.index(">") + 1:src.rindex("</svg>")].strip()
+    assert inner in FLOW.read_text(encoding="utf-8"), "flow.svg drifted from build-hero.mjs"

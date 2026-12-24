@@ -43,3 +43,6 @@ dist/
 grok/
 scratch/
 drafts/
+
+# generated intermediate svg parts (inlined into flow*.svg)
+assets/architecture/hero.svg
