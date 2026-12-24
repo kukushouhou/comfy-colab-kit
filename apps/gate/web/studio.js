@@ -4469,6 +4469,30 @@
     window.kitStudio.onRender();
   }
 
+  function resetProfileStudioState() {
+    cancelPendingBridgeWrites();
+    if (st.livePreviewUrl) {
+      try { URL.revokeObjectURL(st.livePreviewUrl); } catch (_) { /* ignore */ }
+    }
+    st.activeWorkflowId = "";
+    st.widgets = [];
+    st.preBridgeEdits = {};
+    st.jobs = [];
+    st.selectedJobId = "";
+    st.selectedOutIdx = 0;
+    st._filmstripSig = "";
+    st._heroRunningJobId = "";
+    st.uploadedThumbs = {};
+    st.seedLocked = {};
+    st.openAssetSlotIdx = -1;
+    st.mobilePickerSlotIdx = -1;
+    st.pendingRefUpload = null;
+    st.liveProgress = null;
+    st.liveStage = null;
+    st.livePreviewUrl = "";
+    st._initialJobsFetched = false;
+  }
+
   window.kitStudio = {
     getEnabledAccelerators,
     getGpuProfilesForWake,
@@ -4499,11 +4523,7 @@
       syncHeaderAndViewport();
       if (s && s.state === "ready") {
         if (s.profile && st.loadedProfileId && s.profile !== st.loadedProfileId) {
-          cancelPendingBridgeWrites();
-          st.activeWorkflowId = "";
-          st.widgets = [];
-          st.preBridgeEdits = {};
-          st._initialJobsFetched = false;
+          resetProfileStudioState();
         }
         st.loadedProfileId = s.profile || st.loadedProfileId;
         if (st.mode === "easy") {
@@ -4515,12 +4535,8 @@
           }
         }
       } else {
-        cancelPendingBridgeWrites();
-        st._initialJobsFetched = false;
+        resetProfileStudioState();
         st.loadedProfileId = "";
-        st.activeWorkflowId = "";
-        st.widgets = [];
-        st.preBridgeEdits = {};
       }
     },
     useAssetAsReference: useCurrentOutputAsReference,
