@@ -172,14 +172,22 @@ class CDP:
 
     def wait_for_svg_ready(self, expected_url: str = "", timeout: float = 15.0) -> None:
         self.call("Runtime.enable", timeout=timeout)
-        ready_js = f"""
+        deadline = time.monotonic() + timeout
+        transient = (
+            "Execution context was destroyed",
+            "Cannot find context with specified id",
+            "Inspected target navigated or closed",
+        )
+        while True:
+            remaining = max(0.5, deadline - time.monotonic())
+            ready_js = f"""
         new Promise((resolve, reject) => {{
           const norm = (u) => {{
             try {{ return decodeURIComponent(String(u || '')).replace(/\\/+$/, '').toLowerCase(); }}
             catch (_) {{ return String(u || '').replace(/\\/+$/, '').toLowerCase(); }}
           }};
           const expected = norm({json.dumps(expected_url)});
-          const deadline = Date.now() + {int(timeout * 1000)};
+          const deadline = Date.now() + {int(remaining * 1000)};
           const poll = () => {{
             try {{
               const cur = norm(location.href);
@@ -214,7 +222,15 @@ class CDP:
           poll();
         }})
         """
-        self.evaluate(ready_js, timeout=timeout + 5.0)
+            try:
+                self.evaluate(ready_js, timeout=remaining + 5.0)
+                return
+            except RuntimeError as exc:
+                msg = str(exc)
+                if any(t in msg for t in transient) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
+                raise
 
     def navigate(self, url: str, expected_url: str = "", timeout: float = 15.0) -> None:
         self.call("Page.enable", timeout=timeout)
