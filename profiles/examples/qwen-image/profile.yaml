@@ -166,6 +166,7 @@ workflows:
   file: workflows/official_image_qwen_image_2_1_turbo_image_edit.json
   upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_qwen_image_2_1_turbo_image_edit.json
   upstream_sha256: 5a9622d550866800414afcb9c70523ec5c6965eb171476e401e243a7fe8d5a4e
+  prefetch: true
   models:
   - q21-turbo-int8
   - q3vl-te

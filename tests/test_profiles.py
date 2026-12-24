@@ -336,8 +336,7 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         assert vp.family == fam and vp.quant == quant
         assert vp.wake_size_gb() == wake_gb
         plan = build_plan(vp, s, actual_accelerator=vp.accelerator)
-        assert {m["id"] for m in plan["models"]} == expected_core_ids, vid
-        assert all(m["core"] for m in plan["models"]), vid
+        assert {m["id"] for m in plan["models"] if m["core"]} == expected_core_ids, vid
         # Ensure zero self-alias loops in generated plan across primary and all fallback GPUs
         for accel in (vp.accelerator, *vp.fallback_accelerators):
             fplan = build_plan(vp, s, actual_accelerator=accel)

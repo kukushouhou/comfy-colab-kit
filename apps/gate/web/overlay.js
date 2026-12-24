@@ -663,6 +663,26 @@
     async setProGraphMode() {
       await setLinearMode(false);
     },
+    async refreshNodeDefs() {
+      const a = comfy();
+      if (!a) return false;
+      try {
+        if (typeof a.refreshComboInNodes === "function") {
+          await a.refreshComboInNodes();
+          a.graph?.setDirtyCanvas?.(true, true);
+          return true;
+        }
+        const cmd = a.extensionManager?.command;
+        if (cmd && typeof cmd.execute === "function") {
+          await cmd.execute("Comfy.RefreshNodeDefinitions");
+          a.graph?.setDirtyCanvas?.(true, true);
+          return true;
+        }
+      } catch (e) {
+        console.warn("[kit] refreshNodeDefs", e);
+      }
+      return false;
+    },
     async loadWorkflow(wfId) {
       const a = comfy();
       if (!a || !a.loadGraphData) throw new Error("ComfyUI 引擎尚未初始化完成");

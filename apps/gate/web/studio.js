@@ -114,6 +114,8 @@
     editorName: "",
     editorEnabled: true,
     editorConfig: {},
+    _prevFetchingCount: 0,
+    _prevBgFilesDone: null,
   };
 
   function isZh() {
@@ -2157,14 +2159,17 @@
       return;
     }
     const onDemand = new Set(currentStatus()?.models?.on_demand || []);
+    const fetching = new Set(currentStatus()?.models?.fetching || []);
     const wfs = prof.workflows.filter((w) => !w.optional || !onDemand.has(w.id));
     if (!st.activeWorkflowId || !wfs.some((w) => w.id === st.activeWorkflowId)) {
       st.activeWorkflowId = (wfs[0] && wfs[0].id) || "";
     }
     tabsEl.innerHTML = wfs.map((w) => {
       const shortTitle = String(w.title || w.id).split("（")[0].split("(")[0].trim();
+      const isFetching = fetching.has(w.id);
       const needFetch = onDemand.has(w.id);
-      return `<button type="button" class="easy-wf-tab ${w.id === st.activeWorkflowId ? "active" : ""}" data-wf="${esc(w.id)}" title="${esc(w.title || w.id)}">${esc(shortTitle)}${needFetch ? " ⬇" : ""}</button>`;
+      const badge = isFetching ? " ⏳" : (needFetch ? " ⬇" : "");
+      return `<button type="button" class="easy-wf-tab ${w.id === st.activeWorkflowId ? "active" : ""}" data-wf="${esc(w.id)}" title="${esc(w.title || w.id)}">${esc(shortTitle)}${badge}</button>`;
     }).join("");
 
     tabsEl.querySelectorAll(".easy-wf-tab").forEach((btn) => {
@@ -2187,9 +2192,13 @@
 
     const s = currentStatus();
     const onDemand = s?.models?.on_demand || [];
-    if (onDemand.includes(wfId)) {
+    const fetching = s?.models?.fetching || [];
+    if (onDemand.includes(wfId) && !fetching.includes(wfId)) {
       try {
         await gateApi("/_gate/fetch", { method: "POST", body: JSON.stringify({ workflows: [wfId] }) });
+        if (typeof window.showToast === "function") {
+          window.showToast(isZh() ? "正在后台下载该工作流所需补充模型，完成后将自动刷新节点列表" : "Downloading required models in background; node list will refresh automatically");
+        }
       } catch (e) {
         alert(e.message);
       }
@@ -3120,6 +3129,11 @@
 
   async function runEasyGeneration() {
     if (st.submitting) return;
+    const fetchingList = currentStatus()?.models?.fetching || [];
+    if (st.activeWorkflowId && fetchingList.includes(st.activeWorkflowId)) {
+      alert(isZh() ? "该工作流所需补充模型正在后台下载中，请稍候完成后再运行" : "Required models for this workflow are still downloading in the background.");
+      return;
+    }
     flushPendingBridgeWrites(true);
     const bridge = getBridge();
     if (!bridge || !bridge.isReady()) {
@@ -4524,10 +4538,44 @@
       if (s && s.state === "ready") {
         if (s.profile && st.loadedProfileId && s.profile !== st.loadedProfileId) {
           resetProfileStudioState();
+          st._prevFetchingCount = 0;
+          st._prevBgFilesDone = null;
         }
         st.loadedProfileId = s.profile || st.loadedProfileId;
+        const curFetching = Array.isArray(s.models?.fetching) ? s.models.fetching.length : 0;
+        const fetchErr = String(s.models?.fetch_error || "").trim();
+        const dlProg = s.progress?.download;
+        const curBgDone = (dlProg && dlProg.files_total > 0 && dlProg.files_done >= dlProg.files_total) ? dlProg.files_done : null;
+        const fetchJustEnded = st._prevFetchingCount > 0 && curFetching === 0;
+        const onDemandSucceeded = fetchJustEnded && !fetchErr;
+        const bgPrefetchFinished = curFetching === 0
+          && st._prevFetchingCount === 0
+          && st._prevBgFilesDone !== null
+          && curBgDone !== null
+          && curBgDone > st._prevBgFilesDone;
+        const modelsNewlyReady = onDemandSucceeded || bgPrefetchFinished;
+        st._prevFetchingCount = curFetching;
+        if (dlProg && typeof dlProg.files_done === "number") {
+          st._prevBgFilesDone = dlProg.files_done;
+        }
+        if (fetchJustEnded && fetchErr) {
+          renderWorkflowTabs();
+          if (typeof window.showToast === "function") {
+            window.showToast(isZh() ? `补充模型下载失败：${fetchErr}` : `Model download failed: ${fetchErr}`);
+          }
+        } else if (modelsNewlyReady) {
+          const bridge = getBridge();
+          if (bridge && typeof bridge.refreshNodeDefs === "function") {
+            bridge.refreshNodeDefs().catch(() => {});
+          }
+          renderWorkflowTabs();
+          if (typeof window.showToast === "function") {
+            window.showToast(isZh() ? "补充模型已下载就绪，节点列表已自动刷新" : "Additional models ready; node list refreshed");
+          }
+        }
         if (st.mode === "easy") {
           if (!st.widgets.length) syncEasyFormFromBridge();
+          else if (curFetching > 0 || fetchJustEnded || modelsNewlyReady) renderWorkflowTabs();
           if (!st.jobs.length && !st._initialJobsFetched) {
             st._initialJobsFetched = true;
             refreshEasyJobs();
@@ -4537,6 +4585,8 @@
       } else {
         resetProfileStudioState();
         st.loadedProfileId = "";
+        st._prevFetchingCount = 0;
+        st._prevBgFilesDone = null;
       }
     },
     useAssetAsReference: useCurrentOutputAsReference,

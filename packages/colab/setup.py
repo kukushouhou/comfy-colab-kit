@@ -1810,8 +1810,9 @@ def main():
     # Safe because ComfyUI's filename cache is invalidated by folder mtime (folder_paths.py
     # cached_filename_list_), so the model list refreshes as soon as the files appear.
     for d in ("checkpoints", "clip", "clip_vision", "configs", "controlnet", "diffusers",
-              "diffusion_models", "embeddings", "gligen", "hypernetworks", "loras", "model_patches",
-              "scene_models", "style_models", "unet", "upscale_models", "vae", "vocoders"):
+              "diffusion_models", "embeddings", "gligen", "hypernetworks", "latent_upscale_models",
+              "loras", "model_patches", "scene_models", "style_models", "text_encoders", "unet",
+              "upscale_models", "vae", "vocoders"):
         os.makedirs(f"{COMFY}/models/{d}", exist_ok=True)
     ts("comfy_starting")
     # the boot runs in parallel with the remaining downloads -> tell the gate so the wake page
