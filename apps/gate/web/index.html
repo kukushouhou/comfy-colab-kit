@@ -2131,9 +2131,11 @@ function render(){
    const b=$("bg"),g=document.querySelector(".grid");
    if(b)b.style.display="none";if(g)g.style.display="none";
   }
-  const targetUrl="/?embed=1";
-  if(!frame.src||frame.src==="about:blank"||!frame.src.includes("embed=1")){
+  const targetUrl=`/?embed=1&p=${encodeURIComponent(curP||"kit")}&t=${Date.now()}`;
+  const needFrameReload=!frame.src||frame.src==="about:blank"||!frame.src.includes("embed=1")||(curP&&render.mountedProfile&&render.mountedProfile!==curP);
+  if(needFrameReload){
    frame.src=targetUrl;
+   render.mountedProfile=curP||"";
   }
   document.title=`ComfyUI · ${curP||"Kit"}`;
 
@@ -2142,6 +2144,7 @@ function render(){
   if(render.readyHideTimer){clearTimeout(render.readyHideTimer);render.readyHideTimer=0;}
   document.body.classList.remove("app-ready");
   render.readyMounted=false;
+  render.mountedProfile="";
   card.classList.remove("out");
   if(mainGate)mainGate.style.display="";
   if(footerEl)footerEl.style.display="";

@@ -821,3 +821,22 @@ async def test_job_manager_records_node_type_and_exception_type_on_execution_err
     finally:
         await runner.cleanup()
 
+
+def test_verify_downloaded_models_rejects_missing_and_empty_files(tmp_path, monkeypatch):
+    comfy_dir = tmp_path / "ComfyUI"
+    ok_file = comfy_dir / "models" / "vae" / "ok.safetensors"
+    ok_file.parent.mkdir(parents=True, exist_ok=True)
+    ok_file.write_bytes(b"weights")
+    empty_file = comfy_dir / "models" / "vae" / "empty.safetensors"
+    empty_file.write_bytes(b"")
+
+    monkeypatch.setattr(setup, "COMFY", str(comfy_dir))
+    setup._verify_downloaded_models([{"id": "ok", "dest": "vae/ok.safetensors"}])
+
+    with pytest.raises(RuntimeError, match="vae/empty.safetensors"):
+        setup._verify_downloaded_models([{"id": "empty", "dest": "vae/empty.safetensors"}])
+
+    with pytest.raises(RuntimeError, match="diffusion_models/missing.safetensors"):
+        setup._verify_downloaded_models([{"id": "miss", "dest": "diffusion_models/missing.safetensors"}])
+
+

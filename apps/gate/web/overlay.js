@@ -279,6 +279,77 @@
     };
   }
 
+  function getRegisteredNodeTypes(a) {
+    return (
+      window.LiteGraph?.registered_node_types ||
+      window.comfyAPI?.litegraph?.LiteGraph?.registered_node_types ||
+      a?.constructor?.registered_node_types ||
+      null
+    );
+  }
+
+  function workflowHasNodeType(wf, targetType) {
+    if (!wf || typeof wf !== "object") return false;
+    if (Array.isArray(wf.nodes) && wf.nodes.some((n) => n && n.type === targetType)) return true;
+    const sgs = wf.definitions?.subgraphs;
+    if (Array.isArray(sgs)) {
+      for (const sg of sgs) {
+        if (Array.isArray(sg?.nodes) && sg.nodes.some((n) => n && n.type === targetType)) return true;
+      }
+    }
+    return false;
+  }
+
+  async function waitForFrontendNodesReady(a, wf, timeoutMs = 8000) {
+    const needMarkdownNote = workflowHasNodeType(wf, "MarkdownNote");
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const reg = getRegisteredNodeTypes(a);
+      if (reg && typeof reg === "object") {
+        const count = Object.keys(reg).length;
+        if (count > 0 && (!needMarkdownNote || Boolean(reg.MarkdownNote))) {
+          return true;
+        }
+      } else if (a?.extensionManager && a?.graph && a?.canvas) {
+        // Test/minimal environment without global LiteGraph exposure
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    return false;
+  }
+
+  function isIsolatedNoteNode(n) {
+    if (!n || typeof n !== "object") return false;
+    const hasLinkedIn = Array.isArray(n.inputs) && n.inputs.some((s) => s && s.link != null);
+    const hasLinkedOut = Array.isArray(n.outputs) && n.outputs.some((s) => s && Array.isArray(s.links) && s.links.length > 0);
+    return !hasLinkedIn && !hasLinkedOut;
+  }
+
+  function stripOrphanedNullClassNodes(compiledOut) {
+    if (!compiledOut || typeof compiledOut !== "object") return 0;
+    const referenced = new Set();
+    for (const entry of Object.values(compiledOut)) {
+      if (!entry || typeof entry !== "object" || !entry.inputs || typeof entry.inputs !== "object") continue;
+      for (const val of Object.values(entry.inputs)) {
+        if (Array.isArray(val) && val.length >= 1 && val[0] != null) {
+          referenced.add(String(val[0]));
+        }
+      }
+    }
+    let removed = 0;
+    for (const [nid, entry] of Object.entries(compiledOut)) {
+      if (!entry || typeof entry !== "object") continue;
+      const hasClass = typeof entry.class_type === "string" && entry.class_type.trim().length > 0;
+      const inputsObj = entry.inputs && typeof entry.inputs === "object" ? entry.inputs : {};
+      if (!hasClass && !referenced.has(String(nid)) && Object.keys(inputsObj).length === 0) {
+        delete compiledOut[nid];
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   async function fetchWorkflowJson(fileOrId) {
     const fname = fileOrId.endsWith(".json") ? fileOrId : `${fileOrId}.json`;
     const urls = [
@@ -289,7 +360,7 @@
     for (const u of urls) {
       try {
         const r = await fetch(u, { cache: "no-store" });
-        if (r.ok) return sanitizeWorkflowJson(await r.json());
+        if (r.ok) return await r.json();
       } catch (_) { /* try next */ }
     }
     return null;
@@ -297,41 +368,62 @@
 
   function sanitizeWorkflowJson(wf) {
     if (!wf || typeof wf !== "object") return wf;
+    const reg = getRegisteredNodeTypes(comfy());
+    const regLoaded = Boolean(reg && typeof reg === "object" && Object.keys(reg).length > 0);
+    const missingMarkdownNote = regLoaded && !reg.MarkdownNote;
+    const hasPlainNote = regLoaded && Boolean(reg.Note);
+
     const fixNodes = (nodes) => {
-      if (!Array.isArray(nodes)) return;
+      if (!Array.isArray(nodes)) return nodes;
+      const kept = [];
       for (const n of nodes) {
-        if (!n || typeof n !== "object" || !Array.isArray(n.inputs)) continue;
+        if (!n || typeof n !== "object") {
+          kept.push(n);
+          continue;
+        }
         const ntype = String(n.type || "");
-        const isLoadImage = ntype === "LoadImage" || ntype === "LoadImageMask" || ntype === "LoadImageOutput";
-        const expectedPrimitiveType =
-          ntype === "PrimitiveBoolean" ? "BOOLEAN"
-            : ntype === "PrimitiveInt" ? "INT"
-            : ntype === "PrimitiveFloat" ? "FLOAT"
-            : "";
-        for (const slot of n.inputs) {
-          if (!slot || typeof slot !== "object") continue;
-          if (expectedPrimitiveType && slot.link == null && slot.type !== expectedPrimitiveType) {
-            slot.type = expectedPrimitiveType;
-          } else if (isLoadImage && slot.link == null && slot.name === "image" && slot.type === "IMAGE") {
-            slot.type = "COMBO";
-          } else if (
-            slot.link == null &&
-            slot.type === "STRING" &&
-            (slot.name === "value" || slot.name === "value_1") &&
-            n.widgets_values_named &&
-            typeof n.widgets_values_named === "object" &&
-            typeof n.widgets_values_named[slot.name] === "boolean"
-          ) {
-            slot.type = "BOOLEAN";
+        if (ntype === "MarkdownNote" && missingMarkdownNote && isIsolatedNoteNode(n)) {
+          if (hasPlainNote) {
+            n.type = "Note";
+          } else {
+            continue;
           }
         }
+        if (Array.isArray(n.inputs)) {
+          const curType = String(n.type || "");
+          const isLoadImage = curType === "LoadImage" || curType === "LoadImageMask" || curType === "LoadImageOutput";
+          const expectedPrimitiveType =
+            curType === "PrimitiveBoolean" ? "BOOLEAN"
+              : curType === "PrimitiveInt" ? "INT"
+              : curType === "PrimitiveFloat" ? "FLOAT"
+              : "";
+          for (const slot of n.inputs) {
+            if (!slot || typeof slot !== "object") continue;
+            if (expectedPrimitiveType && slot.link == null && slot.type !== expectedPrimitiveType) {
+              slot.type = expectedPrimitiveType;
+            } else if (isLoadImage && slot.link == null && slot.name === "image" && slot.type === "IMAGE") {
+              slot.type = "COMBO";
+            } else if (
+              slot.link == null &&
+              slot.type === "STRING" &&
+              (slot.name === "value" || slot.name === "value_1") &&
+              n.widgets_values_named &&
+              typeof n.widgets_values_named === "object" &&
+              typeof n.widgets_values_named[slot.name] === "boolean"
+            ) {
+              slot.type = "BOOLEAN";
+            }
+          }
+        }
+        kept.push(n);
       }
+      return kept;
     };
-    fixNodes(wf.nodes);
+    wf.nodes = fixNodes(wf.nodes);
     const sgs = wf.definitions?.subgraphs;
     if (Array.isArray(sgs)) {
       for (const sg of sgs) {
-        if (sg && typeof sg === "object") fixNodes(sg.nodes);
+        if (sg && typeof sg === "object") sg.nodes = fixNodes(sg.nodes);
       }
     }
     return wf;
@@ -345,6 +437,9 @@
       if (!live) return false;
       if (wn.type && String(live.type || "") !== String(wn.type)) return false;
       const ltype = String(live.type || "");
+      if ((ltype === "MarkdownNote" || ltype === "Note") && live.isVirtualNode !== true && !live.comfyClass) {
+        return false;
+      }
       const isLoadImage = ltype === "LoadImage" || ltype === "LoadImageMask" || ltype === "LoadImageOutput";
       const expectPrim =
         ltype === "PrimitiveBoolean" ? "BOOLEAN"
@@ -572,8 +667,10 @@
       const a = comfy();
       if (!a || !a.loadGraphData) throw new Error("ComfyUI 引擎尚未初始化完成");
       bindApiEvents();
-      const wf = await fetchWorkflowJson(wfId);
+      let wf = await fetchWorkflowJson(wfId);
       if (!wf) throw new Error(`未找到工作流文件: ${wfId}`);
+      await waitForFrontendNodesReady(a, wf);
+      wf = sanitizeWorkflowJson(wf);
       const fname = wfId.endsWith(".json") ? wfId : `${wfId}.json`;
       await a.loadGraphData(wf, true, true, fname);
       activeWorkflowId = wfId.replace(/\.json$/i, "");
@@ -826,6 +923,7 @@
         }
       }
       enforceOverridesOnCompiledOutput(a.graph, compiled?.output, effectiveOverrides);
+      stripOrphanedNullClassNodes(compiled?.output);
       if (compiled?.output && extraEnhancerSeeds.length > 0) {
         for (const es of extraEnhancerSeeds) {
           const ent = compiled.output[es.flatId];
@@ -884,11 +982,15 @@
             try {
               const r = await fetch(fallbackUrl, { cache: "no-store" });
               if (r.ok) {
-                wf = sanitizeWorkflowJson(await r.json());
+                wf = await r.json();
                 break;
               }
             } catch (_) { /* ignore */ }
           }
+        }
+        if (wf) {
+          await waitForFrontendNodesReady(a, wf);
+          wf = sanitizeWorkflowJson(wf);
         }
         const alreadyLoadedByKitJs =
           window.__kitLoadedWf === info.default_workflow &&

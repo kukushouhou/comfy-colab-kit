@@ -497,6 +497,39 @@ def detect_enhancer_empty_output(
     return saw_enhancer_output_slot
 
 
+def _strip_orphaned_null_class_nodes(prompt_dict: dict[str, Any]) -> int:
+    """Drop isolated zero-input nodes with null/empty `class_type` (e.g. broken MarkdownNote placeholders).
+
+    Real missing execution nodes either have inputs or are referenced by a downstream node's inputs,
+    so they are intentionally preserved to fail loudly in ComfyUI validation.
+    """
+    if not isinstance(prompt_dict, dict):
+        return 0
+    referenced: set[str] = set()
+    for node in prompt_dict.values():
+        if not isinstance(node, dict):
+            continue
+        inps = node.get("inputs")
+        if not isinstance(inps, dict):
+            continue
+        for val in inps.values():
+            if isinstance(val, list) and len(val) >= 1 and val[0] is not None:
+                referenced.add(str(val[0]))
+    to_remove: list[str] = []
+    for nid, node in prompt_dict.items():
+        if not isinstance(node, dict):
+            continue
+        ct = node.get("class_type")
+        has_class = isinstance(ct, str) and bool(ct.strip())
+        inps = node.get("inputs")
+        has_inputs = isinstance(inps, dict) and len(inps) > 0
+        if not has_class and str(nid) not in referenced and not has_inputs:
+            to_remove.append(nid)
+    for nid in to_remove:
+        prompt_dict.pop(nid, None)
+    return len(to_remove)
+
+
 def _randomize_zero_textgen_seeds(prompt_dict: dict[str, Any], *, force_new: bool = False) -> None:
     """Prevent `TextGenerateV2` / `TextGenerate` from locking onto hardcoded `seed=0` ComfyUI cache."""
     if not isinstance(prompt_dict, dict):
@@ -1050,6 +1083,9 @@ class JobManager:
             raise ValueError("prompt must be a non-empty JSON object")
 
         prompt_payload = copy.deepcopy(prompt_dict)
+        stripped = _strip_orphaned_null_class_nodes(prompt_payload)
+        if stripped:
+            log.info("Stripped %d orphaned null-class note node(s) from submitted prompt", stripped)
         has_ref = bool(
             extra_input_filenames
             or input_asset_ids
@@ -1616,6 +1652,9 @@ class JobManager:
             self._publish_job_event(updated, "running")
 
             prompt_to_send = copy.deepcopy(job.get("prompt") or {})
+            stripped = _strip_orphaned_null_class_nodes(prompt_to_send)
+            if stripped:
+                log.info("Stripped %d orphaned null-class note node(s) before dispatching job %s", stripped, job_id)
             ok, retryable, err_msg = await self._rehydrate_inputs(job, prompt_to_send)
             if not ok:
                 new_status = "interrupted" if retryable else "failed"

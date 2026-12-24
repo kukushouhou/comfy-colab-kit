@@ -365,9 +365,32 @@ def setup_model_store(plan):
             print("  model store: tmpfs mount failed -> disk", flush=True)
             return None
     else:
-        sh(f"mount -o remount,size={size_mb}M {root}", check=False, quiet=True)
+        # Colab containers disallow `mount -o remount` on an already-mounted tmpfs.
+        # Reuse /mnt/ram only if it is actually writable and has enough free space for this profile.
+        try:
+            ram_free = shutil.disk_usage(root).free
+        except OSError:
+            ram_free = 0
+        needed_delta = sum(
+            int((m.get("size_gb") or 0) * 1e9)
+            for m in plan["models"]
+            if not os.path.exists(f"{root}/models/{m['dest']}")
+        )
+        min_free = int(needed_delta * 1.1) + (1 * 1000 ** 3)
+        if ram_free < min_free:
+            print(f"  model store: existing {root} free {ram_free / 1e9:.1f} GB < {min_free / 1e9:.1f} GB needed -> disk", flush=True)
+            return None
+        try:
+            probe = f"{root}/.kit_rw_probe"
+            with open(probe, "wb") as f:
+                f.write(b"1")
+            os.unlink(probe)
+        except OSError:
+            print(f"  model store: existing {root} is not writable -> disk", flush=True)
+            return None
     os.makedirs(f"{root}/models", exist_ok=True)
-    print(f"  model store: RAM tmpfs at {root} ({total / 1e9:.1f} GB models, {size_mb / 1024:.0f} GB tmpfs)", flush=True)
+    actual_gb = shutil.disk_usage(root).total / (1024 ** 3)
+    print(f"  model store: RAM tmpfs at {root} ({total / 1e9:.1f} GB models, {actual_gb:.0f} GB tmpfs)", flush=True)
     return root
 
 
@@ -626,13 +649,10 @@ class Downloads:
             links = list(self.pending_links)
             self.pending_links.clear()
         for target, dst in links:
-            try:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                if os.path.islink(dst) or os.path.exists(dst):
-                    os.remove(dst) if os.path.islink(dst) else os.remove(dst)
-                os.symlink(target, dst)
-            except Exception:
-                pass
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(dst) or os.path.exists(dst):
+                os.remove(dst)
+            os.symlink(target, dst)
 
     def _one(self, m):
         if self._stopped.is_set():
@@ -1321,6 +1341,12 @@ app.registerExtension({
         if (!res.ok) res = await fetch("/api/userdata/workflows/" + encodeURIComponent(info.default_workflow));
         if (res.ok) {
           const wf = await res.json();
+          const hasMdNote = Array.isArray(wf?.nodes) && wf.nodes.some(n => n && n.type === "MarkdownNote");
+          for (let j = 0; j < 40; j++) {
+            const reg = window.LiteGraph?.registered_node_types || window.comfyAPI?.litegraph?.LiteGraph?.registered_node_types;
+            if (reg && Object.keys(reg).length > 0 && (!hasMdNote || reg.MarkdownNote)) break;
+            await new Promise(r => setTimeout(r, 150));
+          }
           await app.loadGraphData(wf, true, true, info.default_workflow);
           window.__kitLoadedWf = info.default_workflow;
           sessionStorage.setItem("kit.loaded_wf", info.default_workflow);
@@ -1588,6 +1614,8 @@ def fetch_only():
         dl = Downloads(PLAN["models"], PLAN.get("download_concurrency", 8))
         dl.start()
         dl.wait([m["id"] for m in PLAN["models"]])
+        dl.sync_links()
+        _verify_downloaded_models(PLAN["models"])
     except Exception as e:  # noqa: BLE001
         print(f"KIT_FETCH_FAILED {json.dumps({'workflows': ids, 'error': repr(e)[:300]})}", flush=True)
         return
@@ -1652,6 +1680,39 @@ def _prune_unused_models(keep_dests, extra_roots=None):
                     pass
     if removed_bytes > 0:
         print(f"  pruned {removed_bytes / 1e9:.2f} GB of unused model weights before switch", flush=True)
+    if not extra_roots:
+        for hf_dir in ("/mnt/ram/hf", "/content/hf"):
+            if not os.path.isdir(hf_dir):
+                continue
+            try:
+                entries = os.listdir(hf_dir)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.startswith("node_"):
+                    continue
+                epath = os.path.join(hf_dir, entry)
+                try:
+                    if os.path.isdir(epath) and not os.path.islink(epath):
+                        shutil.rmtree(epath, ignore_errors=True)
+                    else:
+                        os.unlink(epath)
+                except OSError:
+                    pass
+
+
+def _verify_downloaded_models(models):
+    """Verify every required model file exists at its final ComfyUI path and is non-empty."""
+    missing = []
+    for m in models:
+        dst = f"{COMFY}/models/{m['dest']}"
+        try:
+            if not os.path.isfile(dst) or os.path.getsize(dst) <= 0:
+                missing.append(m["dest"])
+        except OSError:
+            missing.append(m["dest"])
+    if missing:
+        raise RuntimeError("missing or empty model file(s) after download: " + ", ".join(missing))
 
 
 def main():
@@ -1764,9 +1825,10 @@ def main():
                      stderr=subprocess.STDOUT, start_new_session=True)
     ts("download_wait")
     with Stage("download"):
-        core = [m["id"] for m in PLAN["models"] if m.get("core")]
-        dl.wait(core if PLAN.get("fast_start", True) else [m["id"] for m in PLAN["models"]])
+        required_models = [m for m in PLAN["models"] if m.get("core")] if PLAN.get("fast_start", True) else list(PLAN["models"])
+        dl.wait([m["id"] for m in required_models])
         dl.sync_links()
+        _verify_downloaded_models(required_models)
     ts("comfy_check")
     with Stage("comfy_boot"):
         for _ in range(300):

@@ -807,14 +807,14 @@ async def test_embed_iframe_proxies_comfyui_when_ready(tmp_path: Path) -> None:
             assert wr.status == 202
             await _wait_for(lambda: app[SESSION].machine.state == State.READY)
 
-            # Top-level GET / still serves wake shell (which mounts iframe src="/?embed=1")
+            # Top-level GET / still serves wake shell (which mounts cache-busted iframe src="/?embed=1&p=...")
             shell_resp = await client.get("/")
             assert shell_resp.status == 200
             shell_html = await shell_resp.text()
-            assert 'const targetUrl="/?embed=1"' in shell_html
+            assert 'const targetUrl=`/?embed=1&p=' in shell_html
 
-            # Same-origin GET /?embed=1 proxies ComfyUI HTML + overlay, stripping ?embed=1 and X-Frame-Options
-            embed_resp = await client.get("/?embed=1")
+            # Same-origin GET /?embed=1&p=tiny&t=123 proxies ComfyUI HTML + overlay, stripping query and X-Frame-Options
+            embed_resp = await client.get("/?embed=1&p=tiny&t=123")
             assert embed_resp.status == 200
             assert "X-Frame-Options" not in embed_resp.headers
             embed_html = await embed_resp.text()
@@ -1001,5 +1001,48 @@ async def test_pillow_large_png_thumbnail_lazy_backfill_and_enhancer_empty_warni
             dis_jid = (await dis_res.json())["job_id"]
             saved_dis = db.get_job(dis_jid, include_prompt=True)
             assert saved_dis["prompt"]["61"]["inputs"]["value"] is False
+        finally:
+            await client.close()
+
+
+@pytest.mark.asyncio
+async def test_strip_orphaned_null_class_note_nodes_preserves_real_missing_nodes(tmp_path: Path) -> None:
+    from gate.app import DB_KEY
+    from gate.queue import _strip_orphaned_null_class_nodes
+
+    # Unit check: isolated null-class note node is stripped, while referenced or input-bearing
+    # missing nodes are preserved so real missing custom nodes still fail loudly.
+    sample = {
+        "2": {"inputs": {}, "class_type": None, "_meta": {"title": "How to use"}},
+        "127": {"inputs": {}, "class_type": "", "_meta": {"title": "MarkdownNote"}},
+        "50": {"inputs": {}, "class_type": None, "_meta": {"title": "UpstreamMissing"}},
+        "51": {"inputs": {"x": ["50", 0]}, "class_type": "RealNode"},
+        "60": {"inputs": {"model": ["51", 0]}, "class_type": None, "_meta": {"title": "MissingWithInputs"}},
+    }
+    removed = _strip_orphaned_null_class_nodes(sample)
+    assert removed == 2
+    assert "2" not in sample
+    assert "127" not in sample
+    assert "50" in sample  # referenced by node 51
+    assert "60" in sample  # has inputs
+
+    # End-to-end check: POST /prompt with an orphaned MarkdownNote placeholder succeeds cleanly
+    async with FakeComfyBackend() as comfy:
+        app, client = _make_gate_client(tmp_path, comfy.base_url)
+        await client.start_server()
+        try:
+            await client.post("/_gate/wake", json={"profile": "tiny"})
+            await _wait_for(lambda: app[SESSION].machine.state == State.READY)
+
+            prompt_with_note = {
+                **_sample_prompt("clean prompt despite broken note", seed=42),
+                "2": {"inputs": {}, "class_type": None, "_meta": {"title": "How to use"}},
+            }
+            resp = await client.post("/prompt", json={"prompt": prompt_with_note})
+            assert resp.status == 200
+            jid = (await resp.json())["job_id"]
+            await _wait_for(lambda: (app[DB_KEY].get_job(jid) or {}).get("status") == "completed")
+            assert len(comfy.submitted_prompts) == 1
+            assert "2" not in comfy.submitted_prompts[0]["prompt"]
         finally:
             await client.close()

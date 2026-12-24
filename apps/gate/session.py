@@ -900,6 +900,8 @@ class Session:
                     if self._fetch_task and not self._fetch_task.done():
                         self._fetch_task.cancel()
                     m.profile = profile_id
+                    if self.upgrade.get("state") == "hunting":
+                        self.upgrade["target_profile"] = profile_id
                     self.workflows = None
                     self.progress = {}
                     self.parallel = {}
@@ -2096,7 +2098,7 @@ class Session:
         saw_rate_limit = False
 
         while True:
-            if self.machine.state != State.READY:
+            if self.machine.state not in (State.READY, State.SWITCHING):
                 raise asyncio.CancelledError()
             cands = [g for g in self._upgrade_candidates if g != (self.active_accelerator or "").upper()]
             if not cands:
@@ -2104,7 +2106,8 @@ class Session:
             if cursor >= len(cands):
                 cursor = 0
             gpu = cands[cursor]
-            eff_pid = self._effective_upgrade_profile_id(gpu, profile.id)
+            base_pid = str(self.upgrade.get("target_profile") or self.machine.profile or profile.id)
+            eff_pid = self._effective_upgrade_profile_id(gpu, base_pid)
             target_prof = self.profiles.get(eff_pid, profile)
             use_high_mem = bool(target_prof.high_mem and gpu in ("A100", "T4", "CPU"))
             aborted_gpu = False
@@ -2115,7 +2118,8 @@ class Session:
                 if gpu not in self._upgrade_candidates:
                     aborted_gpu = True
                     break
-                eff_pid = self._effective_upgrade_profile_id(gpu, profile.id)
+                base_pid = str(self.upgrade.get("target_profile") or self.machine.profile or profile.id)
+                eff_pid = self._effective_upgrade_profile_id(gpu, base_pid)
                 target_prof = self.profiles.get(eff_pid, profile)
                 use_high_mem = bool(target_prof.high_mem and gpu in ("A100", "T4", "CPU"))
                 self.upgrade.update({
@@ -2154,7 +2158,8 @@ class Session:
                         detected, detected_hm = await self._detect_session_specs(name)
                         actual = detected or gpu
                         if actual in self._upgrade_candidates and actual != (self.active_accelerator or "").upper():
-                            act_pid = self._effective_upgrade_profile_id(actual, profile.id)
+                            live_base = str(self.upgrade.get("target_profile") or self.machine.profile or profile.id)
+                            act_pid = self._effective_upgrade_profile_id(actual, live_base)
                             act_prof = self.profiles.get(act_pid, profile)
                             actual_hm = detected_hm or (act_prof.high_mem and actual in ("A100", "T4", "CPU"))
                             entry["state"] = "allocated"
@@ -2282,9 +2287,10 @@ class Session:
         try:
             base_profile = self.profiles[pid]
             alloc_gpu, alloc_hm = await self._allocate_upgrade_vm(standby_name, base_profile)
-            if self.machine.state != State.READY:
+            if self.machine.state not in (State.READY, State.SWITCHING):
                 raise ColabError("primary session stopped during upgrade allocation")
-            target_pid = self._effective_upgrade_profile_id(alloc_gpu, pid)
+            live_base_pid = str(self.upgrade.get("target_profile") or self.machine.profile or pid)
+            target_pid = self._effective_upgrade_profile_id(alloc_gpu, live_base_pid)
             target_profile = self.profiles[target_pid]
             now = self.clock()
             self._accrue()
@@ -2321,7 +2327,7 @@ class Session:
                     got_ready = True
             if not got_ready:
                 raise ColabError("standby setup ended without KIT_READY")
-            if self.machine.state != State.READY:
+            if self.machine.state not in (State.READY, State.SWITCHING):
                 raise ColabError("primary session stopped during standby pre-warm")
 
             ready_now = self.clock()
@@ -2346,6 +2352,10 @@ class Session:
             })
             asyncio.create_task(self.refresh_usage())
         except asyncio.CancelledError:
+            if self.machine.state not in (State.READY, State.SWITCHING) and self.upgrade.get("state") == "hunting":
+                self.upgrade = self._empty_upgrade()
+                self.persist()
+                self.bus.publish("state", self.status())
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning("background upgrade flow failed: %s", exc)
