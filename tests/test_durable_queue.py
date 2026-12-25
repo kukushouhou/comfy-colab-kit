@@ -1046,3 +1046,70 @@ async def test_strip_orphaned_null_class_note_nodes_preserves_real_missing_nodes
             assert "2" not in comfy.submitted_prompts[0]["prompt"]
         finally:
             await client.close()
+
+
+def test_media_center_filter_change_prunes_hidden_selection_before_batch_delete(tmp_path: Path) -> None:
+    import subprocess
+
+    index_path = Path(__file__).resolve().parents[1] / "apps" / "gate" / "web" / "index.html"
+    node_script = r"""
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const extractFn = (name) => {
+  const idx = html.indexOf("function " + name + "(");
+  if (idx < 0) throw new Error("Missing function " + name);
+  let depth = 0, started = false, end = idx;
+  for (let i = idx; i < html.length; i++) {
+    if (html[i] === "{") { depth++; started = true; }
+    else if (html[i] === "}") { depth--; if (started && depth === 0) { end = i + 1; break; } }
+  }
+  return html.slice(idx, end);
+};
+
+const src = [
+  extractFn("getJobOutputs"),
+  extractFn("isVideoOutput"),
+  extractFn("isAudioOutput"),
+  extractFn("getFilteredArchiveJobs"),
+  extractFn("pruneHiddenArchiveSelection"),
+].join("\n");
+
+const archiveState = {
+  tab: "all",
+  mediaType: "all",
+  selected: new Set(),
+  jobs: [
+    { id: "img-1", status: "completed", pinned: false, outputs: [{ filename: "a.png", mime: "image/png" }] },
+    { id: "vid-1", status: "completed", pinned: false, outputs: [{ filename: "b.mp4", mime: "video/mp4" }] },
+  ],
+};
+
+const api = new Function("archiveState", src + "\nreturn { getFilteredArchiveJobs, pruneHiddenArchiveSelection };")(archiveState);
+
+// Reproduce: select image while mediaType=all, switch filter to video, run prune before batch delete
+archiveState.selected.add("img-1");
+archiveState.mediaType = "video";
+const visibleAfterFilter = api.getFilteredArchiveJobs();
+if (visibleAfterFilter.length !== 1 || visibleAfterFilter[0].id !== "vid-1") {
+  throw new Error("Expected only vid-1 visible after video filter");
+}
+const idsBeforeSelectAll = api.pruneHiddenArchiveSelection();
+if (idsBeforeSelectAll.length !== 0 || archiveState.selected.has("img-1")) {
+  throw new Error("Hidden img-1 was NOT pruned from selection!");
+}
+visibleAfterFilter.forEach((j) => archiveState.selected.add(j.id));
+const idsToDelete = api.pruneHiddenArchiveSelection();
+if (JSON.stringify(idsToDelete) !== JSON.stringify(["vid-1"])) {
+  throw new Error("Unexpected delete targets: " + JSON.stringify(idsToDelete));
+}
+if (!html.includes("const ids=pruneHiddenArchiveSelection();")) {
+  throw new Error("Batch handlers must call pruneHiddenArchiveSelection()");
+}
+console.log("BATCH_DELETE_GUARD_OK");
+"""
+    script_file = tmp_path / "test_batch_guard.js"
+    script_file.write_text(node_script, encoding="utf-8")
+    res = subprocess.run(["node", str(script_file), str(index_path)], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, f"failed:\n{res.stdout}\n{res.stderr}"
+    assert "BATCH_DELETE_GUARD_OK" in res.stdout
+

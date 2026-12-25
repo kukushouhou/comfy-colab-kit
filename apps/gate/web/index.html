@@ -2662,12 +2662,32 @@ function observeLazyVideos(container){
  for(const v of vids)lazyMediaObserver.observe(v);
 }
 
+function clearArchiveSelectionUI(){
+ archiveState.selected.clear();
+ document.querySelectorAll("#arch-grid .arch-card.selected").forEach(el=>{
+  el.classList.remove("selected");
+  const chk=el.querySelector(".arch-chk");
+  if(chk)chk.textContent="";
+ });
+ syncArchiveControlsUI();
+}
+
+function pruneHiddenArchiveSelection(visibleJobs){
+ if(!archiveState.selected.size)return[];
+ const visSet=new Set((visibleJobs||getFilteredArchiveJobs()).map(j=>j.id));
+ for(const id of [...archiveState.selected]){
+  if(!visSet.has(id))archiveState.selected.delete(id);
+ }
+ return [...archiveState.selected];
+}
+
 function renderArchiveGrid(){
  const grid=$("arch-grid");
  if(!grid)return;
+ const visibleJobs=getFilteredArchiveJobs();
+ pruneHiddenArchiveSelection(visibleJobs);
  syncArchiveControlsUI();
  grid.className=`arch-grid layout-${archiveState.layout} d-${archiveState.density}`;
- const visibleJobs=getFilteredArchiveJobs();
  if(archiveState.loading&&!archiveState.jobs.length){
   grid.innerHTML=`<div class="arch-empty">${escapeHtml(t("archive_loading"))}</div>`;
   return;
@@ -3312,21 +3332,30 @@ if($("arch-mob-backup-btn"))$("arch-mob-backup-btn").onclick=()=>doArchiveBackup
 document.querySelectorAll("[data-arch-tab]").forEach(btn=>{
  btn.onclick=()=>{
   archiveState.tab=btn.dataset.archTab;
-  archiveState.selected.clear();
-  syncArchiveControlsUI();
+  clearArchiveSelectionUI();
   loadArchiveJobs();
  };
 });
 let archSearchTimer=null;
 if($("arch-search"))$("arch-search").addEventListener("input",e=>{
  archiveState.q=e.target.value.trim();
+ clearArchiveSelectionUI();
  if(archSearchTimer)clearTimeout(archSearchTimer);
  archSearchTimer=setTimeout(()=>loadArchiveJobs(),250);
 });
-const onMediaTypeChange=e=>{archiveState.mediaType=e.target.value||"all";renderArchiveGrid();};
+const onMediaTypeChange=e=>{
+ archiveState.mediaType=e.target.value||"all";
+ archiveState.selected.clear();
+ renderArchiveGrid();
+};
 if($("arch-media-type"))$("arch-media-type").addEventListener("change",onMediaTypeChange);
 if($("arch-mob-media-type"))$("arch-mob-media-type").addEventListener("change",onMediaTypeChange);
-const onProfChange=e=>{archiveState.profile=e.target.value||"";renderArchiveProfiles();loadArchiveJobs();};
+const onProfChange=e=>{
+ archiveState.profile=e.target.value||"";
+ renderArchiveProfiles();
+ clearArchiveSelectionUI();
+ loadArchiveJobs();
+};
 if($("arch-profile-select"))$("arch-profile-select").addEventListener("change",onProfChange);
 if($("arch-mob-profile-select"))$("arch-mob-profile-select").addEventListener("change",onProfChange);
 document.querySelectorAll("[data-arch-layout]").forEach(b=>{
@@ -3352,12 +3381,14 @@ const toggleArchSelect=()=>{
 if($("arch-select-btn"))$("arch-select-btn").onclick=toggleArchSelect;
 if($("arch-mob-select-btn"))$("arch-mob-select-btn").onclick=toggleArchSelect;
 if($("arch-b-all"))$("arch-b-all").onclick=()=>{
+ archiveState.selected.clear();
  getFilteredArchiveJobs().forEach(j=>archiveState.selected.add(j.id));
  renderArchiveGrid();
 };
 if($("arch-b-pin"))$("arch-b-pin").onclick=async()=>{
  const btn=$("arch-b-pin");
- const ids=[...archiveState.selected];
+ const ids=pruneHiddenArchiveSelection();
+ syncArchiveControlsUI();
  if(!ids.length||btn.disabled)return;
  btn.disabled=true;
  let okCnt=0,failCnt=0;
@@ -3375,7 +3406,8 @@ if($("arch-b-pin"))$("arch-b-pin").onclick=async()=>{
 };
 if($("arch-b-del"))$("arch-b-del").onclick=async()=>{
  const btn=$("arch-b-del");
- const ids=[...archiveState.selected];
+ const ids=pruneHiddenArchiveSelection();
+ syncArchiveControlsUI();
  if(!ids.length||btn.disabled)return;
  if(!confirm(lang==="zh"?`确定永久删除已选中的 ${ids.length} 项作品及文件？`:`Permanently delete ${ids.length} selected items?`))return;
  btn.disabled=true;
