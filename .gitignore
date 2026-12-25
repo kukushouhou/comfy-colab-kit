@@ -25,6 +25,7 @@ profiles/custom/*
 # ide & editor
 .idea/
 .vscode/
+.zcode/
 *.swp
 *.swo
 
