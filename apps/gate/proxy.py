@@ -55,6 +55,7 @@ class Proxy:
         self.token_file = token_file
         self.on_activity, self.on_ws_open, self.on_ws_close = on_activity, on_ws_open, on_ws_close
         self._client: aiohttp.ClientSession | None = None
+        self._ws_clients: set[tuple[web.WebSocketResponse, str]] = set()
 
     async def client(self) -> aiohttp.ClientSession:
         if self._client is None or self._client.closed:
@@ -63,8 +64,38 @@ class Proxy:
         return self._client
 
     async def close(self) -> None:
+        for ws, _ in list(self._ws_clients):
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
         if self._client:
             await self._client.close()
+
+    async def close_ws_except(self, is_allowed: Callable[[str], bool]) -> None:
+        for ws, skey in list(self._ws_clients):
+            if not is_allowed(skey):
+                try:
+                    await ws.close(code=4423, message=b"private_task_locked")
+                except Exception:  # noqa: BLE001
+                    pass
+
+    async def clear_comfy_history(self) -> None:
+        if not self.backend:
+            return
+        try:
+            c = await self.client()
+            h = service_headers(self.token_file)
+            h["Origin"] = self.backend
+            async with c.post(
+                self.backend + "/history",
+                headers=h,
+                json={"clear": True},
+                timeout=aiohttp.ClientTimeout(total=4),
+            ):
+                pass
+        except Exception:  # noqa: BLE001
+            pass
 
     def _headers(self, req: web.Request) -> dict[str, str]:
         is_root_doc = req.rel_url.path in ("/", "/index.html")
@@ -152,10 +183,10 @@ class Proxy:
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "status": 0, "error": str(e)}
 
-    async def handle(self, req: web.Request) -> web.StreamResponse:
+    async def handle(self, req: web.Request, *, session_key: str = "") -> web.StreamResponse:
         self.on_activity()
         if req.headers.get("Upgrade", "").lower() == "websocket":
-            return await self._ws(req)
+            return await self._ws(req, session_key=session_key)
         c = await self.client()
         # raw_path keeps percent-encoding: the frontend loads /api/userdata/workflows%2Fx.json and ComfyUI's
         # route only matches when %2F stays encoded (rel_url.path_qs would decode it to a 404).
@@ -184,9 +215,11 @@ class Proxy:
             await resp.write_eof()
             return resp
 
-    async def _ws(self, req: web.Request) -> web.WebSocketResponse:
+    async def _ws(self, req: web.Request, *, session_key: str = "") -> web.WebSocketResponse:
         ws_client = web.WebSocketResponse(heartbeat=30, max_msg_size=0)
         await ws_client.prepare(req)
+        ws_entry = (ws_client, session_key)
+        self._ws_clients.add(ws_entry)
         c = await self.client()
         url = yarl.URL(self.backend.replace("https://", "wss://").replace("http://", "ws://") + req.raw_path,
                        encoded=True)
@@ -213,6 +246,7 @@ class Proxy:
         except aiohttp.ClientError as e:
             log.warning("backend ws failed: %s", e)
         finally:
+            self._ws_clients.discard(ws_entry)
             self.on_ws_close()
             await ws_client.close()
         return ws_client

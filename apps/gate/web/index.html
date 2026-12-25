@@ -582,7 +582,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
 <div id="dropdown-backdrop" class="dropdown-backdrop" style="display:none"></div>
-<header class="site-header">
+<header class="site-header" id="studio-header">
   <div class="nav-container">
     <div class="header-left">
       <a class="brand" href="/" aria-label="Comfy Colab Kit Home">
@@ -761,6 +761,35 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 <div id="studio-move-float" class="studio-move-float" hidden></div>
 <div class="kit-cascade-menu" id="kit-cascade-l1" role="menu" hidden></div>
 <div class="kit-cascade-menu kit-cascade-sub" id="kit-cascade-l2" role="menu" hidden></div>
+<section id="private-task-gate" class="private-task-gate" hidden aria-live="polite">
+  <div class="ptg-card">
+    <div class="ptg-top">
+      <div class="ptg-status">
+        <span class="hunt-pulse"></span>
+        <span id="ptg-status-txt">任务进行中</span>
+      </div>
+      <span class="ptg-gpu" id="ptg-gpu-pill" hidden></span>
+    </div>
+    <div class="ptg-proj-box">
+      <div class="ptg-proj-head">
+        <div class="ptg-proj-title-wrap">
+          <span class="proj-dot" id="ptg-proj-dot"></span>
+          <span class="ptg-proj-name" id="ptg-proj-name"></span>
+        </div>
+        <span class="proj-mode-tag" id="ptg-proj-mode"></span>
+      </div>
+      <p class="ptg-desc" id="ptg-desc">当前实例正在该项目中运行，输入密码或密钥后进入工作台。</p>
+    </div>
+    <div id="ptg-err" class="token-alert-warn" style="display:none;margin:0;border-color:rgba(255,107,74,.45);color:var(--bad)"></div>
+    <form id="ptg-form" autocomplete="off" style="display:flex;flex-direction:column;gap:12px">
+      <div>
+        <label class="token-input-lbl" for="ptg-pwd-inp" id="ptg-pwd-lbl" style="margin-top:0">加密密钥</label>
+        <input type="password" id="ptg-pwd-inp" class="token-text-input" maxlength="128" required />
+      </div>
+      <button type="submit" class="token-btn-primary" id="ptg-submit-btn" style="width:100%">解锁</button>
+    </form>
+  </div>
+</section>
 <main class="gate-main" id="gate-main">
 <section class="card" id="card" aria-live="polite">
   <div class="card-glow"></div>
@@ -1417,8 +1446,14 @@ syncThemeMenuUI();
 // Archive & Queue + Lightbox state (must be initialized before updateLanguageUI() runs)
 const archiveModal=$("archive-modal");
 const lightboxModal=$("lightbox-modal");
-const archiveState={projectId:projectState.activeId||"default",tab:"all",profile:"",mediaType:"all",q:"",layout:localStorage.getItem("kit.hub_layout")||"masonry",density:localStorage.getItem("kit.hub_density")||"md",mobFilterOpen:false,selectMode:false,selected:new Set(),jobs:[],counts:null,profiles:[],storage:null,loading:false,lbJob:null,lbIndex:0,lbSlides:[],lbSlideIdx:-1,lbInfoOpen:window.innerWidth>760};
+const archiveState={projectId:projectState.activeId||"default",loadedProjectId:"",tab:"all",profile:"",mediaType:"all",q:"",layout:localStorage.getItem("kit.hub_layout")||"masonry",density:localStorage.getItem("kit.hub_density")||"md",mobFilterOpen:false,selectMode:false,selected:new Set(),jobs:[],counts:null,profiles:[],storage:null,loading:false,lbJob:null,lbIndex:0,lbSlides:[],lbSlideIdx:-1,lbInfoOpen:window.innerWidth>760};
+const archiveProjectCache=new Map();
+let archiveJobsReqSeq=0,archiveProfilesReqSeq=0,archiveStorageReqSeq=0;
 const reducedMotionQuery=window.matchMedia?window.matchMedia("(prefers-reduced-motion: reduce)"):null;
+
+function isPrivateTaskGated(){
+ return Boolean(S&&S.private_task_gate&&S.private_task_gate.locked);
+}
 
 // Unified Menu State & Backdrop Management
 let projOpen=false,userOpen=false,selectOpen=false;
@@ -2215,8 +2250,96 @@ function formatReason(r){
  return r;
 }
 
+function renderPrivateTaskGate(){
+ const g=S&&S.private_task_gate;
+ const sec=$("private-task-gate");
+ if(!sec||!g||!g.locked)return;
+ const zh=lang==="zh";
+ const isVault=g.project_mode==="vault";
+ if($("ptg-status-txt"))$("ptg-status-txt").textContent=zh?"任务进行中":"Task in Progress";
+ const gpuEl=$("ptg-gpu-pill");
+ if(gpuEl){
+  const gpuTxt=String(g.accelerator||(S&&S.accelerator)||"").trim();
+  gpuEl.hidden=!gpuTxt;
+  gpuEl.textContent=gpuTxt;
+ }
+ if($("ptg-proj-dot"))$("ptg-proj-dot").style.background=g.project_color||"#0EA5E9";
+ if($("ptg-proj-name"))$("ptg-proj-name").textContent=g.project_name||g.project_id||"";
+ if($("ptg-proj-mode")){
+  $("ptg-proj-mode").textContent=projectModeLabel(g.project_mode);
+  $("ptg-proj-mode").className="proj-mode-tag mode-"+(g.project_mode||"vault");
+ }
+ if($("ptg-desc")){
+  $("ptg-desc").textContent=isVault
+   ?(zh?"当前实例正在该项目中运行，输入加密密钥后进入工作台。":"Instance is running in this project. Enter encryption key to continue.")
+   :(zh?"当前实例正在该项目中运行，输入访问密码后进入工作台。":"Instance is running in this project. Enter passcode to continue.");
+ }
+ if($("ptg-pwd-lbl"))$("ptg-pwd-lbl").textContent=isVault?(zh?"加密密钥":"Encryption Key"):(zh?"访问密码":"Passcode");
+ const inp=$("ptg-pwd-inp");
+ if(inp){
+  inp.placeholder=isVault?(zh?"输入加密密钥…":"Enter encryption key…"):(zh?"输入访问密码…":"Enter passcode…");
+ }
+ const btn=$("ptg-submit-btn");
+ if(btn&&!btn.disabled)btn.textContent=zh?"解锁":"Unlock";
+ if(render.lastGatedProjectId!==g.project_id){
+  render.lastGatedProjectId=g.project_id;
+  if(inp)inp.value="";
+  if($("ptg-err")){$("ptg-err").style.display="none";$("ptg-err").textContent="";}
+  setTimeout(()=>inp?.focus(),30);
+ }
+}
+
 function render(){
  if(!S)return;
+ const frame=$("comfy-frame"),mainGate=$("gate-main"),footerEl=$("footer-txt"),hBadge=$("h-badge");
+ if(isPrivateTaskGated()){
+  if(render.readyHideTimer){clearTimeout(render.readyHideTimer);render.readyHideTimer=0;}
+  render.readyMounted=false;
+  render.mountedProfile="";
+  document.body.classList.remove("app-ready");
+  closeAllMenus();
+  [archiveModal,lightboxModal,$("proj-create-modal"),$("proj-unlock-modal"),$("proj-move-modal"),$("notify-modal")].forEach(dlg=>{
+   if(dlg&&dlg.open){try{dlg.close();}catch(_){}}
+  });
+  if($("token-modal"))$("token-modal").style.display="none";
+  if($("passwd-modal"))$("passwd-modal").style.display="none";
+  if(frame){
+   frame.classList.remove("frame-mounted","frame-visible","frame-hidden");
+   frame.style.display="none";
+   if(frame.src&&frame.src!=="about:blank")frame.src="about:blank";
+  }
+  if($("log"))$("log").textContent="";
+  lines=0;
+  logCursor=0;
+  if($("lcount"))$("lcount").textContent=t("lines",{count:0});
+  if($("studio-header"))$("studio-header").style.display="none";
+  if(mainGate)mainGate.style.display="none";
+  if($("easy-studio"))$("easy-studio").hidden=true;
+  if(footerEl)footerEl.style.display="none";
+  if($("studio-move-float"))$("studio-move-float").hidden=true;
+  if($("sess-popover"))$("sess-popover").hidden=true;
+  if($("upg-popover"))$("upg-popover").hidden=true;
+  const ptg=$("private-task-gate");
+  if(ptg)ptg.hidden=false;
+  renderPrivateTaskGate();
+  render.wasPrivateGated=true;
+  document.title=`${lang==="zh"?"任务进行中":"Task in Progress"} · ${t("title")}`;
+  if(window.kitStudio)window.kitStudio.onRender();
+  return;
+ }
+ if(render.wasPrivateGated){
+  render.wasPrivateGated=false;
+  render.lastGatedProjectId="";
+  if($("private-task-gate"))$("private-task-gate").hidden=true;
+  if($("ptg-pwd-inp"))$("ptg-pwd-inp").value="";
+  if($("ptg-err")){$("ptg-err").style.display="none";$("ptg-err").textContent="";}
+  if($("studio-header"))$("studio-header").style.display="";
+  logCursor=0;
+  connect();
+  loadProfiles();
+  refreshProjects().then(()=>checkArchiveHash());
+  fetchMoveTaskStatus();
+ }
  updateUserUI(S.you||null);
  const serverNow = S.server_time ? S.server_time + ((Date.now() - (render.lastSyncTime || Date.now())) / 1000) : (Date.now() / 1000);
  const st=S.state,waking=BOOT.includes(st)||st==="switching",now=serverNow;
@@ -2453,7 +2576,6 @@ function render(){
  }
  document.title=st==="sleeping"?t("title"):`${st==="ready"?t("ready_title"):st==="failed"?t("failed_title"):t("waking_title")} · ${t("title")}`;
 
- const frame=$("comfy-frame"),mainGate=$("gate-main"),footerEl=$("footer-txt"),hBadge=$("h-badge");
  if(st==="ready"){
   document.body.classList.add("app-ready");
   if(window.kitBg&&typeof window.kitBg.setPaused==="function")window.kitBg.setPaused(true);
@@ -2598,8 +2720,14 @@ document.addEventListener("pointerdown",e=>{
  if(panelConfirmTimer&&$("panel-stop-btn")&&!$("panel-stop-btn").contains(e.target))resetPanelStop();
 });
 
+let activeEventSource=null;
 function connect(){
+ if(activeEventSource){
+  try{activeEventSource.close();}catch(_){}
+  activeEventSource=null;
+ }
  const es=new EventSource("/_gate/events?cid="+encodeURIComponent(cid)+"&since="+logCursor);
+ activeEventSource=es;
  es.addEventListener("state",e=>{
   const j=JSON.parse(e.data);
   S=Object.assign({},S||{},j);
@@ -2786,21 +2914,116 @@ function renderArchiveProjectListUI(){
  }
 }
 
+function buildArchiveQueryKey(pinnedOnly,profileId,qStr){
+ return `${pinnedOnly?"1":"0"}|${profileId||""}|${qStr||""}`;
+}
+
+function upsertArchiveProjectCache(pid,patch){
+ if(!pid)return;
+ const p=findProjectById(pid);
+ if(p&&!p.unlocked){
+  archiveProjectCache.delete(pid);
+  return;
+ }
+ const prev=archiveProjectCache.get(pid)||{queryKey:"",jobs:[],counts:null,profiles:[],storage:null,hasJobs:false};
+ const next=Object.assign({},prev,patch||{});
+ if(patch&&Array.isArray(patch.jobs))next.jobs=patch.jobs.slice();
+ if(patch&&Array.isArray(patch.profiles))next.profiles=patch.profiles.slice();
+ archiveProjectCache.set(pid,next);
+}
+
+function evictArchiveProjectCache(pid){
+ if(!pid)return;
+ archiveProjectCache.delete(pid);
+ const lbMatches=Boolean(
+  (archiveState.lbJob&&String(archiveState.lbJob.project_id||"default")===pid)
+  ||(Array.isArray(archiveState.lbSlides)&&archiveState.lbSlides.some(s=>s&&s.job&&String(s.job.project_id||"default")===pid))
+ );
+ if(lbMatches){
+  if(lightboxModal&&lightboxModal.open){try{lightboxModal.close();}catch(_){}}
+  archiveState.lbJob=null;
+  archiveState.lbSlides=[];
+  archiveState.lbSlideIdx=-1;
+  archiveState.lbIndex=0;
+  if($("lb-media"))$("lb-media").innerHTML="";
+  if($("lb-filmstrip"))$("lb-filmstrip").innerHTML="";
+ }
+}
+
+function pruneLockedArchiveCaches(){
+ const unlockedIds=new Set();
+ for(const p of (projectState.list||[])){
+  if(p&&p.unlocked)unlockedIds.add(p.id);
+ }
+ for(const cachedPid of [...archiveProjectCache.keys()]){
+  if(!unlockedIds.has(cachedPid))evictArchiveProjectCache(cachedPid);
+ }
+ if(archiveState.lbJob){
+  const lbPid=String(archiveState.lbJob.project_id||"default");
+  if(!unlockedIds.has(lbPid))evictArchiveProjectCache(lbPid);
+ }
+}
+
+function syncArchiveViewToProject(targetPid,resetProfileOnSwitch=true){
+ ++archiveJobsReqSeq;
+ ++archiveProfilesReqSeq;
+ ++archiveStorageReqSeq;
+ const p=findProjectById(targetPid)||getActiveProjectObj();
+ const nextPid=p.id;
+ const switched=archiveState.loadedProjectId!==nextPid;
+ archiveState.projectId=nextPid;
+ if(switched&&resetProfileOnSwitch)archiveState.profile="";
+ clearArchiveSelectionUI();
+ if(!p.unlocked){
+  evictArchiveProjectCache(nextPid);
+  archiveState.loadedProjectId=nextPid;
+  archiveState.jobs=[];
+  archiveState.counts=null;
+  archiveState.profiles=[];
+  archiveState.storage=null;
+  archiveState.loading=false;
+  return p;
+ }
+ const cached=archiveProjectCache.get(nextPid);
+ const curQKey=buildArchiveQueryKey(archiveState.tab==="pinned",archiveState.profile,archiveState.q);
+ archiveState.loadedProjectId=nextPid;
+ if(cached){
+  archiveState.profiles=Array.isArray(cached.profiles)?cached.profiles.slice():[];
+  archiveState.storage=cached.storage||null;
+  if(cached.hasJobs&&cached.queryKey===curQKey){
+   archiveState.counts=cached.counts||null;
+   archiveState.jobs=cached.jobs.slice();
+   archiveState.loading=false;
+  }else{
+   const unfilteredCounts=(cached.storage&&(cached.storage.counts||cached.storage.queue))||null;
+   archiveState.counts=unfilteredCounts;
+   archiveState.jobs=[];
+   archiveState.loading=true;
+  }
+ }else{
+  archiveState.jobs=[];
+  archiveState.counts=null;
+  archiveState.profiles=[];
+  archiveState.storage=null;
+  archiveState.loading=true;
+ }
+ return p;
+}
+
 async function refreshProjects(){
+ if(isPrivateTaskGated())return;
  try{
   const prevActive=projectState.activeId;
   const res=await api("/_gate/projects");
   if(Array.isArray(res.projects)&&res.projects.length)projectState.list=res.projects;
   if(res.active_project_id)projectState.activeId=res.active_project_id;
+  pruneLockedArchiveCaches();
   if(!findProjectById(archiveState.projectId))archiveState.projectId=projectState.activeId;
   renderProjectSwitcherUI();
   if(archiveModal&&archiveModal.open){
    const curArch=getSelectedArchiveProject();
    if(curArch&&!curArch.unlocked){
-    archiveState.jobs=[];
-    archiveState.counts=null;
-    archiveState.profiles=[];
-    clearArchiveSelectionUI();
+    syncArchiveViewToProject(curArch.id,false);
     renderArchiveSummary();
     renderArchiveProfiles();
     renderArchiveGrid();
@@ -2809,7 +3032,13 @@ async function refreshProjects(){
   if(prevActive!==projectState.activeId&&window.kitStudio?.onProjectChanged){
    window.kitStudio.onProjectChanged();
   }
- }catch(e){console.warn("refreshProjects:",e)}
+ }catch(e){
+  if(e&&e.status===423){
+   api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render();}).catch(()=>{});
+   return;
+  }
+  console.warn("refreshProjects:",e);
+ }
 }
 
 async function switchActiveProject(pid){
@@ -2823,10 +3052,12 @@ async function switchActiveProject(pid){
   const prevActive=projectState.activeId;
   const res=await api("/_gate/projects/active",{method:"POST",body:JSON.stringify({project_id:pid})});
   projectState.activeId=res.active_project_id||pid;
-  archiveState.projectId=projectState.activeId;
+  syncArchiveViewToProject(projectState.activeId,true);
   renderProjectSwitcherUI();
   if(archiveModal&&archiveModal.open){
-   clearArchiveSelectionUI();
+   renderArchiveSummary();
+   renderArchiveProfiles();
+   renderArchiveGrid();
    refreshArchiveAll();
   }
   if(prevActive!==projectState.activeId&&window.kitStudio?.onProjectChanged){
@@ -2845,19 +3076,14 @@ async function switchActiveProject(pid){
 function selectArchiveProject(pid){
  const p=findProjectById(pid);
  if(!p)return;
- archiveState.projectId=p.id;
- archiveState.profile="";
- clearArchiveSelectionUI();
+ syncArchiveViewToProject(p.id,true);
  if($("arch-gate-err")){$("arch-gate-err").style.display="none";$("arch-gate-err").textContent="";}
  if($("arch-gate-pwd"))$("arch-gate-pwd").value="";
  renderArchiveProjectListUI();
+ renderArchiveSummary();
+ renderArchiveProfiles();
+ renderArchiveGrid();
  if(!p.unlocked){
-  archiveState.jobs=[];
-  archiveState.counts=null;
-  archiveState.profiles=[];
-  renderArchiveSummary();
-  renderArchiveProfiles();
-  renderArchiveGrid();
   setTimeout(()=>$("arch-gate-pwd")?.focus(),30);
   return;
  }
@@ -2870,13 +3096,17 @@ async function lockProjectById(pid){
  const prevActive=projectState.activeId;
  try{
   const res=await api(`/_gate/projects/${encodeURIComponent(pid)}/lock`,{method:"POST",body:"{}"});
+  evictArchiveProjectCache(pid);
   if(res.active_project_id)projectState.activeId=res.active_project_id;
+  if(res&&res.private_task_gate&&res.private_task_gate.locked){
+   S=Object.assign({},S||{}, {private_task_gate:res.private_task_gate});
+   render.lastSyncTime=Date.now();
+   render();
+   return;
+  }
   await refreshProjects();
   if(archiveState.projectId===pid){
-   archiveState.jobs=[];
-   archiveState.counts=null;
-   archiveState.profiles=[];
-   clearArchiveSelectionUI();
+   syncArchiveViewToProject(pid,false);
    renderArchiveSummary();
    renderArchiveProfiles();
    renderArchiveGrid();
@@ -2900,10 +3130,16 @@ async function deleteProjectById(pid){
  const prevActive=projectState.activeId;
  try{
   const res=await api(`/_gate/projects/${encodeURIComponent(pid)}`,{method:"DELETE"});
+  evictArchiveProjectCache(pid);
   projectState.activeId=res.active_project_id||"default";
-  archiveState.projectId=projectState.activeId;
+  syncArchiveViewToProject(projectState.activeId,true);
   await refreshProjects();
-  if(archiveModal&&archiveModal.open)await refreshArchiveAll();
+  if(archiveModal&&archiveModal.open){
+   renderArchiveSummary();
+   renderArchiveProfiles();
+   renderArchiveGrid();
+   await refreshArchiveAll();
+  }
   if(prevActive===pid&&window.kitStudio?.onProjectChanged){
    window.kitStudio.onProjectChanged();
   }
@@ -3023,12 +3259,14 @@ if($("proj-create-form")){
    await refreshProjects();
    if(created&&created.id){
     projectState.activeId=created.id;
-    archiveState.projectId=created.id;
+    syncArchiveViewToProject(created.id,true);
    }
    projCreateModal?.close();
    renderProjectSwitcherUI();
    if(archiveModal&&archiveModal.open){
-    clearArchiveSelectionUI();
+    renderArchiveSummary();
+    renderArchiveProfiles();
+    renderArchiveGrid();
     await refreshArchiveAll();
    }
    if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
@@ -3107,6 +3345,52 @@ if($("proj-unlock-form")){
   }
  };
 }
+if($("ptg-form")){
+ $("ptg-form").onsubmit=async(e)=>{
+  e.preventDefault();
+  const g=S&&S.private_task_gate;
+  if(!g||!g.project_id)return;
+  const errBox=$("ptg-err");
+  const subBtn=$("ptg-submit-btn");
+  const pw=$("ptg-pwd-inp")?.value||"";
+  if(errBox){errBox.style.display="none";errBox.textContent="";}
+  if(subBtn)subBtn.disabled=true;
+  try{
+   const res=await api(`/_gate/projects/${encodeURIComponent(g.project_id)}/unlock`,{
+    method:"POST",
+    body:JSON.stringify({secret:pw,set_active:true})
+   });
+   if(res&&res.active_project_id)projectState.activeId=res.active_project_id;
+   if(res&&res.project){
+    const idx=(projectState.list||[]).findIndex(x=>x&&x.id===res.project.id);
+    if(idx>=0)projectState.list[idx]=res.project;
+    else projectState.list.push(res.project);
+   }
+   const fresh=await api("/_gate/status?cid="+encodeURIComponent(cid));
+   S=Object.assign({},S||{},fresh);
+   render.lastSyncTime=Date.now();
+   render();
+   await refreshProjects();
+   syncArchiveViewToProject(projectState.activeId,true);
+   if(archiveModal&&archiveModal.open){
+    renderArchiveProjectListUI();
+    renderArchiveSummary();
+    renderArchiveProfiles();
+    renderArchiveGrid();
+    await refreshArchiveAll();
+   }
+   if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+   const p=findProjectById(g.project_id);
+   const pname=p?projectDisplayName(p):(g.project_name||g.project_id);
+   showToast(lang==="zh"?`已解锁「${pname}」`:`Unlocked "${pname}"`);
+  }catch(err){
+   if(errBox){errBox.textContent=err.message;errBox.style.display="block";}
+  }finally{
+   if(subBtn){subBtn.disabled=false;subBtn.textContent=lang==="zh"?"解锁":"Unlock";}
+  }
+ };
+}
+
 if($("arch-gate-form")){
  $("arch-gate-form").onsubmit=async(e)=>{
   e.preventDefault();
@@ -3354,6 +3638,7 @@ function onMoveTaskUpdate(mv){
  }
  renderMoveProgressUI();
  if(prevSt==="running"&&mv.status!=="running"){
+  archiveProjectCache.clear();
   refreshProjects();
   if(archiveModal&&archiveModal.open)refreshArchiveAll();
   if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
@@ -3361,6 +3646,7 @@ function onMoveTaskUpdate(mv){
 }
 
 async function fetchMoveTaskStatus(){
+ if(isPrivateTaskGated())return;
  try{
   const res=await api("/_gate/jobs/move/status");
   if(res&&res.task&&res.task.status==="running"){
@@ -3373,6 +3659,7 @@ if($("proj-move-submit")){
  $("proj-move-submit").onclick=async()=>{
   const ids=pruneHiddenArchiveSelection();
   const targetId=projectState.moveTargetId;
+  const sourcePid=archiveState.projectId||"default";
   if(!ids.length||!targetId)return;
   const btn=$("proj-move-submit");
   const errBox=$("proj-move-err");
@@ -3383,6 +3670,8 @@ if($("proj-move-submit")){
     method:"POST",
     body:JSON.stringify({job_ids:ids,target_project_id:targetId,background:true})
    });
+   archiveProjectCache.delete(sourcePid);
+   archiveProjectCache.delete(targetId);
    archiveState.selected.clear();
    archiveState.selectMode=false;
    moveTaskState.dismissedTaskId="";
@@ -3581,11 +3870,22 @@ function renderArchiveSummary(){
  const curProj=getSelectedArchiveProject();
  if(curProj&&!curProj.unlocked){
   if($("arch-cnt-completed"))$("arch-cnt-completed").textContent="—";
-  if($("arch-cnt-active"))$("arch-cnt-active").textContent=String(curProj.active_jobs||0);
+  if($("arch-cnt-active"))$("arch-cnt-active").textContent="—";
   if($("arch-cnt-pinned"))$("arch-cnt-pinned").textContent="—";
   return;
  }
- const q=archiveState.counts||st.counts||st.queue||(S&&S.queue)||{};
+ const hasProjScoped=Boolean(curProj&&archiveState.loadedProjectId===curProj.id&&(archiveState.counts||st.counts||st.queue));
+ if(!hasProjScoped&&curProj){
+  const cDone=Number(curProj.completed_jobs||0);
+  const cTotal=Number(curProj.total_jobs||0);
+  const cAct=Math.max(Number(curProj.active_jobs||0),cTotal-cDone);
+  const cPin=Number(curProj.pinned_jobs||0);
+  if($("arch-cnt-completed"))$("arch-cnt-completed").textContent=String(cDone);
+  if($("arch-cnt-active"))$("arch-cnt-active").textContent=String(cAct);
+  if($("arch-cnt-pinned"))$("arch-cnt-pinned").textContent=String(cPin);
+  return;
+ }
+ const q=archiveState.counts||st.counts||st.queue||{};
  const activeCnt=(Number(q.queued)||0)+(Number(q.running)||0)+(Number(q.archiving)||0)+(Number(q.interrupted)||0)+(Number(q.failed)||0)+(Number(q.canceled)||0);
  const pinCnt=curProj&&curProj.pinned_jobs!=null?Number(curProj.pinned_jobs):(archiveState.jobs||[]).filter(j=>j.pinned).length;
  if($("arch-cnt-completed"))$("arch-cnt-completed").textContent=String(q.completed||0);
@@ -3594,7 +3894,8 @@ function renderArchiveSummary(){
 }
 
 function renderArchiveProfiles(){
- const list=archiveState.profiles||[];
+ const curProj=getSelectedArchiveProject();
+ const list=(curProj&&!curProj.unlocked)?[]:(archiveState.profiles||[]);
  const total=list.reduce((acc,p)=>acc+(Number(p.count!=null?p.count:p.total)||0),0);
  const opts=[`<option value="">${escapeHtml(t("archive_all_profiles"))}${total?` (${total})`:""}</option>`];
  for(const p of list){
@@ -3882,65 +4183,123 @@ function renderArchiveGrid(){
 
 async function loadArchiveStorage(){
  const curProj=getSelectedArchiveProject();
- if(curProj&&!curProj.unlocked)return;
- try{
-  const q=curProj?`?project_id=${encodeURIComponent(curProj.id)}`:"";
-  archiveState.storage=await api(`/_gate/storage/status${q}`);
+ const reqPid=curProj?curProj.id:"default";
+ if(curProj&&!curProj.unlocked){
+  archiveState.storage=null;
   renderArchiveSummary();
- }catch(e){console.warn("storage status:",e)}
+  return;
+ }
+ const reqSeq=++archiveStorageReqSeq;
+ try{
+  const q=reqPid?`?project_id=${encodeURIComponent(reqPid)}`:"";
+  const st=await api(`/_gate/storage/status${q}`);
+  const latestProj=findProjectById(reqPid);
+  if(!latestProj||latestProj.unlocked){
+   upsertArchiveProjectCache(reqPid,{storage:st});
+  }
+  if(reqSeq!==archiveStorageReqSeq||archiveState.projectId!==reqPid)return;
+  archiveState.storage=st;
+  renderArchiveSummary();
+ }catch(e){
+  if(e&&e.status===423)evictArchiveProjectCache(reqPid);
+  console.warn("storage status:",e);
+ }
 }
 
 async function loadArchiveProfiles(){
  const curProj=getSelectedArchiveProject();
- if(curProj&&!curProj.unlocked){archiveState.profiles=[];renderArchiveProfiles();return;}
- try{
-  const q=curProj?`?project_id=${encodeURIComponent(curProj.id)}`:"";
-  const res=await api(`/_gate/archive/profiles${q}`);
-  archiveState.profiles=Array.isArray(res)?res:(res.profiles||[]);
+ const reqPid=curProj?curProj.id:"default";
+ if(curProj&&!curProj.unlocked){
+  archiveState.profiles=[];
   renderArchiveProfiles();
- }catch(e){console.warn("archive profiles:",e)}
+  return;
+ }
+ const reqSeq=++archiveProfilesReqSeq;
+ try{
+  const q=reqPid?`?project_id=${encodeURIComponent(reqPid)}`:"";
+  const res=await api(`/_gate/archive/profiles${q}`);
+  const list=Array.isArray(res)?res:(res.profiles||[]);
+  const latestProj=findProjectById(reqPid);
+  if(!latestProj||latestProj.unlocked){
+   upsertArchiveProjectCache(reqPid,{profiles:list});
+  }
+  if(reqSeq!==archiveProfilesReqSeq||archiveState.projectId!==reqPid)return;
+  archiveState.profiles=list;
+  renderArchiveProfiles();
+ }catch(e){
+  if(e&&e.status===423)evictArchiveProjectCache(reqPid);
+  console.warn("archive profiles:",e);
+ }
 }
 
 async function loadArchiveJobs(){
  const curProj=getSelectedArchiveProject();
+ const reqPid=curProj?curProj.id:"default";
  if(curProj&&!curProj.unlocked){
+  evictArchiveProjectCache(reqPid);
   archiveState.jobs=[];
   archiveState.counts=null;
+  archiveState.loading=false;
   renderArchiveSummary();
   renderArchiveGrid();
   return;
  }
+ const reqSeq=++archiveJobsReqSeq;
+ const reqProfile=archiveState.profile||"";
+ const reqQ=archiveState.q||"";
+ const reqPinned=archiveState.tab==="pinned";
+ const reqQKey=buildArchiveQueryKey(reqPinned,reqProfile,reqQ);
  archiveState.loading=true;
  if(!archiveState.jobs.length)renderArchiveGrid();
  try{
   const params=new URLSearchParams();
-  if(curProj&&curProj.id)params.set("project_id",curProj.id);
-  if(archiveState.profile)params.set("profile",archiveState.profile);
-  if(archiveState.q)params.set("q",archiveState.q);
-  if(archiveState.tab==="pinned")params.set("pinned","1");
+  if(reqPid)params.set("project_id",reqPid);
+  if(reqProfile)params.set("profile",reqProfile);
+  if(reqQ)params.set("q",reqQ);
+  if(reqPinned)params.set("pinned","1");
   params.set("limit","120");
   const res=await api(`/_gate/jobs?${params.toString()}`);
-  archiveState.jobs=Array.isArray(res)?res:(res.jobs||[]);
-  archiveState.counts=res.counts||null;
+  const jobs=Array.isArray(res)?res:(res.jobs||[]);
+  const counts=res.counts||null;
+  const latestProj=findProjectById(reqPid);
+  if(!latestProj||latestProj.unlocked){
+   upsertArchiveProjectCache(reqPid,{queryKey:reqQKey,jobs,counts,hasJobs:true});
+  }
+  const curLiveQKey=buildArchiveQueryKey(archiveState.tab==="pinned",archiveState.profile||"",archiveState.q||"");
+  if(reqSeq!==archiveJobsReqSeq||archiveState.projectId!==reqPid||curLiveQKey!==reqQKey)return;
+  archiveState.jobs=jobs;
+  archiveState.counts=counts;
+  archiveState.loadedProjectId=reqPid;
  }catch(e){
   if(e&&e.status===423){
-   archiveState.jobs=[];
-   archiveState.counts=null;
+   evictArchiveProjectCache(reqPid);
+   if(archiveState.projectId===reqPid){
+    archiveState.jobs=[];
+    archiveState.counts=null;
+   }
    await refreshProjects();
+   if(reqSeq!==archiveJobsReqSeq||archiveState.projectId!==reqPid)return;
   }else{
-   showToast(e.message);
+   if(reqSeq===archiveJobsReqSeq&&archiveState.projectId===reqPid)showToast(e.message);
   }
  }finally{
-  archiveState.loading=false;
-  renderArchiveSummary();
-  renderArchiveGrid();
+  const curLiveQKey=buildArchiveQueryKey(archiveState.tab==="pinned",archiveState.profile||"",archiveState.q||"");
+  if(reqSeq===archiveJobsReqSeq&&archiveState.projectId===reqPid&&curLiveQKey===reqQKey){
+   archiveState.loading=false;
+   renderArchiveSummary();
+   renderArchiveGrid();
+  }
  }
 }
 
 async function refreshArchiveAll(){
+ if(isPrivateTaskGated())return;
+ const startPid=archiveState.projectId;
  await refreshProjects();
+ if(archiveState.projectId!==startPid)return;
  const curProj=getSelectedArchiveProject();
  if(curProj&&!curProj.unlocked){
+  syncArchiveViewToProject(curProj.id,false);
   renderArchiveSummary();
   renderArchiveProfiles();
   renderArchiveGrid();
@@ -3961,7 +4320,7 @@ async function jobAction(jobId,action,body){
   const opts={method:"POST"};
   if(body!==undefined)opts.body=JSON.stringify(body);
   await api(`/_gate/jobs/${encodeURIComponent(jobId)}/${action}`,opts);
-  await Promise.all([loadArchiveJobs(),loadArchiveStorage()]);
+  await Promise.all([refreshProjects(),loadArchiveJobs(),loadArchiveStorage()]);
   return true;
  }catch(e){
   showToast(e.message);
@@ -3989,20 +4348,24 @@ async function deleteJobItem(jobId){
     if(cur.job&&cur.job.id&&!cur.job._hydrated){cur.job._hydrated=true;hydrateCurrentLightboxJob(cur.job.id);}
    }
   }
-  await Promise.all([loadArchiveProfiles(),loadArchiveJobs(),loadArchiveStorage()]);
+  await Promise.all([refreshProjects(),loadArchiveProfiles(),loadArchiveJobs(),loadArchiveStorage()]);
  }catch(e){
   showToast(e.message);
  }
 }
 
 function openArchiveModal(){
- if(!archiveModal)return;
+ if(!archiveModal||isPrivateTaskGated())return;
  closeAllMenus();
  archiveState.mobFilterOpen=false;
- archiveState.projectId=projectState.activeId||"default";
+ const targetPid=projectState.activeId||"default";
+ syncArchiveViewToProject(targetPid,true);
+ renderArchiveProjectListUI();
+ renderArchiveSummary();
+ renderArchiveProfiles();
+ renderArchiveGrid();
  if(!archiveModal.open)archiveModal.showModal();
  updateArchiveLanguageUI();
- renderArchiveProjectListUI();
  renderMoveProgressUI();
  refreshArchiveAll();
 }
@@ -4513,6 +4876,7 @@ if($("lb-copy-enhanced"))$("lb-copy-enhanced").onclick=async(e)=>{
 };
 
 function checkArchiveHash(){
+ if(isPrivateTaskGated())return;
  if(location.hash==="#archive"||location.hash==="#queue")openArchiveModal();
 }
 window.addEventListener("hashchange",checkArchiveHash);
@@ -4522,9 +4886,11 @@ render.lastSyncTime=Date.now();
 updateLanguageUI();
 renderCustomSelect();
 render();
-loadProfiles();
-refreshProjects();
-fetchMoveTaskStatus();
+if(!isPrivateTaskGated()){
+ loadProfiles();
+ refreshProjects();
+ fetchMoveTaskStatus();
+}
 connect();
 checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);

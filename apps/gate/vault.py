@@ -545,6 +545,8 @@ class ProjectVaultManager:
         self._session_active_project: dict[str, str] = {}
         self._vault_deks: dict[str, bytearray] = {}
         self._inflight_jobs: dict[str, set[str]] = {}
+        self._gpu_project_id: str = ""
+        self._last_private_gate_pid: str = ""
         self.limiter = LoginAttemptLimiter(max_failures=5, window_s=900.0, lock_s=900.0)
 
     def _now(self, now: float | None = None) -> float:
@@ -753,6 +755,8 @@ class ProjectVaultManager:
         for skey, act_p in list(self._session_active_project.items()):
             if act_p == pid:
                 self._session_active_project[skey] = DEFAULT_PROJECT_ID
+        if self._gpu_project_id == pid:
+            self._gpu_project_id = ""
         self._inflight_jobs.pop(pid, None)
         self._zero_and_drop(self._vault_deks, pid)
 
@@ -805,6 +809,30 @@ class ProjectVaultManager:
         if not session_key:
             return DEFAULT_PROJECT_ID
         return self._session_active_project.get(session_key) or DEFAULT_PROJECT_ID
+
+    def set_gpu_project(self, project_id: str) -> None:
+        pid = str(project_id or "").strip()
+        self._gpu_project_id = "" if (not pid or pid == DEFAULT_PROJECT_ID) else pid
+
+    def get_gpu_project(self) -> str:
+        return self._gpu_project_id
+
+    def has_unlocked_active_session_for(
+        self,
+        project: dict[str, Any] | None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        if not project:
+            return False
+        pid = str(project.get("id") or "")
+        if not pid or str(project.get("mode") or "open") == "open":
+            return False
+        t = self._now(now)
+        for skey, act_pid in list(self._session_active_project.items()):
+            if act_pid == pid and self.is_unlocked(skey, project, touch=False, now=t):
+                return True
+        return False
 
     def unlocked_project_ids(
         self,

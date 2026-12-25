@@ -373,12 +373,24 @@ async def test_session_isolation_and_60min_idle_expiry_blocks_plaintext_fallback
                 async with sess_a.get(f"{base}/_gate/jobs/{job_id}") as r:
                     aid = (await r.json())["outputs"][0]["id"]
 
-                # Browser B cannot see unlocked state, jobs, library assets, profile stats, or raw asset bytes
+                # While Browser A holds GPU on private project `vt_id`, Browser B is completely gated (423)
                 async with sess_b.get(f"{base}/_gate/projects") as r:
+                    assert r.status == 423
+                    assert (await r.json())["error"] == "private_task_locked"
+
+                # Browser A switches active project back to `default` (releasing instance-level GPU gate),
+                # then verify Browser B still has zero access to `vt_id`'s archived contents or counts!
+                async with sess_a.post(f"{base}/_gate/projects/active", json={"project_id": "default"}) as r:
+                    assert r.status == 200
+
+                # Browser B cannot see unlocked state, counts (including active_jobs), jobs, library assets, or raw bytes
+                async with sess_b.get(f"{base}/_gate/projects") as r:
+                    assert r.status == 200
                     b_projs = (await r.json())["projects"]
                     vt_b = next(p for p in b_projs if p["id"] == vt_id)
                     assert vt_b["unlocked"] is False
                     assert vt_b["total_jobs"] == 0
+                    assert vt_b["active_jobs"] == 0
 
                 for locked_url in (
                     f"{base}/_gate/jobs?project_id={vt_id}",
@@ -396,6 +408,10 @@ async def test_session_isolation_and_60min_idle_expiry_blocks_plaintext_fallback
                     assert (await r.json())["jobs"] == []
                 async with sess_b.get(f"{base}/_gate/archive/library") as r:
                     assert (await r.json())["assets"] == []
+
+                # Switch Browser A back to `vt_id` before testing 60-min idle expiry on `kit_active_project=vt_id`
+                async with sess_a.post(f"{base}/_gate/projects/active", json={"project_id": vt_id}) as r:
+                    assert r.status == 200
 
                 # Advance clock by 61 minutes (idle > 3600s) with zero active jobs -> Browser A auto-locks!
                 fake_clock[0] += 3660.0
@@ -614,13 +630,26 @@ async def test_proxy_view_history_isolation_shared_input_delete_and_sleeping_dek
                     out_fn = j_full["outputs"][0]["filename"]
                     shared_inp_id = j_full["inputs"][0]["id"]
 
-                # 3. Unauthorized sess_b cannot read locked job via ComfyUI `/history` or `/view?filename=...`
+                # 3. While sess_a holds GPU on `vt_id`, sess_b is completely blocked (423) on `/history` & `/view`;
+                #    after sess_a switches back to `default`, sess_b STILL cannot read `vt_id`'s `/history` item or `/view`!
+                async with sess_b.get(f"{base}/history") as r:
+                    assert r.status == 423
+                async with sess_b.get(f"{base}/view?filename={out_fn}") as r:
+                    assert r.status == 423
+                async with sess_b.head(f"{base}/view?filename={out_fn}") as r:
+                    assert r.status == 423
+
+                async with sess_a.post(f"{base}/_gate/projects/active", json={"project_id": "default"}) as r:
+                    assert r.status == 200
+
                 async with sess_b.get(f"{base}/history") as r:
                     assert r.status == 200
                     h_all = await r.json()
                     assert prompt_id not in h_all
 
                 async with sess_b.get(f"{base}/view?filename={out_fn}") as r:
+                    assert r.status == 423
+                async with sess_b.head(f"{base}/view?filename={out_fn}") as r:
                     assert r.status == 423
 
                 # 4. Delete `vt_id` project -> `default`'s shared input asset & bytes remain 100% intact!
@@ -930,3 +959,176 @@ async def test_background_batch_move_direct_thumb_reuse_stop_partial_and_vault_r
                 assert len(enc_inp_files) == 1
         finally:
             await server.close()
+
+
+@pytest.mark.asyncio
+async def test_private_gpu_task_gate_blocks_other_browsers_ws_and_masks_locked_counts(tmp_path: Path) -> None:
+    import json as _json
+    import re as _re
+
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            await _force_ready(app, backend.base_url)
+            app[SESSION].active_accelerator = "L4"
+            app[SESSION].publish_runtime_log("comfyui", "sensitive runtime stdout line")
+            base = f"http://127.0.0.1:{server.port}"
+            async with (
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_a,
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_b,
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_c,
+            ):
+                # 1. While Browser A is on `default` (open), Browser B enters freely (`private_task_gate` is None)
+                async with sess_b.get(f"{base}/_gate/status") as r:
+                    assert r.status == 200
+                    assert (await r.json())["private_task_gate"] is None
+
+                # Open a live WebSocket from Browser B before Browser A switches to private project
+                ws_b = await sess_b.ws_connect(f"{base}/ws")
+                assert not ws_b.closed
+
+                # 2. Browser A creates & activates a private project while holding the GPU
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "私密持卡工作区", "mode": "vault", "secret": "gpu-gate-key-888", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    priv_id = (await r.json())["project"]["id"]
+
+                # Browser B's already-open WebSocket MUST be closed immediately by the server!
+                msg = await asyncio.wait_for(ws_b.receive(), timeout=3.0)
+                assert msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED)
+                await _wait_for(lambda: ws_b.closed)
+
+                # 3. Browser B's `/_gate/status` and `/` shell HTML expose ONLY the lock gate (zero logs, zero project list)
+                async with sess_b.get(f"{base}/_gate/status") as r:
+                    assert r.status == 200
+                    st_b = await r.json()
+                    gate_b = st_b["private_task_gate"]
+                    assert gate_b is not None and gate_b["locked"] is True
+                    assert gate_b["project_id"] == priv_id
+                    assert gate_b["project_name"] == "私密持卡工作区"
+                    assert gate_b["project_mode"] == "vault"
+                    assert gate_b["accelerator"] == "L4"
+                    assert st_b["queue"] == {}
+                    assert st_b["profile"] is None
+                    assert st_b["queue_busy"] is False
+                    assert st_b["can_stop"] is False
+                    assert st_b["you"]["can_stop"] is False
+                    assert st_b["you"]["can_wake"] is False
+
+                async with sess_b.get(f"{base}/") as r:
+                    assert r.status == 200
+                    html_b = await r.text()
+                    m = _re.search(r"window\.__INIT__\s*=\s*(\{.*?\});</script>", html_b, _re.S)
+                    assert m is not None
+                    init_obj = _json.loads(m.group(1))
+                    assert init_obj["status"]["private_task_gate"]["locked"] is True
+                    assert init_obj["logs"] == []
+                    assert init_obj["total_logs"] == 0
+                    assert init_obj["projects"]["projects"] == []
+                    assert init_obj["profiles"]["profiles"] == []
+
+                # 4. Browser B is strictly 423-blocked across ALL workspace, proxy, logs, and embed endpoints
+                for blocked_get in (
+                    f"{base}/?embed=1",
+                    f"{base}/_gate/projects",
+                    f"{base}/_gate/jobs",
+                    f"{base}/_gate/archive/library",
+                    f"{base}/_gate/profiles",
+                    f"{base}/history",
+                    f"{base}/queue",
+                    f"{base}/view?filename=any.png",
+                ):
+                    async with sess_b.get(blocked_get) as r:
+                        assert r.status == 423, f"Expected 423 on {blocked_get}, got {r.status}"
+                        assert (await r.json())["error"] == "private_task_locked"
+
+                for blocked_post in (
+                    f"{base}/_gate/logs/pull",
+                    f"{base}/prompt",
+                    f"{base}/_gate/stop",
+                ):
+                    async with sess_b.post(blocked_post, json={}) as r:
+                        assert r.status == 423, f"Expected 423 on {blocked_post}, got {r.status}"
+
+                # New WebSocket attempt from Browser B is rejected with HTTP 423 before upgrade
+                with pytest.raises(aiohttp.WSServerHandshakeError) as ws_exc:
+                    await sess_b.ws_connect(f"{base}/ws")
+                assert ws_exc.value.status == 423
+
+                # 5. Browser B wrong key -> 401; right key (`set_active=True`) -> 200 & enters private workspace!
+                async with sess_b.post(
+                    f"{base}/_gate/projects/{priv_id}/unlock",
+                    json={"secret": "wrong-key", "set_active": True},
+                ) as r:
+                    assert r.status == 401
+
+                async with sess_b.post(
+                    f"{base}/_gate/projects/{priv_id}/unlock",
+                    json={"secret": "gpu-gate-key-888", "set_active": True},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["active_project_id"] == priv_id
+
+                async with sess_b.get(f"{base}/_gate/status") as r:
+                    assert (await r.json())["private_task_gate"] is None
+                async with sess_b.get(f"{base}/_gate/projects") as r:
+                    assert r.status == 200
+
+                # Meanwhile 3rd Browser C (`sess_c`) is STILL gated!
+                async with sess_c.get(f"{base}/_gate/jobs") as r:
+                    assert r.status == 423
+
+                # 6. Insert a queued/interrupted job in `priv_id`, then switch both A and B back to `default`:
+                #    - Browser C is immediately un-gated on `default`;
+                #    - Locked `priv_id` reports `active_jobs == 0`, `total_jobs == 0`, `completed_jobs == 0`, `pinned_jobs == 0`!
+                app[DB_KEY].create_job(
+                    client_prompt_id=str(uuid.uuid4()),
+                    profile_id="tiny",
+                    prompt_json=_sample_prompt(text="interrupted secret job"),
+                    project_id=priv_id,
+                    status="interrupted",
+                )
+                for s_unlocked in (sess_a, sess_b):
+                    async with s_unlocked.post(f"{base}/_gate/projects/active", json={"project_id": "default"}) as r:
+                        assert r.status == 200
+
+                async with sess_c.get(f"{base}/_gate/status") as r:
+                    assert (await r.json())["private_task_gate"] is None
+                async with sess_c.get(f"{base}/_gate/projects") as r:
+                    assert r.status == 200
+                    c_projs = (await r.json())["projects"]
+                    priv_c = next(p for p in c_projs if p["id"] == priv_id)
+                    assert priv_c["unlocked"] is False
+                    assert priv_c["total_jobs"] == 0
+                    assert priv_c["completed_jobs"] == 0
+                    assert priv_c["active_jobs"] == 0
+                    assert priv_c["pinned_jobs"] == 0
+
+                # 7. Re-activate `priv_id` on sess_a, stop GPU, re-wake GPU on `default` via sess_c, then submit `/prompt`
+                #    from sess_a (whose cookie is still `priv_id`) -> gate MUST immediately re-engage for `priv_id`!
+                async with sess_a.post(f"{base}/_gate/projects/active", json={"project_id": priv_id}) as r:
+                    assert r.status == 200
+                async with sess_a.post(f"{base}/_gate/stop", json={}) as r:
+                    assert r.status == 200
+                await _wait_for(lambda: app[SESSION].machine.state == State.SLEEPING)
+
+                async with sess_c.post(f"{base}/_gate/wake", json={"profile": "tiny"}) as r:
+                    assert r.status in (200, 202)
+                await _wait_for(lambda: app[SESSION].machine.state == State.READY)
+                # Before sess_a acts, sess_c woke on `default`, so sess_c is NOT gated
+                async with sess_c.get(f"{base}/_gate/status") as r:
+                    assert (await r.json())["private_task_gate"] is None
+
+                # Now sess_a submits a prompt in its still-active unlocked `priv_id` -> gate immediately re-engages!
+                async with sess_a.post(f"{base}/prompt", json={"prompt": _sample_prompt(text="rebound private job")}) as r:
+                    assert r.status == 200
+                async with sess_c.get(f"{base}/_gate/status") as r:
+                    re_gate = (await r.json())["private_task_gate"]
+                    assert re_gate is not None and re_gate["locked"] is True and re_gate["project_id"] == priv_id
+        finally:
+            await server.close()
+

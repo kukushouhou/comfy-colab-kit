@@ -826,6 +826,12 @@ class JobManager:
             self.vault.release_inflight_job(pid, job["id"])
             if job["status"] in ("completed", "failed", "canceled"):
                 self._notify_terminal(job["id"])
+        gate_cb = getattr(self, "on_private_gate_change", None)
+        if callable(gate_cb) and pid != DEFAULT_PROJECT_ID:
+            try:
+                gate_cb()
+            except Exception:  # noqa: BLE001
+                pass
 
     def queue_summary(
         self, profile_id: str | None = None, *, allowed_project_ids: set[str] | None = None
@@ -846,6 +852,15 @@ class JobManager:
             include_interrupted_retry=self.settings.queue_auto_retry,
             exclude_project_ids=self._locked_vault_project_ids(),
         ) is not None
+
+    def active_executing_project_id(self) -> str:
+        active_jid = self._active_job_id
+        if not active_jid:
+            return ""
+        j = self.db.get_job(active_jid, include_prompt=False)
+        if not j or j.get("status") not in ("running", "archiving"):
+            return ""
+        return str(j.get("project_id") or DEFAULT_PROJECT_ID)
 
     # ── DB hot backup ─────────────────────────────────────────────────────────
     def mark_db_dirty(self) -> None:
@@ -3398,6 +3413,22 @@ class JobManager:
                     cur_j = self.db.get_job(job_id, include_prompt=False)
                     if not cur_j or self._is_terminal_job_state(cur_j):
                         self.vault.release_inflight_job(project_id, job_id)
+            if (
+                proj
+                and proj.get("mode") in ("passcode", "vault")
+                and self.session.machine.state == State.READY
+                and not self.vault.has_unlocked_active_session_for(proj)
+            ):
+                try:
+                    asyncio.get_running_loop().create_task(self.proxy.clear_comfy_history())
+                except RuntimeError:
+                    pass
+            gate_cb = getattr(self, "on_private_gate_change", None)
+            if callable(gate_cb) and project_id != DEFAULT_PROJECT_ID:
+                try:
+                    gate_cb()
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def sync_backend_history(self) -> int:
         """Ingest untracked completed jobs directly from ComfyUI /history into the archive."""

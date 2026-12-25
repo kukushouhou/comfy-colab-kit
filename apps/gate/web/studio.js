@@ -1028,6 +1028,20 @@
     const hdrExt = $("hdr-ext-btn");
     const notifyBtnLbl = $("notify-btn-lbl");
 
+    if (s?.private_task_gate?.locked) {
+      if (modeSeg) modeSeg.hidden = true;
+      if (hdrStop) hdrStop.hidden = true;
+      if (hdrExt) hdrExt.hidden = true;
+      if (frame) {
+        frame.classList.remove("frame-mounted", "frame-visible", "frame-hidden");
+        frame.style.display = "none";
+      }
+      if (studioEl) {
+        studioEl.hidden = true;
+      }
+      return;
+    }
+
     if (notifyBtnLbl) notifyBtnLbl.textContent = isZh() ? "通知" : "Alerts";
     if (btnEasy) {
       btnEasy.textContent = isZh() ? "常规" : "Easy";
@@ -5273,6 +5287,7 @@
     // Live 1s clock updater for session details, hunt timer, cooldown countdown, and upgrade hold timer
     setInterval(() => {
       const s = currentStatus();
+      if (s?.private_task_gate?.locked) return;
       if (s?.state === "ready") {
         const hGpu = $("h-gpu");
         if (hGpu) updateSessionHeaderPill(hGpu, s);
@@ -5360,6 +5375,28 @@
     },
     onRender(serverNow) {
       const s = currentStatus();
+      if (s?.private_task_gate?.locked) {
+        resetProfileStudioState();
+        st.loadedProfileId = "";
+        st.libraryAssets = [];
+        st.runtimeLogs = [];
+        st.unseenLogErrors = 0;
+        st.sessOpen = false;
+        st.upgOpen = false;
+        const easySec = $("easy-studio");
+        if (easySec) easySec.hidden = true;
+        const frame = $("comfy-frame");
+        if (frame) {
+          frame.classList.remove("frame-mounted", "frame-visible", "frame-hidden");
+          frame.style.display = "none";
+        }
+        const sPop = $("sess-popover");
+        if (sPop) sPop.hidden = true;
+        const uPop = $("upg-popover");
+        if (uPop) uPop.hidden = true;
+        closeCascadeMenu();
+        return;
+      }
       if (s?.state) {
         const prevSt = st._prevSessionState;
         if (s.state !== prevSt) {
