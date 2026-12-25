@@ -8,7 +8,7 @@ from dataclasses import replace
 from aiohttp.test_utils import TestClient, TestServer
 
 from gate.app import JOBS, SESSION, build_app
-from gate.colab import ColabError
+from gate.colab import ColabError, is_session_limit_alloc_error
 from gate.config import Settings
 from gate.db import GateDB
 from gate.profiles import load_profile
@@ -544,4 +544,102 @@ async def test_cold_db_defer_init_preserved_and_tunnel_failure_plus_non_owner_re
         assert "comfy-alt" not in colab.live
         assert sess.machine.state == State.FAILED
     finally:
+        await c.close()
+
+
+async def test_upgrade_cancel_never_blocks_lock_plus_preflight_recovery_and_session_limit_badge(tmp_path):
+    """Verify slow standby stop never stalls cancel/start_upgrade under Session.lock,
+    pre-upgrade sessions() failure recovers into Round 1 Card 1, and 'Too many active sessions'
+    records explicit session_limit history state."""
+    assert is_session_limit_alloc_error("colab new failed (1): HTTP 429 Too many active sessions")
+    assert is_session_limit_alloc_error("Maximum number of active sessions reached")
+
+    s = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path / "st_nonblock"),
+        "DEFAULT_PROFILE": "tiny",
+        "COLAB_ALLOC_BACKOFF_S": "0.02",
+        "COLAB_LOOP_COOLDOWN_S": "0.02",
+    })
+
+    class SlowStopAndLimitColab(UpgradeColab):
+        def __init__(self):
+            super().__init__()
+            self.fail_g4_once = False
+            self.slow_stop_gate = asyncio.Event()
+            self.fail_sessions_once = False
+            self.session_limit_g4_once = False
+
+        async def sessions(self):
+            if self.fail_sessions_once:
+                self.fail_sessions_once = False
+                raise ColabError("colab sessions failed: SSLEOFError unexpected eof")
+            return await super().sessions()
+
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            if name != "comfy" and accelerator == "G4" and self.session_limit_g4_once:
+                self.session_limit_g4_once = False
+                raise ColabError("colab new failed (1): HTTP 429 Too many active sessions")
+            await asyncio.sleep(self.new_delay)
+            self.live.add(name)
+            self.live_details[name] = {"hardware": accelerator, "accelerator": accelerator}
+
+        async def stop(self, name):
+            self.calls.append(f"stop:{name}")
+            if name == "comfy-alt" and not self.slow_stop_gate.is_set():
+                await self.slow_stop_gate.wait()
+            self.live.discard(name)
+
+    colab = SlowStopAndLimitColab()
+    app = build_app(s, colab, _make_profiles(), run_background=False, run_dispatcher=False)
+    c = TestClient(TestServer(app))
+    await c.start_server()
+    try:
+        await c.post("/_gate/wake", json={"profile": "tiny", "accelerators": ["L4"]})
+        sess = app[SESSION]
+        await wait_for(lambda: sess.machine.state == State.READY)
+
+        # Allocate G4 standby to ready state
+        r1 = await c.post("/_gate/upgrade/start", json={"accelerators": ["G4"], "hold_minutes": 10})
+        assert r1.status == 200
+        await wait_for(lambda: sess.upgrade.get("state") == "ready")
+
+        # Cancel while standby stop hangs on slow_stop_gate: cancel + immediate re-start MUST NOT block Session.lock!
+        t0 = asyncio.get_running_loop().time()
+        rc = await c.post("/_gate/upgrade/cancel")
+        assert rc.status == 200
+        assert (await rc.json())["upgrade"]["state"] == "idle"
+        assert (asyncio.get_running_loop().time() - t0) < 0.85
+
+        # Immediate re-start while slow_stop_gate is still blocking old standby shutdown,
+        # THEN cancel this new hunt -> asyncio.shield MUST protect the background standby stop from cancellation!
+        r_mid = await c.post("/_gate/upgrade/start", json={"accelerators": ["G4"], "hold_minutes": 10})
+        assert r_mid.status == 200
+        rc_mid = await c.post("/_gate/upgrade/cancel")
+        assert rc_mid.status == 200
+        assert sess._upgrade_stop_task is not None and not sess._upgrade_stop_task.done()
+        assert not sess._upgrade_stop_task.cancelled()
+
+        # Immediate re-start with transient sessions() error + G4 "Too many active sessions" -> fallback to A100
+        colab.fail_sessions_once = True
+        colab.session_limit_g4_once = True
+        t1 = asyncio.get_running_loop().time()
+        r2 = await c.post("/_gate/upgrade/start", json={"accelerators": ["G4", "A100"], "hold_minutes": 15})
+        assert r2.status == 200
+        r2_body = await r2.json()
+        assert r2_body["upgrade"]["state"] == "hunting"
+        assert r2_body["upgrade"]["round"] == 1
+        assert (asyncio.get_running_loop().time() - t1) < 0.25
+
+        # Release the old standby stop -> new hunt proceeds cleanly, records session_limit on G4, and allocates A100!
+        colab.slow_stop_gate.set()
+        await wait_for(lambda: sess.upgrade.get("state") == "ready")
+        assert sess.upgrade["allocated_gpu"] == "A100"
+        assert sess.upgrade["attempts_total"] == 2
+        hist_states = {(h["gpu"], h["state"]) for h in sess.upgrade_history}
+        assert ("G4", "session_limit") in hist_states
+        assert ("A100", "allocated") in hist_states
+    finally:
+        colab.slow_stop_gate.set()
         await c.close()

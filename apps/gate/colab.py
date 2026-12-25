@@ -91,8 +91,22 @@ class ColabCLI:
         try:
             out, _ = await asyncio.wait_for(proc.communicate(stdin.encode() if stdin else None), timeout)
         except asyncio.TimeoutError as e:
-            proc.kill()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
             raise ColabError(f"colab {args[0]} timed out") from e
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
         text = out.decode(errors="replace")
         if proc.returncode:
             raise ColabError(f"colab {args[0]} failed ({proc.returncode}): {text[-500:]}")
@@ -326,6 +340,15 @@ _TRANSIENT_NETWORK_MARKERS = (
     "temporary failure in name resolution",
     "name or service not known",
 )
+_SESSION_LIMIT_MARKERS = (
+    "too many active sessions",
+    "too many sessions",
+    "maximum number of active sessions",
+    "max active sessions",
+    "active session limit",
+    "maximum concurrent sessions",
+    "concurrent session limit",
+)
 _RETRYABLE_ALLOC_MARKERS = (
     "502",
     "503",
@@ -343,6 +366,7 @@ _RETRYABLE_ALLOC_MARKERS = (
     "readtimeout",
     "assignment",
     "quota",
+    *_SESSION_LIMIT_MARKERS,
     *_TRANSIENT_NETWORK_MARKERS,
 )
 _RATE_LIMIT_MARKERS = (
@@ -399,6 +423,14 @@ def is_retryable_alloc_error(err: Exception | str) -> bool:
         return True
     spaced, compact = _normalize_error_text(err)
     return any(m in spaced or m in compact for m in _RETRYABLE_ALLOC_MARKERS)
+
+
+def is_session_limit_alloc_error(err: Exception | str) -> bool:
+    """Return True when Colab rejects provisioning because the account hit its concurrent active session cap."""
+    if is_fatal_alloc_error(err):
+        return False
+    spaced, compact = _normalize_error_text(err)
+    return any(m in spaced or m in compact for m in _SESSION_LIMIT_MARKERS)
 
 
 def is_rate_limit_alloc_error(err: Exception | str) -> bool:

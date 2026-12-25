@@ -136,6 +136,24 @@
     return typeof S !== "undefined" ? S : null;
   }
 
+  function applyUpgradePatch(upgPayload, extraFields = null) {
+    if (typeof S !== "undefined" && S) {
+      if (upgPayload && typeof upgPayload === "object") {
+        S.upgrade = upgPayload;
+      }
+      if (extraFields && typeof extraFields === "object") {
+        Object.assign(S, extraFields);
+      }
+    }
+  }
+
+  function effectiveUpgradeState(sOrUpg) {
+    const raw = (sOrUpg && typeof sOrUpg === "object" && "upgrade" in sOrUpg)
+      ? (sOrUpg.upgrade?.state || "idle")
+      : (sOrUpg?.state || "idle");
+    return raw === "stopping" ? "idle" : raw;
+  }
+
   function currentProfiles() {
     return typeof profiles !== "undefined" && Array.isArray(profiles) ? profiles : [];
   }
@@ -826,6 +844,7 @@
         timeout: "请求超时",
         network: "网络波动",
         rate_limited: "限流退避",
+        session_limit: "并发受限",
         loop: "冷却后回队首",
         skipped: "已跳过",
         allocated: "已分配",
@@ -838,6 +857,7 @@
       timeout: "Timeout",
       network: "Network blip",
       rate_limited: "Rate limited",
+      session_limit: "Session limit",
       loop: "Looping to head",
       skipped: "Skipped",
       allocated: "Allocated",
@@ -1381,7 +1401,7 @@
 
   function updateSessionHeaderPill(hGpu, s) {
     const compactMobile = (window.innerWidth || 1280) <= 640;
-    const upgActive = Boolean(s.upgrade?.state && s.upgrade.state !== "idle");
+    const upgActive = effectiveUpgradeState(s) !== "idle";
     const remSec = calcLiveSessionRemainingSec(s);
     const remMins = remSec != null ? Math.max(0, Math.floor(remSec / 60)) : null;
     const isWarn = Boolean(s.warn || (remMins != null && remMins <= 10));
@@ -1530,7 +1550,7 @@
         ? s.can_upgrade
         : ((s.can_wake !== false && s.can_stop !== false) || s.you?.owner)
     );
-    const upgState = s.upgrade?.state || "idle";
+    const upgState = effectiveUpgradeState(s);
     const acfg = s.auto_stop || {};
     const busyQueue = Boolean(
       s.queue_busy
@@ -2126,7 +2146,7 @@
       return;
     }
     const upg = s.upgrade || { state: "idle" };
-    const uState = upg.state || "idle";
+    const uState = effectiveUpgradeState(upg);
     const showBarTrig = uState !== "idle";
     wrap.hidden = !showBarTrig;
     if (cap) cap.classList.toggle("has-upg", showBarTrig);
@@ -2157,7 +2177,7 @@
   function renderUpgradePopoverBody(pop, s, upg) {
     const curGpu = s.accelerator || "GPU";
     const activePid = s.profile || currentSelectedProfileId();
-    const uState = upg.state || "idle";
+    const uState = effectiveUpgradeState(upg);
     ensureUpgradeQueue(curGpu);
     const catalogMap = new Map(serverGpus().map((g) => [g.id, g]));
     const hasBusyJob = st.jobs.some((j) => ["running", "archiving", "queued"].includes(j.status))
@@ -2170,6 +2190,7 @@
       hold: st.upgHoldMin,
       busy: st.upgActionBusy,
       hasBusyJob,
+      err: upg.error || "",
       profsLen: currentProfiles().length,
       q: (st.upgQueue || []).map((x) => [x.id, x.enabled, st.upgGpuProfiles[x.id] || ""]),
       cands: upg.candidates || [],
@@ -2177,6 +2198,7 @@
       curTry: upg.current_gpu || "",
       phase: upg.phase || "",
       round: upg.round || 0,
+      attTot: upg.attempts_total || 0,
       alloc: upg.allocated_gpu || "",
       tgtPid: upg.target_profile || "",
       pct: upg.progress?.pct ?? null,
@@ -2196,92 +2218,165 @@
       const enabledIds = st.upgQueue.filter((x) => x.enabled).map((x) => x.id);
       const curModelLbl = isZh() ? "当前模型" : "Current";
       const activeProfObj = findProfileById(activePid);
+      let rankNo = 0;
       const rowsHtml = st.upgQueue.map((item, idx) => {
         const meta = catalogMap.get(item.id) || { id: item.id, vram: "" };
         const ovPid = st.upgGpuProfiles[item.id] || "";
         const ovProf = (ovPid && ovPid !== activePid) ? findProfileById(ovPid) : null;
+        const badgeNum = item.enabled ? (++rankNo) : null;
         const chipBtn = `
-          <button type="button" class="gpu-prof-chip ${ovProf ? "custom" : ""}" data-upg-prof-gpu="${esc(item.id)}" title="${esc(ovProf ? `${ovProf.title} ${ovProf.quant || ""}`.trim() : (isZh() ? "点击为该显卡单独指定切换后的模型预设" : "Assign model for this GPU"))}">
+          <button type="button" class="gpu-prof-chip upg-inline-chip ${ovProf ? "custom" : ""}" data-upg-prof-gpu="${esc(item.id)}" title="${esc(ovProf ? `${ovProf.title} ${ovProf.quant || ""}`.trim() : (isZh() ? "点击为该显卡单独指定切换后的模型预设" : "Assign model for this GPU"))}">
             ${formatGpuProfileChipHtml(ovProf, curModelLbl, activeProfObj)}
           </button>
         `;
         return `
-          <div class="upg-gpu-row ${item.enabled ? "enabled" : ""} ${ovProf ? "has-custom-prof" : ""}">
-            <div class="upg-gpu-top">
-              <label class="upg-gpu-lbl">
-                <input type="checkbox" data-upg-chk="${idx}" ${item.enabled ? "checked" : ""}>
-                <span class="upg-gpu-name">${esc(item.id)}</span>
-                <span class="upg-gpu-vram">${esc(meta.vram || "")}</span>
-              </label>
-              <div class="upg-order-btns" style="align-items:center;gap:5px">
-                ${ovProf ? "" : chipBtn}
+          <div class="upg-gpu-row ${item.enabled ? "enabled" : "disabled"}">
+            <label class="upg-gpu-lbl">
+              <input type="checkbox" data-upg-chk="${idx}" ${item.enabled ? "checked" : ""}>
+              <span class="upg-rank-badge ${badgeNum ? "active" : ""}">${badgeNum || "·"}</span>
+              <span class="upg-gpu-name">${esc(item.id)}</span>
+              ${meta.vram ? `<span class="upg-gpu-vram">${esc(meta.vram)}</span>` : ""}
+            </label>
+            <div class="upg-row-right">
+              ${chipBtn}
+              <div class="upg-order-btns">
                 <button type="button" class="upg-order-btn" data-upg-up="${idx}" ${idx === 0 ? "disabled" : ""}>↑</button>
                 <button type="button" class="upg-order-btn" data-upg-dn="${idx}" ${idx === st.upgQueue.length - 1 ? "disabled" : ""}>↓</button>
               </div>
             </div>
-            ${ovProf ? `<div class="gpu-q-subrow">${chipBtn}</div>` : ""}
           </div>
         `;
       }).join("");
 
       const holdPills = [5, 10, 15, 30].map((m) =>
-        `<button type="button" class="easy-choice-pill ${st.upgHoldMin === m ? "active" : ""}" data-upg-hold="${m}" style="height:26px;padding:0 8px;font-size:11.5px">${m} ${isZh() ? "分钟" : "m"}</button>`
+        `<button type="button" class="easy-choice-pill ${st.upgHoldMin === m ? "active" : ""}" data-upg-hold="${m}" style="height:26px;padding:0 8px;font-size:11.5px">${m}${isZh() ? "分" : "m"}</button>`
       ).join("");
+
+      const errBanner = upg.error
+        ? `<div class="upg-err-banner">${esc(upg.error)}</div>`
+        : "";
 
       pop.innerHTML = `
         <div class="upg-head">
           <span class="upg-head-title">${esc(isZh() ? `后台抢更高配显卡（当前 ${curGpu} 照常使用）` : `Hunt Higher GPU (keep ${curGpu} live)`)}</span>
           <button type="button" class="easy-asset-close" id="upg-close-btn">✕</button>
         </div>
+        ${errBanner}
         ${rowsHtml ? `<div class="upg-gpu-grid">${rowsHtml}</div>` : `<div class="upg-hold-hint">${isZh() ? "暂无其他可选显卡档位" : "No other GPU tiers available"}</div>`}
-        <div class="upg-hold-row">
-          <div>
-            <div style="font-size:12px;font-weight:600">${isZh() ? "新卡就绪后为你保留等待的时长" : "Hold time once ready"}</div>
-            <div class="upg-hold-hint">${esc(isZh() ? `超时未切自动释放新卡（不打断 ${curGpu}）；任务没跑完可随时点「稍后再切」加时` : "Auto-releases standby VM on timeout without interrupting active VM.")}</div>
+        <div class="upg-foot-row">
+          <div class="upg-hold-inline" title="${esc(isZh() ? `超时未切自动释放新卡，不打断当前 ${curGpu}；任务未跑完可随时加时保留` : "Auto-releases standby VM on timeout without interrupting active VM.")}">
+            <span class="upg-hold-lbl">${isZh() ? "新卡保留" : "Hold"}</span>
+            <div class="easy-pill-choices">${holdPills}</div>
           </div>
-          <div class="easy-pill-choices">${holdPills}</div>
-        </div>
-        <div class="upg-actions" style="justify-content:flex-end">
           <button type="button" class="upg-btn-primary" id="upg-start-btn" ${enabledIds.length === 0 || st.upgActionBusy ? "disabled" : ""}>
-            ${esc(isZh() ? "开始抢卡" : "Start Hunt")}
+            ${esc(st.upgActionBusy ? (isZh() ? "启动中…" : "Starting…") : (isZh() ? "开始抢卡" : "Start Hunt"))}
           </button>
         </div>
       `;
     } else if (uState === "hunting") {
       const cands = Array.isArray(upg.candidates) ? upg.candidates : [];
       const gpMap = upg.gpu_profiles || {};
-      const pills = cands.map((g) => {
-        const active = g === upg.current_gpu && upg.phase === "trying";
-        const mappedProf = gpMap[g] && gpMap[g] !== activePid ? findProfileById(gpMap[g]) : null;
-        const pTag = mappedProf ? ` · ${mappedProf.title}${mappedProf.quant ? ` [${mappedProf.quant}]` : ""}` : "";
-        return `<span class="hunt-step-pill ${active ? "active" : ""}">${esc(g)}${esc(pTag)}${active ? (isZh() ? " 申请中" : " trying") : ""}</span>`;
-      }).join('<span class="hunt-step-arrow">→</span>');
-      const hist = Array.isArray(upg.history) ? upg.history.slice(0, 20) : [];
-      const histRows = hist.map((h) => {
-        const d = new Date((h.ts || 0) * 1000);
-        const tStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
-        const stLbl = h.state === "trying" ? (isZh() ? "申请中" : "Trying")
-          : h.state === "allocated" ? (isZh() ? "已抢到" : "Allocated")
-          : h.state === "network" ? (isZh() ? "网络波动" : "Network")
-          : h.state === "rate_limited" ? (isZh() ? "冷却限流" : "Rate limit")
-          : (isZh() ? "无空闲" : "Full");
+      const allHist = Array.isArray(upg.history) ? upg.history : [];
+      const hist = allHist.slice(0, 20);
+      const totalAttempts = Math.max(Number(upg.attempts_total) || 0, allHist.length);
+      const isPreflight = allHist.length === 0 && !upg.current_gpu;
+      const isCooldown = !isPreflight && !upg.current_gpu;
+      const activeRound = Math.max(1, Number(upg.round) || 1);
+      const firstGpu = cands[0] || "";
+      const focusGpu = (isPreflight || isCooldown) ? firstGpu : (upg.current_gpu || firstGpu);
+      const activeProfObj = findProfileById(activePid);
+      const focusMappedPid = focusGpu && gpMap[focusGpu] ? gpMap[focusGpu] : activePid;
+      const focusProfObj = findProfileById(focusMappedPid) || activeProfObj;
+      const focusLabel = (focusGpu && gpMap[focusGpu] && gpMap[focusGpu] !== activePid && focusProfObj)
+        ? focusProfObj.title
+        : (focusProfObj ? `${isZh() ? "当前模型 · " : "Current · "}${focusProfObj.title}` : (isZh() ? "当前模型" : "Current"));
+      const focusQuant = focusProfObj?.quant || "";
+
+      const chainHtml = cands.map((g, i) => {
+        const isCurrentTry = !isPreflight && g === upg.current_gpu && upg.phase === "trying";
+        const isNextSwitch = !isPreflight && g === upg.current_gpu && upg.phase !== "trying";
+        const isNextFirst = (isPreflight || isCooldown) && i === 0;
+        const mappedProf = gpMap[g] && gpMap[g] !== activePid ? findProfileById(gpMap[g]) : activeProfObj;
+        const qTag = mappedProf?.quant ? `<span class="upg-pill-quant">${esc(mappedProf.quant)}</span>` : "";
+        let cls = "upg-cand-pill";
+        if (isCurrentTry) cls += " active";
+        else if (isNextFirst || isNextSwitch) cls += " next-first";
+        const arrow = i > 0 ? `<span class="hunt-step-arrow">→</span>` : "";
         return `
-          <div class="hunt-h-row">
-            <span class="hunt-h-left"><span>${esc(tStr)} · ${isZh() ? `第${Number(h.round) || 1}轮` : `R${Number(h.round) || 1}`}</span><span class="hunt-h-gpu">${esc(h.gpu)}</span></span>
-            <span class="hunt-h-st ${esc(h.state)}">${esc(stLbl)}</span>
-          </div>
+          ${arrow}
+          <span class="${cls}">
+            ${isCurrentTry ? `<span class="upg-pill-dot"></span>` : ""}
+            <span>${esc(g)}</span>
+            ${qTag}
+          </span>
         `;
       }).join("");
+
+      const histBodyHtml = isPreflight
+        ? `
+          <div class="upg-preflight-row">
+            <span class="upg-preflight-left">
+              <span class="upg-mini-spin"></span>
+              <span class="upg-preflight-txt">${isZh() ? "正在准备后台环境，即将申请首张候选卡" : "Preparing background session, requesting"} <b>${esc(firstGpu || "GPU")}</b></span>
+            </span>
+            <span class="hunt-h-st trying">${isZh() ? "准备中" : "Preparing"}</span>
+          </div>
+        `
+        : hist.map((h) => {
+            const d = new Date((h.ts || 0) * 1000);
+            const tStr = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+            const stLbl = h.state === "trying" ? (isZh() ? "申请中" : "Trying")
+              : h.state === "allocated" ? (isZh() ? "已抢到" : "Allocated")
+              : h.state === "session_limit" ? (isZh() ? "并发受限" : "Session limit")
+              : h.state === "network" ? (isZh() ? "网络波动" : "Network")
+              : h.state === "rate_limited" ? (isZh() ? "冷却限流" : "Rate limit")
+              : h.state === "timeout" ? (isZh() ? "请求超时" : "Timeout")
+              : (isZh() ? "无空闲" : "Full");
+            return `
+              <div class="hunt-h-row">
+                <span class="hunt-h-left"><span>${esc(tStr)} · ${isZh() ? `第${Number(h.round) || 1}轮` : `R${Number(h.round) || 1}`}</span><span class="hunt-h-gpu">${esc(h.gpu)}</span></span>
+                <span class="hunt-h-st ${esc(h.state)}">${esc(stLbl)}</span>
+              </div>
+            `;
+          }).join("");
+
+      const sawSessionLimit = allHist.some((h) => h.state === "session_limit");
+      const limitNoteHtml = sawSessionLimit
+        ? `<div class="upg-err-banner">${esc(isZh() ? "Colab 返回账号并发实例已达上限；已持有显卡时申请第 2 台受当前订阅档位与高配卡动态配额限制。" : "Colab rejected a 2nd concurrent GPU session for this account tier.")}</div>`
+        : "";
+      const holdMin = Number(upg.hold_minutes) || st.upgHoldMin || 10;
+      const focusTitlePrefix = isPreflight
+        ? (isZh() ? "首卡预设：" : "First target:")
+        : isCooldown
+          ? (isZh() ? "冷却后首卡预设：" : "Next after cooldown:")
+          : (isZh() ? "当前申请预设：" : "Target preset:");
 
       pop.innerHTML = `
         <div class="upg-head">
           <span class="upg-head-title"><span class="hunt-pulse"></span><span>${esc(isZh() ? `后台静默抢卡中 · 当前 ${curGpu} 不受影响` : `Background hunt active (${curGpu} unaffected)`)}</span></span>
           <button type="button" class="easy-asset-close" id="upg-close-btn">✕</button>
         </div>
-        <div class="hunt-stepper">${pills}</div>
-        ${histRows ? `<div class="hunt-history-card"><div class="hunt-history-list" style="max-height:140px">${histRows}</div></div>` : ""}
-        <div class="upg-actions" style="justify-content:flex-end">
-          <button type="button" class="upg-btn-danger" id="upg-cancel-btn" ${st.upgActionBusy ? "disabled" : ""}>${isZh() ? "停止抢卡" : "Stop Hunt"}</button>
+        <div class="upg-cand-chain">${chainHtml}</div>
+        ${focusGpu ? `
+          <div class="upg-focus-preset">
+            <span class="upg-focus-lbl">${focusTitlePrefix}</span>
+            <span class="upg-focus-title">${esc(focusLabel)}</span>
+            ${focusQuant ? `<span class="kit-quant-badge">${esc(focusQuant)}</span>` : ""}
+          </div>
+        ` : ""}
+        <div class="hunt-history-card">
+          <div class="hunt-history-head">
+            <b>${esc(isZh() ? `抢卡记录 · 第 ${activeRound} 轮` : `Hunt History · Round ${activeRound}`)}</b>
+            <span>${esc(totalAttempts > 0 ? (isZh() ? `已尝试 ${totalAttempts} 次` : `${totalAttempts} attempts`) : (isZh() ? "即将发起第 1 次申请" : "Starting 1st request"))}</span>
+          </div>
+          <div class="hunt-history-list" style="max-height:132px">${histBodyHtml}</div>
+        </div>
+        ${limitNoteHtml}
+        <div class="upg-foot-row" style="border-top:0;padding-top:2px">
+          <span class="upg-hold-hint">${esc(isZh() ? `新卡就绪后保留 ${holdMin} 分钟待你确认切换` : `Holds new GPU for ${holdMin}m once ready`)}</span>
+          <button type="button" class="upg-btn-danger" id="upg-cancel-btn" ${st.upgActionBusy ? "disabled" : ""}>
+            ${esc(st.upgActionBusy ? (isZh() ? "停止中…" : "Stopping…") : (isZh() ? "停止抢卡" : "Stop Hunt"))}
+          </button>
         </div>
       `;
     } else if (uState === "warming" || uState === "switching") {
@@ -2422,11 +2517,12 @@
     if (startBtn) {
       startBtn.onclick = async () => {
         const accels = (st.upgQueue || []).filter((x) => x.enabled).map((x) => x.id);
-        if (!accels.length) return;
+        if (!accels.length || st.upgActionBusy) return;
         const activePid = currentStatus()?.profile || currentSelectedProfileId();
         st.upgActionBusy = true;
+        syncHeaderAndViewport();
         try {
-          await gateApi("/_gate/upgrade/start", {
+          const res = await gateApi("/_gate/upgrade/start", {
             method: "POST",
             body: JSON.stringify({
               accelerators: accels,
@@ -2434,6 +2530,9 @@
               gpu_profiles: getGpuProfilesForUpgrade(activePid),
             }),
           });
+          if (res?.upgrade) {
+            applyUpgradePatch(res.upgrade);
+          }
         } catch (err) {
           alert(err.message);
         } finally {
@@ -2446,9 +2545,14 @@
     const cancelBtn = pop.querySelector("#upg-cancel-btn");
     if (cancelBtn) {
       cancelBtn.onclick = async () => {
+        if (st.upgActionBusy) return;
         st.upgActionBusy = true;
+        syncHeaderAndViewport();
         try {
-          await gateApi("/_gate/upgrade/cancel", { method: "POST" });
+          const res = await gateApi("/_gate/upgrade/cancel", { method: "POST" });
+          if (res?.upgrade) {
+            applyUpgradePatch(res.upgrade);
+          }
           st.upgOpen = false;
         } catch (err) {
           alert(err.message);
@@ -2462,12 +2566,17 @@
     const extBtn = pop.querySelector("#upg-extend-btn");
     if (extBtn) {
       extBtn.onclick = async () => {
+        if (st.upgActionBusy) return;
         st.upgActionBusy = true;
+        syncHeaderAndViewport();
         try {
-          await gateApi("/_gate/upgrade/extend", {
+          const res = await gateApi("/_gate/upgrade/extend", {
             method: "POST",
             body: JSON.stringify({ minutes: 10 }),
           });
+          if (res?.upgrade) {
+            applyUpgradePatch(res.upgrade);
+          }
           if (typeof window.showToast === "function") {
             window.showToast(isZh() ? "已延长新卡保留时间 10 分钟" : "Extended hold time by 10 minutes");
           }
@@ -2483,10 +2592,16 @@
     const swBtn = pop.querySelector("#upg-switch-now-btn");
     if (swBtn) {
       swBtn.onclick = async () => {
+        if (st.upgActionBusy) return;
         st.upgActionBusy = true;
+        syncHeaderAndViewport();
         const prevPid = currentStatus()?.profile || "";
         try {
           const res = await gateApi("/_gate/upgrade/switch", { method: "POST" });
+          applyUpgradePatch(res?.upgrade, {
+            ...(res?.accelerator ? { accelerator: res.accelerator } : {}),
+            ...(res?.profile ? { profile: res.profile } : {}),
+          });
           st.upgOpen = false;
           if (res.profile && res.profile !== prevPid) {
             st.activeWorkflowId = "";
