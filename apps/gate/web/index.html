@@ -4320,7 +4320,10 @@ async function jobAction(jobId,action,body){
  try{
   const opts={method:"POST"};
   if(body!==undefined)opts.body=JSON.stringify(body);
-  await api(`/_gate/jobs/${encodeURIComponent(jobId)}/${action}`,opts);
+  const resJob=await api(`/_gate/jobs/${encodeURIComponent(jobId)}/${action}`,opts);
+  if((action==="retry"||action==="cancel")&&window.kitStudio&&typeof window.kitStudio.invalidateJobCache==="function"){
+   window.kitStudio.invalidateJobCache(jobId,resJob);
+  }
   await Promise.all([refreshProjects(),loadArchiveJobs(),loadArchiveStorage()]);
   return true;
  }catch(e){

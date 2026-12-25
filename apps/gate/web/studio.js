@@ -90,12 +90,20 @@
     jobs: [],
     selectedJobId: "",
     selectedOutIdx: 0,
-    liveProgress: null, // { value, max, overallPct, doneNodes, totalNodes, stage }
+    liveProgress: null,
     liveStage: null,
     livePreviewUrl: "",
+    livePreviewPid: "",
+    jobPipelines: {},
+    liveExecByPid: {},
+    latestExecPid: "",
+    _fetchingJobPipelines: new Set(),
+    _pipelineReqEpoch: 0,
+    _jobPipelineSeq: {},
     _progRaf: 0,
     _filmstripSig: "",
     _heroRunningJobId: "",
+    _heroStagesSig: "",
     _pendingTextWrites: new Map(),
     _textDebounceTimer: null,
     openAssetSlotIdx: -1,
@@ -104,6 +112,8 @@
     assetSearchQuery: "",
     libraryAssets: [],
     libraryLoading: false,
+    _libReqSeq: 0,
+    _jobsReqSeq: 0,
     upgOpen: false,
     upgHoldMin: 10,
     upgQueue: null,
@@ -135,6 +145,12 @@
 
   function isZh() {
     return (typeof lang !== "undefined" ? lang : "zh") === "zh";
+  }
+
+  function cssEsc(s) {
+    return (typeof CSS !== "undefined" && typeof CSS.escape === "function")
+      ? CSS.escape(String(s))
+      : String(s).replace(/(["\\])/g, "\\$1");
   }
 
   function currentStatus() {
@@ -2757,15 +2773,52 @@
     return availableVals[0];
   }
 
+  function isVideoWorkflowContext(prof, wf, widgetsList) {
+    const pSig = `${prof?.id || ""} ${prof?.family || ""} ${prof?.title || ""}`;
+    const wSig = `${wf?.id || ""} ${wf?.title || ""}`;
+    if (/video|t2v|i2v|r2v|ref2v|fl2v|ltxv|wan2|hunyuanvideo|视频/i.test(`${pSig} ${wSig}`)) {
+      return true;
+    }
+    if (Array.isArray(wf?.app_inputs)) {
+      for (const spec of wf.app_inputs) {
+        const wname = String(spec?.[1] || "");
+        const wlbl = String(spec?.[2] || "");
+        if (
+          ["vae_name", "length", "fps", "frame_rate"].includes(wname) ||
+          /视频时长|duration\s*seconds|reference\s*video|control\s*video/i.test(wlbl)
+        ) {
+          return true;
+        }
+      }
+    }
+    if (Array.isArray(widgetsList)) {
+      if (widgetsList.some((w) => w && (w.kind === "video" || isVideoDecoderWidget(w)))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isVaultProject(projectId) {
+    const pid = String(projectId || currentActiveProjectId() || "default");
+    const list = window.kitProjects && typeof window.kitProjects.getProjects === "function"
+      ? (window.kitProjects.getProjects() || [])
+      : [];
+    const found = list.find((p) => p && String(p.id) === pid);
+    return Boolean(found && found.mode === "vault");
+  }
+
   function fallbackInputsFromProfile(wf) {
     const raw = Array.isArray(wf?.app_inputs) ? wf.app_inputs : [];
     const prof = activeProfileObj();
     const curSt = currentStatus();
     const statusGpu = String(curSt?.accelerator || curSt?.gpu || "").toUpperCase();
+    const effGpu = statusGpu || String(prof?.accelerator || "").toUpperCase();
+    const isVideoWf = isVideoWorkflowContext(prof, wf, null);
     const isH3Video = /minimax[-_ ]?h3[-_ ]?video/i.test(`${prof?.id || ""} ${prof?.family || ""}`);
     const isFixedInt8Prof = /w4a8/i.test(String(prof?.id || "")) || String(prof?.quant || "").toUpperCase() === "W4A8";
     const isFixedFp16Prof = /bf16/i.test(String(prof?.id || "")) || String(prof?.quant || "").toUpperCase() === "BF16";
-    const preferInt8Vae = isFixedInt8Prof || (!isFixedFp16Prof && (statusGpu === "L4" || (!statusGpu && String(prof?.accelerator || "").toUpperCase() === "L4")));
+    const preferInt8Vae = isFixedInt8Prof || (!isFixedFp16Prof && effGpu === "L4");
     return raw.map((spec) => {
       const [nodeId, widgetName, customLbl] = spec;
       const isMp = widgetName === "megapixels" || String(widgetName || "").endsWith(".megapixels");
@@ -2800,11 +2853,21 @@
         options = { values: ["1:1 (Square)", "16:9 (Widescreen)", "9:16 (Vertical)", "4:3 (Standard)", "3:4 (Portrait)", "3:2 (Photo)", "2:3 (Classic Portrait)"] };
       } else if (isMp) {
         kind = "number";
-        defaultVal = 4;
-        options = { min: 1, max: 16, step: 1 };
-      } else if (["width", "height", "denoise", "steps", "length", "batch_size", "strength", "resolution"].includes(widgetName)) {
+        if (isVideoWf) {
+          defaultVal = effGpu === "L4" ? 0.4 : ((effGpu === "G4" || effGpu === "H100") ? 0.9 : 0.8);
+          options = { min: 0.2, max: 4, step: 0.05 };
+        } else {
+          defaultVal = 4;
+          options = { min: 0.25, max: 16, step: 0.1 };
+        }
+      } else if (
+        ["width", "height", "denoise", "steps", "length", "batch_size", "strength", "resolution", "value_1"].includes(widgetName) ||
+        (widgetName === "value" && /秒|时长|duration|步数|steps|帧|frames|宽|高|width|height/i.test(customLbl || ""))
+      ) {
         kind = "number";
-        defaultVal = (widgetName === "width" || widgetName === "height") ? 1024 : 1;
+        const isDim = widgetName === "width" || widgetName === "height" || /宽|高|width|height/i.test(customLbl || "");
+        const isDur = /秒|时长|duration/i.test(customLbl || "") || (widgetName === "value_1" && isVideoWf);
+        defaultVal = isDim ? 1024 : (isDur ? 5 : 1);
       } else if (widgetName === "seed" || widgetName === "noise_seed") {
         kind = "seed";
         defaultVal = 573390858548243;
@@ -2950,7 +3013,7 @@
         const { uploadedName, previewUrl } = st.pendingRefUpload;
         st.pendingRefUpload = null;
         firstMedia.value = uploadedName;
-        st.uploadedThumbs[`${firstMedia.nodeId}:${firstMedia.widgetName}`] = previewUrl;
+        setSlotUploadedThumb(`${firstMedia.nodeId}:${firstMedia.widgetName}`, previewUrl);
         const mediaKey = `${wf.id}:${firstMedia.nodeId}:${firstMedia.requestedName || firstMedia.widgetName}`;
         if (!isBridgeReady || !writeWidgetToBridge(bridge, firstMedia, uploadedName)) {
           st.preBridgeEdits[mediaKey] = uploadedName;
@@ -3111,21 +3174,26 @@
   }
 
   async function refreshAssetLibrary() {
-    if (st.libraryLoading) return;
+    const pid = currentActiveProjectId();
+    const reqSeq = (st._libReqSeq || 0) + 1;
+    st._libReqSeq = reqSeq;
     st.libraryLoading = true;
     try {
-      const pid = currentActiveProjectId();
       const res = await gateApi(`/_gate/archive/library?limit=80&project_id=${encodeURIComponent(pid)}`);
+      if (reqSeq !== st._libReqSeq || pid !== currentActiveProjectId() || currentStatus()?.private_task_gate?.locked) return;
       st.libraryAssets = Array.isArray(res.assets) ? res.assets : [];
       if (st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0) {
         renderEasyControls();
       }
     } catch (err) {
+      if (reqSeq !== st._libReqSeq || pid !== currentActiveProjectId() || currentStatus()?.private_task_gate?.locked) return;
       if (err && err.status === 423) {
         st.libraryAssets = [];
       }
     } finally {
-      st.libraryLoading = false;
+      if (reqSeq === st._libReqSeq) {
+        st.libraryLoading = false;
+      }
     }
   }
 
@@ -3180,7 +3248,7 @@
     const optimisticName = computeOptimisticStagedName(asset);
 
     // 0ms instant optimistic UI update (zero browser download/upload)
-    st.uploadedThumbs[wkey] = previewUrl;
+    setSlotUploadedThumb(wkey, previewUrl);
     st.openAssetSlotIdx = -1;
     st.mobilePickerSlotIdx = -1;
     setWidgetVal(mw, optimisticName, true);
@@ -3190,7 +3258,7 @@
     try {
       const res = await gateApi(`/_gate/archive/assets/${encodeURIComponent(aid)}/stage_input`, { method: "POST" });
       if (res?.name && res.name !== optimisticName) {
-        st.uploadedThumbs[wkey] = res.thumb_url || previewUrl;
+        setSlotUploadedThumb(wkey, res.thumb_url || previewUrl);
         setWidgetVal(mw, res.name, true);
       }
     } catch (err) {
@@ -3522,21 +3590,38 @@
           </div>
         `);
       } else if (isMegapixelWidget(w)) {
-        const curMp = Number(w.value ?? 1);
-        const minMp = typeof w.options.min === "number" ? w.options.min : 0.25;
+        const isVideoWf = isVideoWorkflowContext(prof, curWf, st.widgets);
+        const fallbackMp = isVideoWf ? 0.8 : 1;
+        const curMp = Number(w.value ?? fallbackMp);
+        const minMp = isVideoWf
+          ? (typeof w.options.min === "number" ? Math.min(w.options.min, 0.2) : 0.2)
+          : (typeof w.options.min === "number" ? Math.min(w.options.min, 0.25) : 0.25);
         const maxMp = typeof w.options.max === "number" ? w.options.max : 16;
-        const candidates = [0.5, 1, 2, 4, 8, 16].filter((v) => v >= minMp - 1e-6 && v <= maxMp + 1e-6);
-        const pillsHtml = candidates.map((v) =>
-          `<button type="button" class="easy-choice-pill ${Math.abs(curMp - v) < 0.02 ? "active" : ""}" data-mp-key="${esc(wkey)}" data-mp-val="${v}">${v} MP</button>`
+        const presetItems = isVideoWf
+          ? [
+              { val: 0.4, label: "0.4 MP · 480p" },
+              { val: 0.6, label: "0.6 MP · 576p" },
+              { val: 0.8, label: isZh() ? "0.8 MP · 高清" : "0.8 MP · HD" },
+              { val: 1.0, label: "1.0 MP · 768p" },
+            ]
+          : [0.5, 1, 2, 4, 8, 16].map((v) => ({ val: v, label: `${v} MP` }));
+        const candidates = presetItems.filter((it) => it.val >= minMp - 1e-6 && it.val <= maxMp + 1e-6);
+        const pillsHtml = candidates.map((it) =>
+          `<button type="button" class="easy-choice-pill ${Math.abs(curMp - it.val) < 0.02 ? "active" : ""}" data-mp-key="${esc(wkey)}" data-mp-val="${it.val}">${esc(it.label)}</button>`
         ).join("");
+        const showOverVideoCeiling = isVideoWf && Number.isFinite(curMp) && curMp > 1.05;
+        const warnTxt = isZh()
+          ? "超出视频模型 1.0 MP (768p) 原生画布上限，单步采样耗时将成倍增加且易耗尽显存。"
+          : "Above the 1.0 MP (768p) native video canvas ceiling; step time grows quadratically and may exhaust VRAM.";
         htmlParts.push(`
           <div class="easy-field">
             <div class="easy-field-head">
               <label class="easy-lbl">${esc(w.label)}</label>
-              <span style="font:600 11.5px var(--mono);color:var(--y)">${Number.isFinite(curMp) ? curMp : 1} MP</span>
+              <span data-mp-readout="${esc(wkey)}" style="font:600 11.5px var(--mono);color:var(--y)">${Number.isFinite(curMp) ? curMp : fallbackMp} MP</span>
             </div>
             <div class="easy-pill-choices">${pillsHtml}</div>
-            <input type="number" class="easy-input" data-wkey="${esc(wkey)}" value="${esc(w.value ?? 1)}" step="${w.options.step || 0.5}" min="${minMp}" max="${maxMp}">
+            <input type="number" class="easy-input" data-wkey="${esc(wkey)}" ${isVideoWf ? 'data-video-mp="1"' : ""} value="${esc(w.value ?? fallbackMp)}" step="${isVideoWf ? 0.05 : 0.1}" min="${minMp}" max="${maxMp}">
+            ${isVideoWf ? `<div class="easy-mp-warn" data-mp-warn="${esc(wkey)}" ${showOverVideoCeiling ? "" : "hidden"}>${esc(warnTxt)}</div>` : ""}
           </div>
         `);
       } else if (w.kind === "number") {
@@ -3697,11 +3782,30 @@
     });
 
     formEl.querySelectorAll("[data-wkey]").forEach((inp) => {
+      const syncMpUi = (rawVal) => {
+        if (String(rawVal ?? "").trim() === "") return;
+        const k = cssEsc(inp.dataset.wkey);
+        const n = Number(rawVal);
+        if (!Number.isFinite(n)) return;
+        const ro = formEl.querySelector(`[data-mp-readout="${k}"]`);
+        if (ro) ro.textContent = `${n} MP`;
+        formEl.querySelectorAll(`[data-mp-key="${k}"]`).forEach((p) => {
+          p.classList.toggle("active", Math.abs(n - Number(p.dataset.mpVal)) < 0.02);
+        });
+        const warnEl = formEl.querySelector(`[data-mp-warn="${k}"]`);
+        if (warnEl) warnEl.hidden = !(n > 1.05);
+      };
+      if (inp.dataset.videoMp || formEl.querySelector(`[data-mp-readout="${cssEsc(inp.dataset.wkey)}"]`)) {
+        inp.addEventListener("input", () => syncMpUi(inp.value));
+      }
       inp.onchange = () => {
         const w = findByKey(inp.dataset.wkey);
         if (!w) return;
         const n = Number(inp.value);
-        if (!Number.isNaN(n)) setWidgetVal(w, n, false);
+        if (!Number.isNaN(n)) {
+          syncMpUi(n);
+          setWidgetVal(w, n, false);
+        }
       };
     });
 
@@ -3724,15 +3828,41 @@
     syncMobileQuickBar();
   }
 
+  function setSlotUploadedThumb(wkey, nextUrl) {
+    if (!wkey) return;
+    const prevUrl = st.uploadedThumbs[wkey];
+    if (prevUrl && prevUrl !== nextUrl && typeof prevUrl === "string" && prevUrl.startsWith("blob:")) {
+      try { URL.revokeObjectURL(prevUrl); } catch (_) { /* ignore */ }
+    }
+    if (nextUrl) {
+      st.uploadedThumbs[wkey] = nextUrl;
+    } else {
+      delete st.uploadedThumbs[wkey];
+    }
+  }
+
+  function clearSlotUploadedThumb(wkey) {
+    setSlotUploadedThumb(wkey, "");
+  }
+
+  function revokeUploadedThumbBlobs() {
+    for (const u of Object.values(st.uploadedThumbs || {})) {
+      if (typeof u === "string" && u.startsWith("blob:")) {
+        try { URL.revokeObjectURL(u); } catch (_) { /* ignore */ }
+      }
+    }
+    st.uploadedThumbs = {};
+  }
+
   async function handleDirectFileUploadForSlot(mw, file) {
     if (!mw || !file) return;
-    const localUrl = URL.createObjectURL(file);
     const wkey = `${mw.nodeId}:${mw.widgetName}`;
-    st.uploadedThumbs[wkey] = localUrl;
-    st.openAssetSlotIdx = -1;
-    st.mobilePickerSlotIdx = -1;
     try {
       const uploadedName = await uploadFileToComfy(file);
+      const localUrl = URL.createObjectURL(file);
+      setSlotUploadedThumb(wkey, localUrl);
+      st.openAssetSlotIdx = -1;
+      st.mobilePickerSlotIdx = -1;
       setWidgetVal(mw, uploadedName, true);
       refreshAssetLibrary();
     } catch (err) {
@@ -3802,7 +3932,7 @@
         const item = filteredItems[Number(b.dataset.pickIdx)];
         if (!item || !mw) return;
         if (item.src === "comfy") {
-          delete st.uploadedThumbs[`${mw.nodeId}:${mw.widgetName}`];
+          clearSlotUploadedThumb(`${mw.nodeId}:${mw.widgetName}`);
           st.openAssetSlotIdx = -1;
           st.mobilePickerSlotIdx = -1;
           setWidgetVal(mw, item.filename, true);
@@ -3916,13 +4046,23 @@
         });
       }
 
+      const isEnhOff = Boolean(enhancerWidget && !enhancerWidget.value);
       const res = await bridge.compileAndSubmit({
         widgetValues,
-        disableEnhancer: Boolean(enhancerWidget && !enhancerWidget.value),
+        disableEnhancer: isEnhOff,
         randomizeSeeds: seedTargets.length > 0,
-        randomizeEnhancerSeed: !(enhancerWidget && !enhancerWidget.value),
+        randomizeEnhancerSeed: !isEnhOff,
         seedTargets,
       });
+      if (res?.compiled_prompt && typeof res.compiled_prompt === "object") {
+        const plan = buildPipelinePlanFromPrompt(res.compiled_prompt, {
+          disableEnhancer: isEnhOff,
+          profileId: prof?.id || "",
+          workflowId: curWf?.id || st.activeWorkflowId || "",
+          projectId: currentActiveProjectId(),
+        });
+        cacheJobPipelinePlan([res.job_id, res.prompt_id], plan);
+      }
       if (Array.isArray(res?.applied_seeds) && res.applied_seeds.length > 0) {
         for (const s of res.applied_seeds) {
           const targetW = st.widgets.find(
@@ -3958,14 +4098,18 @@
   // ── Easy Mode: Hero Preview Stage + Horizontal Output History Filmstrip ──
   async function refreshEasyJobs() {
     const projId = currentActiveProjectId();
+    const reqSeq = (st._jobsReqSeq || 0) + 1;
+    st._jobsReqSeq = reqSeq;
     try {
       const activePid = currentStatus()?.profile || "";
       const params = new URLSearchParams({ limit: "40", project_id: projId });
       if (activePid) params.set("profile", activePid);
       const res = await gateApi(`/_gate/jobs?${params.toString()}`);
+      if (reqSeq !== st._jobsReqSeq || projId !== currentActiveProjectId() || currentStatus()?.private_task_gate?.locked) return;
       st.jobs = Array.isArray(res.jobs) ? res.jobs : [];
       renderStageAndFilmstrip();
     } catch (err) {
+      if (reqSeq !== st._jobsReqSeq || projId !== currentActiveProjectId() || currentStatus()?.private_task_gate?.locked) return;
       if (err && err.status === 423) {
         st.jobs = [];
         st.selectedJobId = "";
@@ -4005,7 +4149,7 @@
       if (staged?.name && staged.name !== optimisticName) {
         const mw = st.widgets.find((w) => w.kind === "image" || w.kind === "video");
         if (mw) {
-          st.uploadedThumbs[`${mw.nodeId}:${mw.widgetName}`] = staged.thumb_url || previewUrl;
+          setSlotUploadedThumb(`${mw.nodeId}:${mw.widgetName}`, staged.thumb_url || previewUrl);
           setWidgetVal(mw, staged.name, true);
         }
       }
@@ -4020,41 +4164,1130 @@
     }
   }
 
-  function formatStageProgress(curJob) {
-    const lp = st.liveProgress;
-    const stageInfo = lp?.stage || st.liveStage || null;
-    const sk = stageInfo?.stageKind || "";
-    const hasSteps = Boolean(lp && lp.max > 0);
-    const stepPct = hasSteps ? Math.min(100, Math.max(0, Math.round((lp.value / lp.max) * 100))) : null;
-    const overallPct = (typeof lp?.overallPct === "number") ? lp.overallPct : stepPct;
+  function resolvePromptBool(promptDict, val, depth = 0) {
+    if (depth > 8 || !promptDict) return null;
+    if (typeof val === "boolean") return val;
+    if (typeof val === "string") {
+      const low = val.trim().toLowerCase();
+      if (["true", "1", "yes", "on"].includes(low)) return true;
+      if (["false", "0", "no", "off", ""].includes(low)) return false;
+    }
+    if (Array.isArray(val) && val.length >= 1) {
+      const node = promptDict[String(val[0])];
+      const inps = node && typeof node.inputs === "object" ? node.inputs : null;
+      if (inps) {
+        for (const k of ["value", "switch", "boolean", "bool"]) {
+          if (k in inps) {
+            const r = resolvePromptBool(promptDict, inps[k], depth + 1);
+            if (r !== null) return r;
+          }
+        }
+      }
+    }
+    return null;
+  }
 
-    let stageLabel = isZh() ? "正在生成画面…" : "Generating…";
-    let detailLabel = "";
+  function resolvePromptInt(promptDict, val, depth = 0) {
+    if (depth > 8 || !promptDict) return null;
+    if (typeof val === "number" && Number.isFinite(val)) return Math.round(val);
+    if (typeof val === "string" && val.trim() !== "" && Number.isFinite(Number(val))) {
+      return Math.round(Number(val));
+    }
+    if (Array.isArray(val) && val.length >= 1) {
+      const node = promptDict[String(val[0])];
+      if (!node || typeof node !== "object") return null;
+      const ct = String(node.class_type || "");
+      const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
+      if (/switch/i.test(ct) && ("on_true" in inps || "on_false" in inps)) {
+        const sw = resolvePromptBool(promptDict, inps.switch);
+        if (sw === true) return resolvePromptInt(promptDict, inps.on_true, depth + 1);
+        if (sw === false) return resolvePromptInt(promptDict, inps.on_false, depth + 1);
+      }
+      for (const k of ["value", "steps"]) {
+        if (k in inps) {
+          const r = resolvePromptInt(promptDict, inps[k], depth + 1);
+          if (r !== null) return r;
+        }
+      }
+    }
+    return null;
+  }
+
+  function promptInputTracesToEnhancer(promptDict, val, depth = 0) {
+    if (depth > 8 || !Array.isArray(val) || val.length < 1 || !promptDict) return false;
+    const node = promptDict[String(val[0])];
+    if (!node || typeof node !== "object") return false;
+    const ct = String(node.class_type || "");
+    if (/textgenerate|jsonextract/i.test(ct)) return true;
+    const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
+    for (const childVal of Object.values(inps)) {
+      if (promptInputTracesToEnhancer(promptDict, childVal, depth + 1)) return true;
+    }
+    return false;
+  }
+
+  function isActualSamplerClass(classType, inputs) {
+    const ct = String(classType || "");
+    if (!ct) return false;
+    if (/select$|samplerer_sde|samplerdpmpp|samplereuler|samplerlms|samplerlcm|scheduler|guider|randomnoise|manualsigmas/i.test(ct)) {
+      return false;
+    }
+    if (/^(KSampler|KSamplerAdvanced|SamplerCustom|SamplerCustomAdvanced|MiniMaxH3Extender)$/i.test(ct)) {
+      return true;
+    }
+    const inps = inputs && typeof inputs === "object" ? inputs : {};
+    return /sampler/i.test(ct) && ("latent_image" in inps || "samples" in inps || "guider" in inps);
+  }
+
+  function extractSamplerExpectedSteps(promptDict, samplerId) {
+    const node = promptDict?.[String(samplerId)];
+    const inps = node?.inputs && typeof node.inputs === "object" ? node.inputs : {};
+    if ("steps" in inps) {
+      const direct = resolvePromptInt(promptDict, inps.steps);
+      if (direct && direct > 1) return direct;
+    }
+    if (Array.isArray(inps.sigmas) && inps.sigmas.length >= 1) {
+      const sched = promptDict[String(inps.sigmas[0])];
+      const sInps = sched?.inputs && typeof sched.inputs === "object" ? sched.inputs : {};
+      if ("steps" in sInps) {
+        const sSteps = resolvePromptInt(promptDict, sInps.steps);
+        if (sSteps && sSteps > 1) return sSteps;
+      }
+      if (typeof sInps.sigmas === "string") {
+        const nums = sInps.sigmas
+          .split(/[\s,]+/)
+          .map((x) => x.trim())
+          .filter((x) => x !== "" && Number.isFinite(Number(x)));
+        if (nums.length > 2) return nums.length - 1;
+      }
+    }
+    return null;
+  }
+
+  function collectActivePromptNodes(promptDict, opts = {}) {
+    const entries = Object.entries(promptDict || {}).filter(([, v]) => v && typeof v === "object");
+    const allIds = entries.map(([k]) => String(k));
+    const saveSinks = entries
+      .filter(([, n]) => /^(SaveImage|SaveImageAdvanced|SaveVideo|SaveAnimatedWEBP|SaveAnimatedPNG|VHS_VideoCombine|MiniMaxH3MotionContextDiskFinalDecode)$/i.test(String(n.class_type || "")))
+      .map(([k]) => String(k));
+    const previewSinks = entries
+      .filter(([, n]) => /^(PreviewImage|PreviewAny|ImageCompare)$/i.test(String(n.class_type || "")))
+      .map(([k]) => String(k));
+    const seeds = saveSinks.length > 0 ? saveSinks : (previewSinks.length > 0 ? previewSinks : allIds);
+    const active = new Set();
+    const stack = [...seeds];
+    while (stack.length > 0) {
+      const nid = String(stack.pop());
+      if (active.has(nid)) continue;
+      const node = promptDict[nid];
+      if (!node || typeof node !== "object") continue;
+      active.add(nid);
+      const ct = String(node.class_type || "");
+      const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
+      if (/switch/i.test(ct) && ("on_true" in inps || "on_false" in inps)) {
+        let sw = resolvePromptBool(promptDict, inps.switch);
+        if (opts.disableEnhancer && promptInputTracesToEnhancer(promptDict, inps.on_true)) {
+          sw = false;
+        }
+        const keysToWalk = sw === true
+          ? ["switch", "on_true"]
+          : (sw === false ? ["switch", "on_false"] : Object.keys(inps));
+        for (const k of keysToWalk) {
+          const v = inps[k];
+          if (Array.isArray(v) && v.length >= 1 && promptDict[String(v[0])]) {
+            stack.push(String(v[0]));
+          }
+        }
+        continue;
+      }
+      for (const v of Object.values(inps)) {
+        if (Array.isArray(v) && v.length >= 1 && promptDict[String(v[0])]) {
+          stack.push(String(v[0]));
+        }
+      }
+    }
+    return active.size > 0 ? active : new Set(allIds);
+  }
+
+  function collectUpstreamNodeIds(promptDict, seedIds, activeSet) {
+    const visited = new Set();
+    const q = [];
+    for (const sid of seedIds || []) {
+      const n = promptDict[String(sid)];
+      for (const v of Object.values(n?.inputs || {})) {
+        if (Array.isArray(v) && v.length >= 1) q.push(String(v[0]));
+      }
+    }
+    while (q.length > 0) {
+      const cur = q.pop();
+      if (visited.has(cur) || !activeSet.has(cur)) continue;
+      visited.add(cur);
+      const n = promptDict[cur];
+      for (const v of Object.values(n?.inputs || {})) {
+        if (Array.isArray(v) && v.length >= 1) q.push(String(v[0]));
+      }
+    }
+    return visited;
+  }
+
+  function partitionChainedSamplers(promptDict, samplerIds, activeSet) {
+    if (samplerIds.length <= 1) return { pass1: samplerIds, pass2: [] };
+    const sSet = new Set(samplerIds);
+    const pass1 = [];
+    const pass2 = [];
+    for (const sid of samplerIds) {
+      const ancestors = collectUpstreamNodeIds(promptDict, [sid], activeSet);
+      let hasUp = false;
+      for (const a of ancestors) {
+        if (sSet.has(a)) {
+          hasUp = true;
+          break;
+        }
+      }
+      if (hasUp) pass2.push(sid);
+      else pass1.push(sid);
+    }
+    return pass1.length > 0 ? { pass1, pass2 } : { pass1: samplerIds, pass2: [] };
+  }
+
+  function buildPipelinePlanFromPrompt(promptDict, opts = {}) {
+    if (!promptDict || typeof promptDict !== "object" || Object.keys(promptDict).length === 0) {
+      return null;
+    }
+    const activeSet = collectActivePromptNodes(promptDict, opts);
+    const samplerIds = [];
+    for (const nid of activeSet) {
+      const node = promptDict[nid];
+      if (node && typeof node === "object" && isActualSamplerClass(node.class_type, node.inputs)) {
+        samplerIds.push(nid);
+      }
+    }
+    const { pass1, pass2 } = partitionChainedSamplers(promptDict, samplerIds, activeSet);
+    const pass1Set = new Set(pass1);
+    const upstreamOfPass2 = pass2.length > 0 ? collectUpstreamNodeIds(promptDict, pass2, activeSet) : new Set();
+
+    const llmIds = [];
+    const ctrlIds = [];
+    const encodeIds = [];
+    const interPassIds = [];
+    const decodeIds = [];
+    let hasVideo = /video|t2v|i2v|r2v|ltxv|wan2/i.test(`${opts.profileId || ""} ${opts.workflowId || ""}`);
+    let hasAudio = false;
+    let hasRefMedia = false;
+
+    for (const nid of activeSet) {
+      const node = promptDict[nid];
+      if (!node || typeof node !== "object") continue;
+      const ct = String(node.class_type || "");
+      const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
+      if (/SaveVideo|CreateVideo|VAEDecodeAudio|MiniMaxH3(Reference|Image)ToVideo|MiniMaxH3Extender|MiniMaxH3MotionContextDiskFinalDecode|Wan22ImageToVideoLatent|EmptyHunyuanLatentVideo|EmptyLTXVLatentVideo|LTXVImgToVideo|VHS_VideoCombine/i.test(ct)) {
+        hasVideo = true;
+      }
+      if (/VAEDecodeAudio|MiniMaxH3MotionContextDiskFinalDecode/i.test(ct)) {
+        hasAudio = true;
+      }
+      if (
+        /^(LoadImage|LoadVideo|VAEEncode|VAEEncodeTiled|ReferenceLatent)$/i.test(ct) ||
+        (/MiniMaxH3ImageToVideo/i.test(ct) && (Array.isArray(inps.first_frame) || Array.isArray(inps.last_frame))) ||
+        (/MiniMaxH3ReferenceToVideo/i.test(ct) && Object.entries(inps).some(([k, v]) => k.startsWith("ref_images") && Array.isArray(v))) ||
+        (/Wan22ImageToVideoLatent/i.test(ct) && Array.isArray(inps.start_image)) ||
+        (/LTXVImgToVideo/i.test(ct) && Array.isArray(inps.image))
+      ) {
+        hasRefMedia = true;
+      }
+
+      if (isActualSamplerClass(ct, inps)) {
+        continue;
+      }
+      // In 2-pass upscale workflows (Sampler 1 -> mid VAEDecode -> Upscale -> VAEEncode -> Sampler 2),
+      // any decode/encode node sitting downstream of pass1 AND upstream of pass2 is an inter-pass bridge,
+      // NOT final Stage decode (rank 40) and NOT initial Stage encode (rank 20).
+      if (upstreamOfPass2.has(nid)) {
+        const anc = collectUpstreamNodeIds(promptDict, [nid], activeSet);
+        let afterPass1 = false;
+        for (const p1 of pass1Set) {
+          if (anc.has(p1)) {
+            afterPass1 = true;
+            break;
+          }
+        }
+        if (afterPass1) {
+          interPassIds.push(nid);
+          continue;
+        }
+      }
+
+      if (/textgenerate|jsonextract/i.test(ct)) {
+        llmIds.push(nid);
+      } else if (/SDPose|RTDETR|DWPreprocessor|DepthAnything|Canny/i.test(ct)) {
+        ctrlIds.push(nid);
+      } else if (/^(VAEDecode|VAEDecodeTiled|VAEDecodeAudio|CreateVideo|SaveVideo|SaveImage|SaveImageAdvanced|SaveAnimatedWEBP|SaveAnimatedPNG|VHS_VideoCombine|MiniMaxH3MotionContextDiskFinalDecode)$/i.test(ct)) {
+        decodeIds.push(nid);
+      } else if (/^(CLIPTextEncode|TextEncodeQwenImage21|MiniMaxH3ImageConditioning|MiniMaxH3ReferenceToVideo|MiniMaxH3ImageToVideo|MiniMaxH3FunControlNetApply|ControlNetApply|ControlNetApplyAdvanced|LTXVConditioning|LTXVImgToVideo|Wan22ImageToVideoLatent|VAEEncode|VAEEncodeTiled)$/i.test(ct)) {
+        encodeIds.push(nid);
+      }
+    }
+
+    const stages = [];
+    const nodeStageMap = {};
+    if (llmIds.length > 0 && !opts.disableEnhancer) {
+      for (const id of llmIds) nodeStageMap[id] = "prompt_llm";
+      stages.push({
+        key: "prompt_llm",
+        kind: "prompt_llm",
+        orderRank: 10,
+        labelZh: "提示词扩写推理",
+        labelEn: "Prompt Expansion",
+        detailZh: "正在扩展提示词视觉细节…",
+        detailEn: "Expanding prompt details…",
+        coreNodeIds: llmIds,
+        expectedSteps: null,
+      });
+    }
+    if (ctrlIds.length > 0) {
+      for (const id of ctrlIds) nodeStageMap[id] = "control_extract";
+      stages.push({
+        key: "control_extract",
+        kind: "control_extract",
+        orderRank: 20,
+        labelZh: "参考特征与姿态提取",
+        labelEn: "Control Feature Extraction",
+        detailZh: "正在提取控制素材与姿态特征…",
+        detailEn: "Extracting control & pose features…",
+        coreNodeIds: ctrlIds,
+        expectedSteps: null,
+      });
+    }
+    if (encodeIds.length > 0 || samplerIds.length > 0) {
+      for (const id of encodeIds) nodeStageMap[id] = "encode";
+      stages.push({
+        key: "encode",
+        kind: "encode",
+        orderRank: 20,
+        labelZh: hasRefMedia ? "提示词与参考素材编码" : "提示词语义编码",
+        labelEn: hasRefMedia ? "Prompt & Reference Encoding" : "Prompt Encoding",
+        detailZh: hasRefMedia ? "正在编码提示词语义与参考画面…" : "正在编码提示词语义特征…",
+        detailEn: hasRefMedia ? "Encoding prompt & reference media…" : "Encoding prompt semantics…",
+        coreNodeIds: encodeIds,
+        expectedSteps: null,
+      });
+    }
+
+    const maxStepsFor = (ids) => {
+      let best = null;
+      for (const id of ids) {
+        const n = extractSamplerExpectedSteps(promptDict, id);
+        if (n && (!best || n > best)) best = n;
+      }
+      return best;
+    };
+    if (pass2.length > 0) {
+      for (const id of pass1) nodeStageMap[id] = "sampler_1";
+      for (const id of [...interPassIds, ...pass2]) nodeStageMap[id] = "sampler_2";
+      stages.push({
+        key: "sampler_1",
+        kind: "sampler",
+        orderRank: 30,
+        labelZh: hasVideo ? "基础视频潜空间采样" : "基础画面采样",
+        labelEn: hasVideo ? "Base Video Sampling" : "Base Sampling",
+        detailZh: "正在执行第一阶段潜空间采样…",
+        detailEn: "Running first-pass latent sampling…",
+        coreNodeIds: pass1,
+        expectedSteps: maxStepsFor(pass1),
+      });
+      stages.push({
+        key: "sampler_2",
+        kind: "sampler",
+        orderRank: 35,
+        labelZh: hasVideo ? "二阶段高清视频超分采样" : "二阶段高清精修采样",
+        labelEn: hasVideo ? "2nd-Pass Video Upscale Sampling" : "2nd-Pass Hi-Res Sampling",
+        detailZh: "正在执行二阶段高清超分采样…",
+        detailEn: "Running second-pass hi-res sampling…",
+        coreNodeIds: pass2,
+        expectedSteps: maxStepsFor(pass2),
+      });
+    } else if (pass1.length > 0) {
+      for (const id of pass1) nodeStageMap[id] = "sampler";
+      stages.push({
+        key: "sampler",
+        kind: "sampler",
+        orderRank: 30,
+        labelZh: hasVideo ? "视频画面采样" : "画面采样生成",
+        labelEn: hasVideo ? "Video Sampling" : "Image Sampling",
+        detailZh: "正在执行潜空间去噪采样…",
+        detailEn: "Running latent denoising…",
+        coreNodeIds: pass1,
+        expectedSteps: maxStepsFor(pass1),
+      });
+    }
+
+    if (decodeIds.length > 0 || samplerIds.length > 0) {
+      for (const id of decodeIds) nodeStageMap[id] = "decode";
+      stages.push({
+        key: "decode",
+        kind: "decode",
+        orderRank: 40,
+        labelZh: hasVideo ? (hasAudio ? "视频与双声道音频解码" : "视频画面解码与封装") : "画面高清解码",
+        labelEn: hasVideo ? (hasAudio ? "Video & Stereo Audio Decode" : "Video Decode & Mux") : "High-Res Image Decode",
+        detailZh: hasVideo
+          ? (hasAudio ? "正在解码视频帧并合成双声道音频…" : "正在解码视频帧并封装视频…")
+          : "正在高清解码输出图像…",
+        detailEn: hasVideo
+          ? (hasAudio ? "Decoding video frames & stereo audio…" : "Decoding & muxing video…")
+          : "Decoding high-res output image…",
+        coreNodeIds: decodeIds,
+        expectedSteps: null,
+      });
+    }
+
+    stages.push({
+      key: "archive",
+      kind: "archive",
+      orderRank: 50,
+      labelZh: "成品归档保存",
+      labelEn: "Archiving Output",
+      detailZh: "正在拉取高清成品并保存至当前项目…",
+      detailEn: "Saving high-res output to project…",
+      coreNodeIds: [],
+      expectedSteps: null,
+    });
+
+    return {
+      stages,
+      nodeStageMap,
+      hasVideo,
+      hasAudio,
+      fromPrompt: true,
+      retries: typeof opts.retries === "number" ? opts.retries : null,
+      comfyPid: String(opts.comfyPid || ""),
+      startedAt: typeof opts.startedAt === "number" ? opts.startedAt : null,
+    };
+  }
+
+  function clearLivePreviewBlob() {
+    if (st.livePreviewUrl) {
+      try { URL.revokeObjectURL(st.livePreviewUrl); } catch (_) { /* ignore */ }
+    }
+    st.livePreviewUrl = "";
+    st.livePreviewPid = "";
+  }
+
+  function getLivePreviewUrlForJob(job) {
+    if (!job || job.status !== "running" || !st.livePreviewUrl) return "";
+    // Tradeoff note: Gate dispatches strictly 1-in-flight running job globally (and closes `/ws` with 423
+    // when a private task locks the gate), while ComfyUI binary `b_preview` frames carry no `prompt_id`;
+    // keeping the `!st.livePreviewPid` fallback preserves live preview immediately after a mid-run page refresh.
+    if (!st.livePreviewPid) return st.livePreviewUrl;
+    if (
+      (job.comfy_prompt_id && st.livePreviewPid === job.comfy_prompt_id) ||
+      (job.client_prompt_id && st.livePreviewPid === job.client_prompt_id) ||
+      st.livePreviewPid === job.id
+    ) {
+      return st.livePreviewUrl;
+    }
+    return "";
+  }
+
+  function invalidateJobExecutionCache(jobOrId, extraJob = null) {
+    const keys = new Set();
+    const oldAttemptPids = new Set();
+    const recordOldObj = (obj) => {
+      if (!obj || typeof obj !== "object") return;
+      if (obj.client_prompt_id) oldAttemptPids.add(String(obj.client_prompt_id));
+      if (obj.comfy_prompt_id) oldAttemptPids.add(String(obj.comfy_prompt_id));
+    };
+    const collect = (item, isLatestSnapshot = false) => {
+      if (!item) return;
+      if (typeof item === "string") {
+        keys.add(item);
+        const found = st.jobs.find(
+          (j) => j && (j.id === item || j.client_prompt_id === item || j.comfy_prompt_id === item)
+        );
+        if (found) {
+          if (found.id) keys.add(String(found.id));
+          if (found.client_prompt_id) keys.add(String(found.client_prompt_id));
+          if (found.comfy_prompt_id) keys.add(String(found.comfy_prompt_id));
+          if (!isLatestSnapshot) recordOldObj(found);
+        }
+      } else if (typeof item === "object") {
+        if (item.id) keys.add(String(item.id));
+        if (item.client_prompt_id) {
+          keys.add(String(item.client_prompt_id));
+          oldAttemptPids.add(String(item.client_prompt_id));
+        }
+        if (item.comfy_prompt_id) {
+          keys.add(String(item.comfy_prompt_id));
+          if (!isLatestSnapshot) oldAttemptPids.add(String(item.comfy_prompt_id));
+        }
+      }
+    };
+    collect(jobOrId, !extraJob);
+    if (extraJob) collect(extraJob, true);
+    for (const k of [...keys]) {
+      const prevPlan = st.jobPipelines[k];
+      if (prevPlan && prevPlan.comfyPid) {
+        const oldPid = String(prevPlan.comfyPid);
+        keys.add(oldPid);
+        oldAttemptPids.add(oldPid);
+      }
+    }
+    const newestObj = (extraJob && typeof extraJob === "object")
+      ? extraJob
+      : (typeof jobOrId === "object" ? jobOrId : null);
+    const newestStatus = String(newestObj?.status || "");
+    const candNewPid = String(newestObj?.comfy_prompt_id || "");
+    // Preserve live WebSocket progress/preview that has already arrived for a newly rotated retry/recovery
+    // `comfy_prompt_id`, while still clearing all cached pipeline plans so the updated prompt graph reloads.
+    const preserveLivePid = (
+      ["queued", "running", "archiving"].includes(newestStatus) &&
+      candNewPid &&
+      !oldAttemptPids.has(candNewPid)
+    ) ? candNewPid : "";
+
+    if (!st._jobPipelineSeq) st._jobPipelineSeq = {};
+    for (const k of keys) {
+      delete st.jobPipelines[k];
+      st._jobPipelineSeq[k] = (st._jobPipelineSeq[k] || 0) + 1;
+      st._fetchingJobPipelines.delete(k);
+      if (k !== preserveLivePid) {
+        delete st.liveExecByPid[k];
+        if (st.latestExecPid === k) st.latestExecPid = "";
+        if (st.livePreviewPid === k) clearLivePreviewBlob();
+      }
+    }
+    if (!st.livePreviewPid && keys.size > 0 && !(preserveLivePid && st.liveExecByPid[preserveLivePid])) {
+      clearLivePreviewBlob();
+    }
+  }
+
+  function cacheJobPipelinePlan(keys, plan) {
+    if (!plan || !Array.isArray(plan.stages) || !plan.stages.length) return;
+    for (const k of keys || []) {
+      if (k) st.jobPipelines[String(k)] = plan;
+    }
+  }
+
+  function fallbackPipelinePlanForJob(job) {
+    const profList = currentProfiles();
+    const prof = profList.find((p) => p && p.id === job?.profile_id) || activeProfileObj();
+    const wf = (prof?.workflows || []).find((w) => w && w.id === job?.workflow_id) || null;
+    const isCurrentEasyWf = Boolean(wf && wf.id === st.activeWorkflowId);
+    const isVideo = isVideoWorkflowContext(prof, wf, isCurrentEasyWf ? st.widgets : null);
+    const isH3Video = /minimax[-_ ]?h3[-_ ]?video/i.test(`${job?.profile_id || ""} ${prof?.id || ""} ${prof?.family || ""}`);
+    const hasRef = Array.isArray(wf?.app_inputs) && wf.app_inputs.some((x) => ["image", "file"].includes(String(x?.[1] || "")));
+    const hasCtrl = /controlnet|pose/i.test(`${job?.workflow_id || ""} ${wf?.title || ""}`);
+    const enhWidget = isCurrentEasyWf ? st.widgets.find(isEnhancerWidget) : null;
+    const hasEnh = Boolean(enhWidget && enhWidget.value);
+
+    const stages = [];
+    if (hasEnh) {
+      stages.push({
+        key: "prompt_llm",
+        kind: "prompt_llm",
+        orderRank: 10,
+        labelZh: "提示词扩写推理",
+        labelEn: "Prompt Expansion",
+        detailZh: "正在扩展提示词视觉细节…",
+        detailEn: "Expanding prompt details…",
+        coreNodeIds: [],
+        expectedSteps: null,
+      });
+    }
+    if (hasCtrl) {
+      stages.push({
+        key: "control_extract",
+        kind: "control_extract",
+        orderRank: 20,
+        labelZh: "参考特征与姿态提取",
+        labelEn: "Control Feature Extraction",
+        detailZh: "正在提取控制素材与姿态特征…",
+        detailEn: "Extracting control & pose features…",
+        coreNodeIds: [],
+        expectedSteps: null,
+      });
+    }
+    stages.push({
+      key: "encode",
+      kind: "encode",
+      orderRank: 20,
+      labelZh: hasRef ? "提示词与参考素材编码" : "提示词语义编码",
+      labelEn: hasRef ? "Prompt & Reference Encoding" : "Prompt Encoding",
+      detailZh: hasRef ? "正在编码提示词语义与参考画面…" : "正在编码提示词语义特征…",
+      detailEn: hasRef ? "Encoding prompt & reference media…" : "Encoding prompt semantics…",
+      coreNodeIds: [],
+      expectedSteps: null,
+    });
+    stages.push({
+      key: "sampler",
+      kind: "sampler",
+      orderRank: 30,
+      labelZh: isVideo ? "视频画面采样" : "画面采样生成",
+      labelEn: isVideo ? "Video Sampling" : "Image Sampling",
+      detailZh: "正在执行潜空间去噪采样…",
+      detailEn: "Running latent denoising…",
+      coreNodeIds: [],
+      expectedSteps: isH3Video ? 8 : null,
+    });
+    stages.push({
+      key: "decode",
+      kind: "decode",
+      orderRank: 40,
+      labelZh: isVideo ? (isH3Video ? "视频与双声道音频解码" : "视频画面解码与封装") : "画面高清解码",
+      labelEn: isVideo ? (isH3Video ? "Video & Stereo Audio Decode" : "Video Decode & Mux") : "High-Res Image Decode",
+      detailZh: isVideo
+        ? (isH3Video ? "正在解码视频帧并合成双声道音频…" : "正在解码视频帧并封装视频…")
+        : "正在高清解码输出图像…",
+      detailEn: isVideo
+        ? (isH3Video ? "Decoding video frames & stereo audio…" : "Decoding & muxing video…")
+        : "Decoding high-res output image…",
+      coreNodeIds: [],
+      expectedSteps: null,
+    });
+    stages.push({
+      key: "archive",
+      kind: "archive",
+      orderRank: 50,
+      labelZh: "成品归档保存",
+      labelEn: "Archiving Output",
+      detailZh: "正在拉取高清成品并保存至当前项目…",
+      detailEn: "Saving high-res output to project…",
+      coreNodeIds: [],
+      expectedSteps: null,
+    });
+    return { stages, hasVideo: isVideo, hasAudio: isH3Video, fromPrompt: false };
+  }
+
+  function isCachedPlanFreshForJob(cached, job) {
+    if (!cached || !cached.fromPrompt) return false;
+    const jobRetries = typeof job?.retries === "number" ? job.retries : 0;
+    if (typeof cached.retries === "number" && cached.retries !== jobRetries) {
+      return false;
+    }
+    const jobStarted = typeof job?.started_at === "number" ? job.started_at : null;
+    if (cached.startedAt != null && jobStarted != null && cached.startedAt !== jobStarted) {
+      return false;
+    }
+    const jobComfyPid = String(job?.comfy_prompt_id || "");
+    if (cached.comfyPid && jobComfyPid && cached.comfyPid !== jobComfyPid) {
+      return false;
+    }
+    return true;
+  }
+
+  function ensureJobPipelinePlan(job) {
+    if (!job || !job.id) return;
+    const jobId = String(job.id);
+    const cached =
+      st.jobPipelines[jobId] ||
+      (job.comfy_prompt_id && st.jobPipelines[job.comfy_prompt_id]) ||
+      (job.client_prompt_id && st.jobPipelines[job.client_prompt_id]);
+    if (cached && !isCachedPlanFreshForJob(cached, job)) {
+      invalidateJobExecutionCache(job);
+    } else if (cached && cached.fromPrompt) {
+      if (cached.retries === null && typeof job.retries === "number") {
+        cached.retries = job.retries;
+      }
+      if (cached.startedAt == null && typeof job.started_at === "number") {
+        cached.startedAt = job.started_at;
+      }
+      if (!cached.comfyPid && job.comfy_prompt_id) {
+        cached.comfyPid = String(job.comfy_prompt_id);
+      }
+      cacheJobPipelinePlan([jobId, job.client_prompt_id, job.comfy_prompt_id], cached);
+      return;
+    }
+    if (st._fetchingJobPipelines.has(jobId)) return;
+    if (!st._jobPipelineSeq) st._jobPipelineSeq = {};
+    const reqEpoch = st._pipelineReqEpoch || 0;
+    const reqSeq = (st._jobPipelineSeq[jobId] || 0) + 1;
+    st._jobPipelineSeq[jobId] = reqSeq;
+    st._fetchingJobPipelines.add(jobId);
+    gateApi(`/_gate/jobs/${encodeURIComponent(jobId)}`)
+      .then((full) => {
+        if (
+          reqEpoch !== (st._pipelineReqEpoch || 0) ||
+          reqSeq !== st._jobPipelineSeq[jobId] ||
+          currentStatus()?.private_task_gate?.locked
+        ) {
+          return;
+        }
+        const curSnap = st.jobs.find((j) => j && j.id === jobId);
+        if (
+          curSnap &&
+          full?.comfy_prompt_id &&
+          curSnap.comfy_prompt_id &&
+          String(full.comfy_prompt_id) !== String(curSnap.comfy_prompt_id)
+        ) {
+          return;
+        }
+        if (full && full.prompt && typeof full.prompt === "object" && Object.keys(full.prompt).length > 0) {
+          const plan = buildPipelinePlanFromPrompt(full.prompt, {
+            profileId: full.profile_id || job.profile_id || "",
+            workflowId: full.workflow_id || job.workflow_id || "",
+            projectId: full.project_id || job.project_id || "",
+            retries: typeof full.retries === "number" ? full.retries : (typeof job.retries === "number" ? job.retries : 0),
+            comfyPid: full.comfy_prompt_id || job.comfy_prompt_id || "",
+            startedAt: typeof full.started_at === "number" ? full.started_at : (typeof job.started_at === "number" ? job.started_at : null),
+          });
+          if (plan) {
+            cacheJobPipelinePlan([jobId, job.client_prompt_id, job.comfy_prompt_id, full.client_prompt_id, full.comfy_prompt_id], plan);
+            scheduleProgressRender();
+          }
+        }
+      })
+      .catch(() => { /* fallback plan remains active */ })
+      .finally(() => {
+        if (reqEpoch === (st._pipelineReqEpoch || 0) && reqSeq === st._jobPipelineSeq[jobId]) {
+          st._fetchingJobPipelines.delete(jobId);
+        }
+      });
+  }
+
+  function resolveJobPipelinePlan(job) {
+    if (!job) return fallbackPipelinePlanForJob(null);
+    let cached =
+      st.jobPipelines[job.id] ||
+      (job.comfy_prompt_id && st.jobPipelines[job.comfy_prompt_id]) ||
+      (job.client_prompt_id && st.jobPipelines[job.client_prompt_id]);
+    if (cached && !isCachedPlanFreshForJob(cached, job)) {
+      invalidateJobExecutionCache(job);
+      cached = null;
+    }
+    if (cached && cached.fromPrompt) {
+      if (cached.retries === null && typeof job.retries === "number") {
+        cached.retries = job.retries;
+      }
+      if (cached.startedAt == null && typeof job.started_at === "number") {
+        cached.startedAt = job.started_at;
+      }
+      if (!cached.comfyPid && job.comfy_prompt_id) {
+        cached.comfyPid = String(job.comfy_prompt_id);
+      }
+      cacheJobPipelinePlan([job.id, job.client_prompt_id, job.comfy_prompt_id], cached);
+      return cached;
+    }
+    ensureJobPipelinePlan(job);
+    return cached || fallbackPipelinePlanForJob(job);
+  }
+
+  function ensureLiveExecBucket(promptId) {
+    const key = String(promptId || st.latestExecPid || "_default");
+    if (!st.liveExecByPid[key]) {
+      st.liveExecByPid[key] = {
+        promptId: key,
+        runningNodeId: "",
+        stageInfo: null,
+        liveStep: null,
+        finishedNodes: new Set(),
+        doneStageKeys: new Set(),
+        activeStageKey: "",
+        stagePcts: {},
+        stageSteps: {},
+        allComputeDone: false,
+      };
+    }
+    if (promptId) st.latestExecPid = String(promptId);
+    return st.liveExecByPid[key];
+  }
+
+  function getLiveExecForJob(job) {
+    if (!job || job.status !== "running") return null;
+    if (job.comfy_prompt_id && st.liveExecByPid[job.comfy_prompt_id]) {
+      return st.liveExecByPid[job.comfy_prompt_id];
+    }
+    if (job.client_prompt_id && st.liveExecByPid[job.client_prompt_id]) {
+      return st.liveExecByPid[job.client_prompt_id];
+    }
+    if (st.liveExecByPid[job.id]) {
+      return st.liveExecByPid[job.id];
+    }
+    // Never borrow a finished bucket or a bucket whose promptId conflicts with a known job prompt ID
+    const knownJobPid = String(job.comfy_prompt_id || job.client_prompt_id || "");
+    if (!knownJobPid && st.latestExecPid && st.liveExecByPid[st.latestExecPid]) {
+      const cand = st.liveExecByPid[st.latestExecPid];
+      const otherOwner = st.jobs.some(
+        (j) => j && j.id !== job.id && (j.comfy_prompt_id === st.latestExecPid || j.client_prompt_id === st.latestExecPid)
+      );
+      if (!otherOwner && !cand.allComputeDone) return cand;
+    }
+    const defCand = st.liveExecByPid._default;
+    if (!knownJobPid && defCand && !defCand.allComputeDone) return defCand;
+    return null;
+  }
+
+  function mapExecToStageIndex(stages, exec, basePlan = null) {
+    if (!exec || !Array.isArray(stages) || !stages.length) return -1;
+    const rnid = String(exec.runningNodeId || "");
+    if (rnid) {
+      if (basePlan?.nodeStageMap && basePlan.nodeStageMap[rnid]) {
+        const mappedKey = basePlan.nodeStageMap[rnid];
+        const mapIdx = stages.findIndex((s) => s.key === mappedKey);
+        if (mapIdx >= 0) return mapIdx;
+      }
+      const exactIdx = stages.findIndex((s) => Array.isArray(s.coreNodeIds) && s.coreNodeIds.includes(rnid));
+      if (exactIdx >= 0) return exactIdx;
+      // When the exact prompt graph is already loaded (`fromPrompt: true`), unmapped helper nodes
+      // (e.g. LoadImage / Math / Guider) must NOT fall back to `overlay.js` `a.graph` stageKind,
+      // because the user may have clicked another workflow tab in the UI while this job runs.
+      if (basePlan?.fromPrompt) return -1;
+    } else if (basePlan?.fromPrompt) {
+      return -1;
+    }
+    const sk = exec.stageInfo?.stageKind || "";
+    if (!sk || sk === "model_load" || sk === "sampler_prep" || sk === "preview" || sk === "running") return -1;
+    if (sk === "prompt_llm") return stages.findIndex((s) => s.kind === "prompt_llm");
+    if (sk === "control_extract") return stages.findIndex((s) => s.kind === "control_extract");
+    if (sk === "text_encode" || sk === "vae_encode" || sk === "resize") {
+      return stages.findIndex((s) => s.kind === "encode");
+    }
+    if (sk === "sampler") {
+      const unfinSampler = stages.findIndex((s) => s.kind === "sampler" && !exec.doneStageKeys.has(s.key));
+      return unfinSampler >= 0 ? unfinSampler : stages.findIndex((s) => s.kind === "sampler");
+    }
+    if (sk === "vae_decode" || sk === "save") {
+      return stages.findIndex((s) => s.kind === "decode");
+    }
+    return -1;
+  }
+
+  function formatJobElapsedClock(job) {
+    if (!job) return "";
+    const baseTs = Number(
+      job.status === "queued"
+        ? (job.created_at || 0)
+        : (job.started_at || job.created_at || 0)
+    );
+    if (!baseTs || !Number.isFinite(baseTs)) return "";
+    const nowSec = (Date.now() / 1000) + _serverClockOffset;
+    const sec = Math.max(0, Math.floor(nowSec - baseTs));
+    const hrs = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    const rem = sec % 60;
+    const clock = hrs > 0
+      ? `${hrs}:${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`
+      : `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+    if (job.status === "queued") {
+      return isZh() ? `已排队 ${clock}` : `Queued ${clock}`;
+    }
+    return isZh() ? `已用时 ${clock}` : `Elapsed ${clock}`;
+  }
+
+  function evaluateJobStagePipeline(curJob) {
+    const zh = isZh();
+    const basePlan = resolveJobPipelinePlan(curJob);
+    const vaultMode = isVaultProject(curJob?.project_id);
+    const exec = getLiveExecForJob(curJob);
+
+    let rawStages = basePlan.stages.slice();
+    if (
+      !basePlan.fromPrompt &&
+      exec?.stageInfo?.stageKind === "prompt_llm" &&
+      !rawStages.some((s) => s.kind === "prompt_llm")
+    ) {
+      rawStages = [
+        {
+          key: "prompt_llm",
+          kind: "prompt_llm",
+          orderRank: 10,
+          labelZh: "提示词扩写推理",
+          labelEn: "Prompt Expansion",
+          detailZh: "正在扩展提示词视觉细节…",
+          detailEn: "Expanding prompt details…",
+          coreNodeIds: [],
+          expectedSteps: null,
+        },
+        ...rawStages,
+      ];
+    }
+
+    const stages = rawStages.map((s) => {
+      if (s.kind !== "archive") return s;
+      return Object.assign({}, s, {
+        labelZh: vaultMode ? "离线加密写入与归档" : "成品归档保存",
+        labelEn: vaultMode ? "Encrypted Vault Archiving" : "Archiving Output",
+        detailZh: vaultMode ? "正在分块加密写入当前离线加密项目…" : "正在拉取高清成品并保存至当前项目…",
+        detailEn: vaultMode ? "Encrypting & saving to offline vault…" : "Saving high-res output to project…",
+      });
+    });
+    const totalStages = stages.length;
+
     if (curJob?.status === "queued") {
-      stageLabel = isZh() ? "正在排队等待执行…" : "Queued…";
-    } else if (curJob?.status === "archiving") {
-      stageLabel = isZh() ? "正在归档保存高清成品…" : "Archiving output…";
-    } else if (sk === "prompt_llm" || (hasSteps && lp.max >= 512)) {
-      stageLabel = isZh() ? "提示词增强与视觉推理中…" : "Enhancing prompt…";
-      if (hasSteps) detailLabel = isZh() ? `推理进度 ${lp.value} / ${lp.max}` : `${lp.value}/${lp.max}`;
-    } else if (sk === "text_encode") {
-      stageLabel = isZh() ? "正在编码提示词语义…" : "Encoding prompt…";
-    } else if (sk === "model_load") {
-      stageLabel = isZh() ? "正在装载模型权重到显存…" : "Loading model weights…";
-    } else if (sk === "resize") {
-      stageLabel = isZh() ? "正在按目标清晰度缩放画面…" : "Scaling target clarity…";
-    } else if (sk === "vae_encode") {
-      stageLabel = isZh() ? "正在编码参考图特征…" : "Encoding reference image…";
-    } else if (sk === "vae_decode") {
-      stageLabel = isZh() ? "正在高清解码输出图像…" : "Decoding high-res output…";
-    } else if (sk === "sampler" || hasSteps) {
-      stageLabel = isZh() ? "正在采样生成画面…" : "Sampling image…";
-      if (hasSteps) detailLabel = isZh() ? `第 ${lp.value} / ${lp.max} 步` : `Step ${lp.value} / ${lp.max}`;
+      const rows = stages.map((s, idx) => ({
+        key: s.key,
+        index: idx,
+        state: "pending",
+        label: zh ? s.labelZh : s.labelEn,
+        rightText: "0%",
+        pct: 0,
+        detail: "",
+      }));
+      return {
+        rows,
+        activeIdx: -1,
+        totalStages,
+        headerTitle: zh ? "正在排队等待执行…" : "Queued…",
+        headerMeta: zh ? `共 ${totalStages} 个阶段` : `${totalStages} stages`,
+        cardHeadTitle: zh ? `等待执行 (共 ${totalStages} 个阶段)` : `Queued (${totalStages} stages)`,
+        elapsedText: formatJobElapsedClock(curJob),
+        thumbTxt: zh ? "排队" : "Q",
+        thumbBarPct: 0,
+        liveOverlayText: zh ? `队列中有等待执行的任务` : "Job queued",
+      };
     }
-    if (!detailLabel && lp?.totalNodes > 0) {
-      detailLabel = isZh() ? `节点 ${lp.doneNodes || 0} / ${lp.totalNodes}` : `Nodes ${lp.doneNodes || 0}/${lp.totalNodes}`;
+
+    if (curJob?.status === "archiving" || exec?.allComputeDone) {
+      const archIdx = totalStages - 1;
+      const archStage = stages[archIdx];
+      const archDetail = zh ? archStage.detailZh : archStage.detailEn;
+      const archLabel = zh ? archStage.labelZh : archStage.labelEn;
+      const rows = stages.map((s, idx) => {
+        if (idx < archIdx) {
+          return {
+            key: s.key,
+            index: idx,
+            state: "done",
+            label: zh ? s.labelZh : s.labelEn,
+            rightText: "100%",
+            pct: 100,
+            detail: "",
+          };
+        }
+        return {
+          key: s.key,
+          index: idx,
+          state: "active",
+          label: archLabel,
+          rightText: zh ? "进行中" : "Running",
+          pct: null,
+          detail: archDetail,
+        };
+      });
+      const barPct = Math.min(99, Math.max(10, Math.round(((archIdx + 0.5) / totalStages) * 100)));
+      return {
+        rows,
+        activeIdx: archIdx,
+        totalStages,
+        headerTitle: `${archLabel} · ${archDetail}`,
+        headerMeta: `${zh ? `阶段 ${totalStages}/${totalStages}` : `Stage ${totalStages}/${totalStages}`}${curJob?.accelerator ? ` · ${curJob.accelerator}` : ""}`,
+        cardHeadTitle: zh ? `执行阶段 (${totalStages} / ${totalStages})` : `Stage (${totalStages} / ${totalStages})`,
+        elapsedText: formatJobElapsedClock(curJob),
+        thumbTxt: `${totalStages}/${totalStages}`,
+        thumbBarPct: barPct,
+        liveOverlayText: zh ? `后台生成中 · 阶段 ${totalStages}/${totalStages} (${archLabel})` : `Running · ${totalStages}/${totalStages} (${archLabel})`,
+      };
     }
-    return { stageLabel, detailLabel, stepPct, overallPct };
+
+    // Running on ComfyUI: latch completed stages by coreNodeIds completion AND strict rank barriers
+    let mappedIdx = mapExecToStageIndex(stages, exec, basePlan);
+    if (exec) {
+      for (const s of stages) {
+        if (s.kind === "archive") continue;
+        if (Array.isArray(s.coreNodeIds) && s.coreNodeIds.length > 0) {
+          if (s.coreNodeIds.every((nid) => exec.finishedNodes.has(String(nid)))) {
+            exec.doneStageKeys.add(s.key);
+          }
+        }
+      }
+      if (mappedIdx >= 0) {
+        const activeRank = stages[mappedIdx].orderRank;
+        for (const s of stages) {
+          if (s.orderRank < activeRank) {
+            exec.doneStageKeys.add(s.key);
+          }
+        }
+        exec.activeStageKey = stages[mappedIdx].key;
+      }
+      // Update monotonic stage percentage & step counts strictly from the active node's own liveStep
+      const stepEvt = exec.liveStep;
+      if (
+        mappedIdx >= 0 &&
+        stepEvt &&
+        stepEvt.max > 1 &&
+        (!stepEvt.nodeId || !exec.runningNodeId || stepEvt.nodeId === exec.runningNodeId)
+      ) {
+        const activeS = stages[mappedIdx];
+        const rawPct = Math.min(100, Math.max(0, Math.round((stepEvt.value / stepEvt.max) * 100)));
+        const prevPct = typeof exec.stagePcts[activeS.key] === "number" ? exec.stagePcts[activeS.key] : 0;
+        if (rawPct >= prevPct) {
+          exec.stagePcts[activeS.key] = rawPct;
+          exec.stageSteps[activeS.key] = { value: stepEvt.value, max: stepEvt.max };
+        }
+      }
+    }
+
+    let activeIdx = mappedIdx;
+    if (activeIdx < 0 && exec?.activeStageKey) {
+      const prevIdx = stages.findIndex((s) => s.key === exec.activeStageKey && !exec.doneStageKeys.has(s.key));
+      if (prevIdx >= 0) activeIdx = prevIdx;
+    }
+    if (activeIdx < 0 || (exec && exec.doneStageKeys.has(stages[activeIdx]?.key))) {
+      activeIdx = stages.findIndex((s) => s.kind !== "archive" && !(exec && exec.doneStageKeys.has(s.key)));
+      if (activeIdx < 0) activeIdx = Math.max(0, totalStages - 2);
+    }
+
+    const activeStage = stages[activeIdx];
+    const stepRec = exec?.stageSteps?.[activeStage.key] || null;
+    const latchedPct = exec && typeof exec.stagePcts[activeStage.key] === "number"
+      ? exec.stagePcts[activeStage.key]
+      : null;
+
+    let activePct = null;
+    let activeDetail = zh ? activeStage.detailZh : activeStage.detailEn;
+    if (activeStage.kind === "sampler") {
+      activePct = latchedPct != null ? latchedPct : 0;
+      if (stepRec && stepRec.max > 1) {
+        activeDetail = zh ? `第 ${stepRec.value} / ${stepRec.max} 步` : `Step ${stepRec.value} / ${stepRec.max}`;
+      } else if (activeStage.expectedSteps && activeStage.expectedSteps > 1) {
+        activeDetail = zh
+          ? `正在装载模型权重，计算第 1 / ${activeStage.expectedSteps} 步…`
+          : `Loading model weights & computing step 1 / ${activeStage.expectedSteps}…`;
+      } else {
+        activeDetail = zh ? "正在装载模型权重并准备首步采样…" : "Loading model weights & starting first step…";
+      }
+    } else if (latchedPct != null && stepRec && stepRec.max > 1) {
+      activePct = latchedPct;
+      if (activeStage.kind === "prompt_llm") {
+        activeDetail = zh ? `推理进度 ${stepRec.value} / ${stepRec.max}` : `Tokens ${stepRec.value} / ${stepRec.max}`;
+      } else if (activeStage.kind === "control_extract") {
+        activeDetail = zh ? `特征提取 ${stepRec.value} / ${stepRec.max}` : `Frames ${stepRec.value} / ${stepRec.max}`;
+      } else if (activeStage.kind === "decode") {
+        activeDetail = zh ? `分块解码 ${stepRec.value} / ${stepRec.max}` : `Tiles ${stepRec.value} / ${stepRec.max}`;
+      } else {
+        activeDetail = `${stepRec.value} / ${stepRec.max}`;
+      }
+    }
+
+    let doneCount = 0;
+    const rows = stages.map((s, idx) => {
+      const isDone = s.kind !== "archive" && (
+        Boolean(exec && exec.doneStageKeys.has(s.key)) ||
+        s.orderRank < activeStage.orderRank
+      );
+      if (isDone && idx !== activeIdx) {
+        doneCount += 1;
+        return {
+          key: s.key,
+          index: idx,
+          state: "done",
+          label: zh ? s.labelZh : s.labelEn,
+          rightText: "100%",
+          pct: 100,
+          detail: "",
+        };
+      }
+      if (idx === activeIdx) {
+        return {
+          key: s.key,
+          index: idx,
+          state: "active",
+          label: zh ? s.labelZh : s.labelEn,
+          rightText: typeof activePct === "number" ? `${activePct}%` : (zh ? "进行中" : "Running"),
+          pct: activePct,
+          detail: activeDetail,
+        };
+      }
+      return {
+        key: s.key,
+        index: idx,
+        state: "pending",
+        label: zh ? s.labelZh : s.labelEn,
+        rightText: "0%",
+        pct: 0,
+        detail: "",
+      };
+    });
+
+    const activeLabel = zh ? activeStage.labelZh : activeStage.labelEn;
+    const stageNum = activeIdx + 1;
+    // Weight stages by realistic GPU wall-clock share so finishing lightweight setup/encode stages
+    // never jumps the global bar to 50%-85% before the heavy sampling stage even starts.
+    const samplerStagesCount = Math.max(1, stages.filter((s) => s.kind === "sampler").length);
+    const weightOfStage = (s) => {
+      if (s.kind === "sampler") return 66 / samplerStagesCount;
+      if (s.kind === "decode") return basePlan.hasVideo ? 16 : 10;
+      if (s.kind === "control_extract") return 8;
+      if (s.kind === "prompt_llm") return 6;
+      if (s.kind === "encode") return 6;
+      return 4; // archive
+    };
+    let totalWeight = 0;
+    let earnedWeight = 0;
+    for (let i = 0; i < stages.length; i++) {
+      const w = weightOfStage(stages[i]);
+      totalWeight += w;
+      const r = rows[i];
+      if (r.state === "done") {
+        earnedWeight += w;
+      } else if (r.state === "active") {
+        const frac = typeof r.pct === "number" ? (r.pct / 100) : 0.35;
+        earnedWeight += w * frac;
+      }
+    }
+    const monoBarPct = Math.min(98, Math.max(2, Math.round((earnedWeight / Math.max(1, totalWeight)) * 100)));
+    const pctSuffix = typeof activePct === "number" ? ` (${activePct}%)` : "";
+
+    return {
+      rows,
+      activeIdx,
+      totalStages,
+      headerTitle: `${activeLabel}${activeDetail ? ` · ${activeDetail}` : ""}${pctSuffix}`,
+      headerMeta: `${zh ? `阶段 ${stageNum}/${totalStages}` : `Stage ${stageNum}/${totalStages}`}${curJob?.accelerator ? ` · ${curJob.accelerator}` : ""}`,
+      cardHeadTitle: zh ? `执行阶段 (${stageNum} / ${totalStages})` : `Stage (${stageNum} / ${totalStages})`,
+      elapsedText: formatJobElapsedClock(curJob),
+      thumbTxt: `${stageNum}/${totalStages}`,
+      thumbBarPct: monoBarPct,
+      liveOverlayText: zh
+        ? `后台生成中 · 阶段 ${stageNum}/${totalStages} (${activeLabel}${typeof activePct === "number" ? ` ${activePct}%` : ""})`
+        : `Running · ${stageNum}/${totalStages} (${activeLabel}${typeof activePct === "number" ? ` ${activePct}%` : ""})`,
+    };
+  }
+
+  function renderPipelineStageRowsHtml(rows) {
+    return rows.map((r) => {
+      if (r.state === "done") {
+        return `
+          <div class="easy-stage-row is-done">
+            <div class="easy-stage-row-top">
+              <span class="easy-stage-left">
+                <span class="easy-stage-badge">✓</span>
+                <span class="easy-stage-name" title="${esc(r.label)}">${esc(r.label)}</span>
+              </span>
+              <span class="easy-stage-pct">100%</span>
+            </div>
+          </div>
+        `;
+      }
+      if (r.state === "active") {
+        const isDet = typeof r.pct === "number";
+        const barWidth = isDet ? Math.max(2, r.pct) : 38;
+        return `
+          <div class="easy-stage-row is-active">
+            <div class="easy-stage-row-top">
+              <span class="easy-stage-left">
+                <span class="hunt-pulse"></span>
+                <span class="easy-stage-name" title="${esc(r.label)}">${esc(r.label)}</span>
+              </span>
+              <span class="easy-stage-pct">${esc(r.rightText)}</span>
+            </div>
+            <div class="easy-progress-track" style="height:6px">
+              <div class="easy-progress-fill ${isDet ? "" : "indeterminate"}" style="width:${barWidth}%"></div>
+            </div>
+            ${r.detail ? `<div class="easy-stage-detail" title="${esc(r.detail)}">${esc(r.detail)}</div>` : ""}
+          </div>
+        `;
+      }
+      return `
+        <div class="easy-stage-row is-pending">
+          <div class="easy-stage-row-top">
+            <span class="easy-stage-left">
+              <span class="easy-stage-badge">${r.index + 1}</span>
+              <span class="easy-stage-name" title="${esc(r.label)}">${esc(r.label)}</span>
+            </span>
+            <span class="easy-stage-pct">0%</span>
+          </div>
+        </div>
+      `;
+    }).join("");
   }
 
   function isEnhancerRelatedFailure(job) {
@@ -4109,16 +5342,14 @@
       st._filmstripSig = filmSig;
       const filmParts = [];
       activeJobs.forEach((aj) => {
-        const pInfo = aj.status === "running" ? formatStageProgress(aj) : null;
-        const pctNum = pInfo && typeof pInfo.stepPct === "number" ? pInfo.stepPct : (pInfo && typeof pInfo.overallPct === "number" ? pInfo.overallPct : null);
-        const pctTxt = pctNum != null
-          ? `${pctNum}%`
-          : (aj.status === "queued" ? (isZh() ? "排队" : "Q") : "…");
-        const barWidth = pctNum != null ? pctNum : (aj.status === "running" ? 28 : 0);
+        const pView = evaluateJobStagePipeline(aj);
+        const pctTxt = pView.thumbTxt;
+        const barWidth = pView.thumbBarPct;
+        const previewSrc = getLivePreviewUrlForJob(aj);
         filmParts.push(`
           <button type="button" class="easy-thumb-btn ${curJob?.id === aj.id ? "active" : ""}" data-job-id="${esc(aj.id)}" data-running-pill="${esc(aj.id)}" data-out-idx="0" title="${esc(aj.prompt_text || aj.id)}">
             <div class="easy-thumb-running">
-              <img class="easy-thumb-latent" src="${aj.status === "running" && st.livePreviewUrl ? esc(st.livePreviewUrl) : ""}" alt="" ${aj.status === "running" && st.livePreviewUrl ? "" : "hidden"}>
+              <img class="easy-thumb-latent" src="${previewSrc ? esc(previewSrc) : ""}" alt="" ${previewSrc ? "" : "hidden"}>
               <span class="easy-thumb-pct-txt">${esc(pctTxt)}</span>
               <div class="easy-thumb-pbar"><span class="easy-thumb-pbar-fill" style="width:${barWidth}%"></span></div>
             </div>
@@ -4164,22 +5395,18 @@
     } else if (activeJobs.length > 0) {
       // Update active running pill progress in-place without touching any historical <img> nodes!
       activeJobs.forEach((aj) => {
-        const pill = stripEl.querySelector(`[data-running-pill="${CSS.escape ? CSS.escape(aj.id) : aj.id}"]`);
+        const pill = stripEl.querySelector(`[data-running-pill="${cssEsc(aj.id)}"]`);
         if (!pill) return;
-        const pInfo = aj.status === "running" ? formatStageProgress(aj) : null;
-        const pctNum = pInfo && typeof pInfo.stepPct === "number" ? pInfo.stepPct : (pInfo && typeof pInfo.overallPct === "number" ? pInfo.overallPct : null);
-        const pctTxt = pctNum != null
-          ? `${pctNum}%`
-          : (aj.status === "queued" ? (isZh() ? "排队" : "Q") : "…");
-        const barWidth = pctNum != null ? pctNum : (aj.status === "running" ? 28 : 0);
+        const pView = evaluateJobStagePipeline(aj);
         const txtEl = pill.querySelector(".easy-thumb-pct-txt");
-        if (txtEl && txtEl.textContent !== pctTxt) txtEl.textContent = pctTxt;
+        if (txtEl && txtEl.textContent !== pView.thumbTxt) txtEl.textContent = pView.thumbTxt;
         const fillEl = pill.querySelector(".easy-thumb-pbar-fill");
-        if (fillEl) fillEl.style.width = `${barWidth}%`;
+        if (fillEl) fillEl.style.width = `${pView.thumbBarPct}%`;
         const latImg = pill.querySelector(".easy-thumb-latent");
         if (latImg) {
-          if (aj.status === "running" && st.livePreviewUrl) {
-            if (latImg.getAttribute("src") !== st.livePreviewUrl) latImg.src = st.livePreviewUrl;
+          const previewSrc = getLivePreviewUrlForJob(aj);
+          if (previewSrc) {
+            if (latImg.getAttribute("src") !== previewSrc) latImg.src = previewSrc;
             latImg.hidden = false;
           } else {
             latImg.hidden = true;
@@ -4200,45 +5427,37 @@
     }
 
     if (["running", "archiving", "queued"].includes(curJob.status)) {
-      const pInfo = formatStageProgress(curJob);
-      const pctVal = typeof pInfo.stepPct === "number" ? pInfo.stepPct : (typeof pInfo.overallPct === "number" ? pInfo.overallPct : null);
-      const overallVal = typeof pInfo.overallPct === "number" ? pInfo.overallPct : (pctVal ?? 0);
-      const headerTxt = pctVal != null
-        ? `${pInfo.stageLabel}${pInfo.detailLabel ? ` · ${pInfo.detailLabel}` : ""} (${pctVal}%)`
-        : pInfo.stageLabel;
-      if (fnameEl && fnameEl.textContent !== headerTxt) fnameEl.textContent = headerTxt;
-      if (metaEl) metaEl.textContent = curJob.accelerator || "";
-      const isIndet = pctVal == null;
-      const subLeft = pInfo.detailLabel || (curJob.accelerator ? `实例 ${curJob.accelerator}` : "");
-      const subRight = typeof pInfo.overallPct === "number" ? (isZh() ? `总进度 ${pInfo.overallPct}%` : `Total ${pInfo.overallPct}%`) : "";
+      const pView = evaluateJobStagePipeline(curJob);
+      if (fnameEl && fnameEl.textContent !== pView.headerTitle) fnameEl.textContent = pView.headerTitle;
+      if (metaEl && metaEl.textContent !== pView.headerMeta) metaEl.textContent = pView.headerMeta;
+      const previewSrc = getLivePreviewUrlForJob(curJob);
+      const showPreview = Boolean(previewSrc);
+      const stagesSig = pView.rows.map((r) => `${r.key}:${r.label}:${r.state}:${r.rightText}:${r.pct ?? "i"}:${r.detail}`).join("|");
 
-      // Fast path: update progress widths & labels in-place without destroying Cancel button or stage DOM!
+      // Fast path: update stage list & elapsed clock in-place without destroying Cancel button!
       if (st._heroRunningJobId === curJob.id && heroEl.querySelector(".easy-progress-stage")) {
-        const ovFill = heroEl.querySelector(".overall-fill");
-        if (ovFill) ovFill.style.width = `${overallVal}%`;
-        const stFill = heroEl.querySelector(".stage-fill");
-        if (stFill) {
-          stFill.classList.toggle("indeterminate", isIndet);
-          stFill.style.width = `${pctVal ?? 35}%`;
+        const cbBtn = $("easy-cancel-job-btn");
+        const cancelTxt = isZh() ? "取消" : "Cancel";
+        if (cbBtn && cbBtn.textContent !== cancelTxt) cbBtn.textContent = cancelTxt;
+        const stageWrap = heroEl.querySelector(".easy-progress-stage");
+        if (stageWrap) stageWrap.classList.toggle("has-preview", showPreview);
+        const cardTitleEl = heroEl.querySelector("#easy-progress-card-title");
+        if (cardTitleEl && cardTitleEl.textContent !== pView.cardHeadTitle) {
+          cardTitleEl.textContent = pView.cardHeadTitle;
         }
-        const titleSpan = heroEl.querySelector(".easy-progress-stage-txt");
-        if (titleSpan && titleSpan.textContent !== pInfo.stageLabel) titleSpan.textContent = pInfo.stageLabel;
-        const pctSpan = heroEl.querySelector(".easy-progress-pct");
-        const pctStr = pctVal != null ? `${pctVal}%` : "…";
-        if (pctSpan && pctSpan.textContent !== pctStr) pctSpan.textContent = pctStr;
-        const barFill = heroEl.querySelector(".easy-progress-fill");
-        if (barFill) {
-          barFill.classList.toggle("indeterminate", isIndet);
-          barFill.style.width = `${pctVal ?? 38}%`;
+        const elapsedEl = heroEl.querySelector("#easy-progress-elapsed");
+        if (elapsedEl && elapsedEl.textContent !== pView.elapsedText) {
+          elapsedEl.textContent = pView.elapsedText;
         }
-        const subL = heroEl.querySelector(".easy-progress-sub-l");
-        if (subL && subL.textContent !== subLeft) subL.textContent = subLeft;
-        const subR = heroEl.querySelector(".easy-progress-sub-r");
-        if (subR && subR.textContent !== subRight) subR.textContent = subRight;
+        if (st._heroStagesSig !== stagesSig) {
+          st._heroStagesSig = stagesSig;
+          const listEl = heroEl.querySelector("#easy-stages-list");
+          if (listEl) listEl.innerHTML = renderPipelineStageRowsHtml(pView.rows);
+        }
         const heroLat = heroEl.querySelector(".easy-latent-preview");
         if (heroLat) {
-          if (curJob.status === "running" && st.livePreviewUrl) {
-            if (heroLat.getAttribute("src") !== st.livePreviewUrl) heroLat.src = st.livePreviewUrl;
+          if (showPreview) {
+            if (heroLat.getAttribute("src") !== previewSrc) heroLat.src = previewSrc;
             heroLat.hidden = false;
           } else {
             heroLat.hidden = true;
@@ -4248,13 +5467,15 @@
       }
 
       st._heroRunningJobId = curJob.id;
+      st._heroStagesSig = stagesSig;
       if (actsEl) {
         actsEl.innerHTML = `<button type="button" class="arch-btn" id="easy-cancel-job-btn" style="color:var(--bad);border-color:rgba(255,107,74,.4)">${isZh() ? "取消" : "Cancel"}</button>`;
         const cb = $("easy-cancel-job-btn");
         if (cb) {
           cb.onclick = async () => {
             try {
-              await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/cancel`, { method: "POST" });
+              const canceled = await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/cancel`, { method: "POST" });
+              invalidateJobExecutionCache(curJob, canceled);
               await refreshEasyJobs();
             } catch (e) { alert(e.message); }
           };
@@ -4262,24 +5483,14 @@
       }
       clearHeroZoomState(heroEl);
       heroEl.innerHTML = `
-        <div class="easy-top-progress">
-          <div class="overall-fill" style="width:${overallVal}%"></div>
-          <div class="stage-fill ${isIndet ? "indeterminate" : ""}" style="width:${pctVal ?? 35}%"></div>
-        </div>
-        <div class="easy-progress-stage">
-          <img class="easy-latent-preview" src="${curJob.status === "running" && st.livePreviewUrl ? esc(st.livePreviewUrl) : ""}" alt="实时采样预览" ${curJob.status === "running" && st.livePreviewUrl ? "" : "hidden"}>
+        <div class="easy-progress-stage ${showPreview ? "has-preview" : ""}">
+          <img class="easy-latent-preview" src="${showPreview ? esc(previewSrc) : ""}" alt="实时采样预览" ${showPreview ? "" : "hidden"}>
           <div class="easy-progress-card">
-            <div class="easy-progress-head">
-              <span class="easy-progress-title"><span class="hunt-pulse"></span><span class="easy-progress-stage-txt">${esc(pInfo.stageLabel)}</span></span>
-              <span class="easy-progress-pct">${pctVal != null ? `${pctVal}%` : "…"}</span>
+            <div class="easy-progress-card-head">
+              <span class="easy-progress-card-title" id="easy-progress-card-title">${esc(pView.cardHeadTitle)}</span>
+              <span class="easy-progress-elapsed" id="easy-progress-elapsed">${esc(pView.elapsedText)}</span>
             </div>
-            <div class="easy-progress-track">
-              <div class="easy-progress-fill ${isIndet ? "indeterminate" : ""}" style="width:${pctVal ?? 38}%"></div>
-            </div>
-            <div class="easy-progress-sub">
-              <span class="easy-progress-sub-l">${esc(subLeft)}</span>
-              <span class="easy-progress-sub-r">${esc(subRight)}</span>
-            </div>
+            <div class="easy-stage-list" id="easy-stages-list">${renderPipelineStageRowsHtml(pView.rows)}</div>
           </div>
         </div>
       `;
@@ -4287,12 +5498,12 @@
     }
 
     st._heroRunningJobId = "";
+    st._heroStagesSig = "";
+    const primaryActiveJob = activeJobs.find((j) => j.status === "running" || j.status === "archiving") || activeJobs[0] || null;
     if (progressOnly) {
       const liveBannerSpan = heroEl.querySelector(".easy-live-overlay-txt");
-      if (liveBannerSpan && activeJobs.length > 0) {
-        liveBannerSpan.textContent = st.liveProgress && st.liveProgress.max > 0
-          ? (isZh() ? `后台生成中 ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%` : `Running ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%`)
-          : (isZh() ? `队列中有 ${activeJobs.length} 个任务` : `${activeJobs.length} active`);
+      if (liveBannerSpan && primaryActiveJob) {
+        liveBannerSpan.textContent = evaluateJobStagePipeline(primaryActiveJob).liveOverlayText;
       }
       return;
     }
@@ -4375,6 +5586,7 @@
               method: "POST",
               body: JSON.stringify({ disable_enhancer: true }),
             });
+            invalidateJobExecutionCache(curJob, retried);
             if (retried?.id) st.selectedJobId = retried.id;
             await refreshEasyJobs();
           } catch (e) {
@@ -4393,6 +5605,7 @@
               method: "POST",
               body: JSON.stringify({ disable_enhancer: false }),
             });
+            invalidateJobExecutionCache(curJob, retried);
             if (retried?.id) st.selectedJobId = retried.id;
             await refreshEasyJobs();
           } catch (e) {
@@ -4435,12 +5648,8 @@
       };
     }
 
-    const liveBanner = activeJobs.length > 0
-      ? `<div class="easy-live-overlay"><span class="hunt-pulse"></span><span class="easy-live-overlay-txt">${
-          st.liveProgress && st.liveProgress.max > 0
-            ? (isZh() ? `后台生成中 ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%` : `Running ${Math.round((st.liveProgress.value / st.liveProgress.max) * 100)}%`)
-            : (isZh() ? `队列中有 ${activeJobs.length} 个任务` : `${activeJobs.length} active`)
-        }</span></div>`
+    const liveBanner = primaryActiveJob
+      ? `<div class="easy-live-overlay"><span class="hunt-pulse"></span><span class="easy-live-overlay-txt">${esc(evaluateJobStagePipeline(primaryActiveJob).liveOverlayText)}</span></div>`
       : "";
 
     const warnBanner = curJob.warning_message
@@ -4495,6 +5704,7 @@
             method: "POST",
             body: JSON.stringify({ disable_enhancer: false }),
           });
+          invalidateJobExecutionCache(curJob, retried);
           if (retried?.id) st.selectedJobId = retried.id;
           await refreshEasyJobs();
         } catch (e) {
@@ -4520,6 +5730,7 @@
             method: "POST",
             body: JSON.stringify({ disable_enhancer: true }),
           });
+          invalidateJobExecutionCache(curJob, retried);
           if (retried?.id) st.selectedJobId = retried.id;
           await refreshEasyJobs();
         } catch (e) {
@@ -5259,54 +6470,134 @@
       } else if (d.type === "comfy_preview_blob") {
         const blob = d.detail?.blob;
         if (blob instanceof Blob) {
-          if (st.livePreviewUrl) {
-            try { URL.revokeObjectURL(st.livePreviewUrl); } catch (_) { /* ignore */ }
-          }
+          clearLivePreviewBlob();
           st.livePreviewUrl = URL.createObjectURL(blob);
+          st.livePreviewPid = String(d.detail?.promptId || st.latestExecPid || "");
           if (d.detail?.stage) st.liveStage = d.detail.stage;
           scheduleProgressRender();
         }
       } else if (d.type === "comfy_event") {
         const { event, data } = d.detail || {};
         if (event === "execution_start") {
-          if (st.livePreviewUrl) {
-            try { URL.revokeObjectURL(st.livePreviewUrl); } catch (_) { /* ignore */ }
-          }
-          st.livePreviewUrl = "";
-          st.liveProgress = { value: 0, max: 0, overallPct: 0 };
-          scheduleProgressRender();
-        } else if (event === "executing" && data) {
-          st.liveStage = data.stage || null;
-          scheduleProgressRender();
-        } else if (event === "progress" && data) {
-          st.liveProgress = Object.assign({}, st.liveProgress || {}, {
-            value: data.value || 0,
-            max: data.max || 0,
-            stage: data.stage || st.liveStage || null,
-          });
-          scheduleProgressRender();
-        } else if (event === "progress_state" && data) {
-          if (data.stage) st.liveStage = data.stage;
-          st.liveProgress = Object.assign({}, st.liveProgress || {}, {
-            overallPct: typeof data.overallPct === "number" ? data.overallPct : st.liveProgress?.overallPct,
-            doneNodes: data.doneNodes || 0,
-            totalNodes: data.totalNodes || 0,
-            value: data.value != null ? data.value : (st.liveProgress?.value || 0),
-            max: data.max != null ? data.max : (st.liveProgress?.max || 0),
-            stage: data.stage || st.liveStage || null,
-          });
-          scheduleProgressRender();
-        } else if (event === "executed" || event === "execution_error") {
+          const pid = String(data?.prompt_id || "");
+          clearLivePreviewBlob();
           st.liveProgress = null;
           st.liveStage = null;
-          if (st.livePreviewUrl) {
-            try { URL.revokeObjectURL(st.livePreviewUrl); } catch (_) { /* ignore */ }
-            st.livePreviewUrl = "";
+          const key = pid || "_default";
+          st.liveExecByPid[key] = {
+            promptId: key,
+            runningNodeId: "",
+            stageInfo: null,
+            liveStep: null,
+            finishedNodes: new Set(),
+            doneStageKeys: new Set(),
+            activeStageKey: "",
+            stagePcts: {},
+            stageSteps: {},
+            allComputeDone: false,
+          };
+          if (pid) st.latestExecPid = pid;
+          scheduleProgressRender();
+        } else if (event === "executing" && data) {
+          const exec = ensureLiveExecBucket(data.promptId);
+          if (!data.nodeId) {
+            // ComfyUI signals end-of-prompt by emitting `executing` with `node: null`
+            exec.runningNodeId = "";
+            exec.liveStep = null;
+            exec.allComputeDone = true;
+            st.liveProgress = null;
+            st.liveStage = null;
+            clearLivePreviewBlob();
+            scheduleProgressRender();
+            setTimeout(() => {
+              refreshEasyJobs();
+              refreshAssetLibrary();
+            }, 350);
+          } else {
+            const nextNid = String(data.nodeId);
+            if (exec.runningNodeId && exec.runningNodeId !== nextNid) {
+              // Sequential ComfyUI executor moving from node A -> node B confirms node A completed
+              exec.finishedNodes.add(exec.runningNodeId);
+              exec.liveStep = null;
+              st.liveProgress = null;
+            }
+            exec.runningNodeId = nextNid;
+            exec.stageInfo = data.stage || null;
+            st.liveStage = data.stage || null;
+            scheduleProgressRender();
           }
+        } else if (event === "progress" && data) {
+          const exec = ensureLiveExecBucket(data.promptId);
+          const nextNid = data.nodeId ? String(data.nodeId) : exec.runningNodeId;
+          if (nextNid && exec.runningNodeId && exec.runningNodeId !== nextNid) {
+            exec.liveStep = null;
+            st.liveProgress = null;
+          }
+          if (nextNid) exec.runningNodeId = nextNid;
+          if (data.stage) {
+            exec.stageInfo = data.stage;
+            st.liveStage = data.stage;
+          }
+          if (typeof data.max === "number" && data.max > 1) {
+            exec.liveStep = {
+              nodeId: exec.runningNodeId,
+              value: typeof data.value === "number" ? data.value : 0,
+              max: data.max,
+            };
+          } else {
+            exec.liveStep = null;
+          }
+          scheduleProgressRender();
+        } else if (event === "progress_state" && data) {
+          const exec = ensureLiveExecBucket(data.promptId);
+          if (Array.isArray(data.finishedNodeIds)) {
+            for (const fnid of data.finishedNodeIds) {
+              if (fnid) exec.finishedNodes.add(String(fnid));
+            }
+          }
+          if (data.nodeId) {
+            const nextNid = String(data.nodeId);
+            if (exec.runningNodeId && exec.runningNodeId !== nextNid) {
+              exec.liveStep = null;
+              st.liveProgress = null;
+            }
+            exec.runningNodeId = nextNid;
+            if (data.stage) {
+              exec.stageInfo = data.stage;
+              st.liveStage = data.stage;
+            }
+            if (typeof data.max === "number" && data.max > 1) {
+              exec.liveStep = {
+                nodeId: exec.runningNodeId,
+                value: typeof data.value === "number" ? data.value : 0,
+                max: data.max,
+              };
+            } else {
+              exec.liveStep = null;
+            }
+          } else {
+            exec.runningNodeId = "";
+            exec.stageInfo = null;
+            exec.liveStep = null;
+          }
+          scheduleProgressRender();
+        } else if (event === "executed") {
+          // `executed` fires per UI/output node (e.g. PreviewAny mid-workflow), NOT only at job end!
+          const exec = ensureLiveExecBucket(data?.prompt_id);
+          if (data?.node != null) {
+            exec.finishedNodes.add(String(data.node));
+          }
+          scheduleProgressRender();
+        } else if (event === "execution_error") {
+          const errPid = String(data?.prompt_id || "");
+          if (errPid) delete st.liveExecByPid[errPid];
+          st.liveProgress = null;
+          st.liveStage = null;
+          clearLivePreviewBlob();
           setTimeout(() => {
             refreshEasyJobs();
             refreshAssetLibrary();
-          }, 400);
+          }, 300);
         }
       }
     });
@@ -5422,6 +6713,14 @@
         if (st.sessOpen && sPop && !sPop.hidden) {
           renderSessionPopoverBody(sPop, s, false);
         }
+        const elapsedEl = $("easy-progress-elapsed");
+        if (elapsedEl && st._heroRunningJobId) {
+          const runJob = st.jobs.find((j) => j && j.id === st._heroRunningJobId);
+          if (runJob && ["running", "archiving", "queued"].includes(runJob.status)) {
+            const nextClk = formatJobElapsedClock(runJob);
+            if (elapsedEl.textContent !== nextClk) elapsedEl.textContent = nextClk;
+          }
+        }
       }
       if (s?.state === "ready" && s?.upgrade?.state === "ready") {
         const rem = calcUpgradeRemainHoldSec(s.upgrade);
@@ -5460,6 +6759,10 @@
 
   function resetProfileStudioState() {
     cancelPendingBridgeWrites();
+    st._jobsReqSeq = (st._jobsReqSeq || 0) + 1;
+    st._libReqSeq = (st._libReqSeq || 0) + 1;
+    st._pipelineReqEpoch = (st._pipelineReqEpoch || 0) + 1;
+    st._jobPipelineSeq = {};
     if (st.livePreviewUrl) {
       try { URL.revokeObjectURL(st.livePreviewUrl); } catch (_) { /* ignore */ }
     }
@@ -5471,14 +6774,19 @@
     st.selectedOutIdx = 0;
     st._filmstripSig = "";
     st._heroRunningJobId = "";
-    st.uploadedThumbs = {};
+    st._heroStagesSig = "";
+    revokeUploadedThumbBlobs();
     st.seedLocked = {};
     st.openAssetSlotIdx = -1;
     st.mobilePickerSlotIdx = -1;
     st.pendingRefUpload = null;
     st.liveProgress = null;
     st.liveStage = null;
-    st.livePreviewUrl = "";
+    clearLivePreviewBlob();
+    st.jobPipelines = {};
+    st.liveExecByPid = {};
+    st.latestExecPid = "";
+    st._fetchingJobPipelines.clear();
     st._initialJobsFetched = false;
   }
 
@@ -5615,12 +6923,13 @@
       }
     },
     onProjectChanged() {
-      for (const u of Object.values(st.uploadedThumbs || {})) {
-        if (typeof u === "string" && u.startsWith("blob:")) {
-          try { URL.revokeObjectURL(u); } catch (_) { /* ignore */ }
-        }
-      }
-      st.uploadedThumbs = {};
+      // Tradeoff note: `st.jobPipelines` and `st.liveExecByPid` are keyed by globally unique job/prompt UUIDs
+      // and intentionally kept across open-project switches so switching Project A -> B -> A mid-run preserves
+      // irrecoverable WebSocket step progress (private-task gate locking wipes all state via resetProfileStudioState).
+      clearLivePreviewBlob();
+      revokeUploadedThumbBlobs();
+      st._jobsReqSeq = (st._jobsReqSeq || 0) + 1;
+      st._libReqSeq = (st._libReqSeq || 0) + 1;
       st.openAssetSlotIdx = -1;
       st.mobilePickerSlotIdx = -1;
       st.pendingRefUpload = null;
@@ -5628,6 +6937,8 @@
       st.selectedJobId = "";
       st.selectedOutIdx = 0;
       st._filmstripSig = "";
+      st._heroRunningJobId = "";
+      st._heroStagesSig = "";
       st.libraryAssets = [];
       for (const w of st.widgets) {
         if (w.kind === "image" || w.kind === "video") {
@@ -5654,6 +6965,7 @@
     onLogLine(line, isLive = true) {
       appendRuntimeLogLine(line, isLive);
     },
+    invalidateJobCache: invalidateJobExecutionCache,
     openSessionPopoverLogs,
     setMode,
   };

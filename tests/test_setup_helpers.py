@@ -1272,6 +1272,629 @@ def test_studio_js_runtime_log_parser_and_filters():
     assert "LOG_PARSER_OK" in res.stdout
 
 
+def test_studio_pipeline_stages_monotonic_progress_and_video_mp():
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+
+    cp_start = studio_src.index("function currentProfiles(")
+    cp_end = studio_src.index("function currentSelectedProfileId(")
+    v_start = studio_src.index("function isVideoWorkflowContext(")
+    v_end = studio_src.index("function renderWorkflowTabs(")
+    p_start = studio_src.index("function resolvePromptBool(")
+    p_end = studio_src.index("function isEnhancerRelatedFailure(")
+
+    harness = f"""
+    const isZh = () => true;
+    const esc = (s) => String(s ?? "");
+    const _serverClockOffset = 0;
+    let activeProf = {{ id: "minimax-h3-video", family: "MiniMax-H3-Video", accelerator: "A100", workflows: [] }};
+    let curStatus = {{ state: "ready", accelerator: "A100" }};
+    let projectsList = [
+      {{ id: "default", mode: "open" }},
+      {{ id: "vault-1", mode: "vault" }},
+    ];
+    // Real SSR shape of window.__INIT__.profiles (object wrapping `profiles` array + `default`)
+    global.window = {{
+      __INIT__: {{
+        profiles: {{
+          profiles: [
+            {{ id: "minimax-h3-video", family: "MiniMax-H3-Video", accelerator: "A100", workflows: [{{ id: "h3-i2v", title: "首帧有声视频", app_inputs: [[114, "image", "首帧"]] }}] }},
+            {{ id: "qwen-image", family: "Qwen-Image", accelerator: "L4", workflows: [{{ id: "qwen21-t2i", title: "文生图", app_inputs: [] }}] }},
+          ],
+          default: "minimax-h3-video",
+        }},
+      }},
+      kitProjects: {{
+        getProjects: () => projectsList,
+        getActiveProjectId: () => "default",
+      }},
+    }};
+    {studio_src[cp_start:cp_end]}
+    const activeProfileObj = () => activeProf;
+    const currentStatus = () => curStatus;
+    const currentActiveProjectId = () => "default";
+    const isVideoDecoderWidget = (w) => w && w.widgetName === "vae_name";
+    const isEnhancerWidget = (w) => w && w.widgetName === "switch";
+    const scheduleProgressRender = () => {{}};
+    let fetchCalls = 0;
+    const gateApi = async () => {{ fetchCalls += 1; return {{}}; }};
+
+    const st = {{
+      activeWorkflowId: "h3-i2v",
+      widgets: [],
+      enhancerPref: null,
+      jobs: [],
+      liveProgress: null,
+      liveStage: null,
+      livePreviewUrl: "",
+      livePreviewPid: "",
+      jobPipelines: {{}},
+      liveExecByPid: {{}},
+      latestExecPid: "",
+      _fetchingJobPipelines: new Set(),
+    }};
+
+    {studio_src[v_start:v_end]}
+    {studio_src[p_start:p_end]}
+
+    // 0. Fallback plan with real SSR object window.__INIT__.profiles (page refresh / CLI submit)
+    const coldJob = {{ id: "cold-1", client_prompt_id: "cpid-1", profile_id: "minimax-h3-video", workflow_id: "h3-i2v", status: "running" }};
+    const coldFb = fallbackPipelinePlanForJob(coldJob);
+    if (!coldFb || coldFb.stages.length !== 4 || coldFb.stages[0].labelZh !== "提示词与参考素材编码") {{
+      throw new Error("Cold fallback failed on SSR profiles object: " + JSON.stringify(coldFb));
+    }}
+
+    // 1. Video vs Image fallback megapixel defaults
+    const vidFb = fallbackInputsFromProfile({{
+      id: "h3-r2v",
+      title: "主体参考有声视频",
+      app_inputs: [[115, "megapixels", "分辨率百万像素 (Megapixels)"], [132, "value", "视频时长秒数 (Duration Seconds)"]],
+    }});
+    if (vidFb[0].value !== 0.8 || vidFb[0].options.min !== 0.2 || vidFb[0].options.step !== 0.05) {{
+      throw new Error("Bad A100 video MP fallback: " + JSON.stringify(vidFb[0]));
+    }}
+    if (vidFb[1].kind !== "number" || vidFb[1].value !== 5) {{
+      throw new Error("Duration should be number=5, got: " + JSON.stringify(vidFb[1]));
+    }}
+    curStatus = {{ state: "ready", accelerator: "L4" }};
+    const l4VidFb = fallbackInputsFromProfile({{
+      id: "h3-r2v",
+      title: "主体参考有声视频",
+      app_inputs: [[115, "megapixels", "分辨率百万像素 (Megapixels)"]],
+    }});
+    if (l4VidFb[0].value !== 0.4) throw new Error("Expected 0.4 MP on L4, got " + l4VidFb[0].value);
+
+    activeProf = {{ id: "qwen-image", family: "Qwen-Image", accelerator: "L4", workflows: [] }};
+    const imgFb = fallbackInputsFromProfile({{
+      id: "qwen21-t2i",
+      title: "文生图",
+      app_inputs: [[13, "megapixels", "画面清晰度 (百万像素 MP)"]],
+    }});
+    if (isVideoWorkflowContext(activeProf, {{ id: "qwen21-t2i", title: "文生图", app_inputs: [[13, "megapixels", "MP"]] }}, null)) {{
+      throw new Error("Image workflow misclassified as video");
+    }}
+    if (imgFb[0].value !== 4) throw new Error("Expected image fallback MP=4, got " + imgFb[0].value);
+
+    // 2. Simple T2I with disabled enhancer switch omits prompt_llm stage
+    const t2iPrompt = {{
+      "1": {{ class_type: "TextGenerate", inputs: {{ prompt: "cat" }} }},
+      "2": {{ class_type: "PrimitiveStringMultiline", inputs: {{ value: "cat" }} }},
+      "3": {{ class_type: "PrimitiveBoolean", inputs: {{ value: false }} }},
+      "4": {{ class_type: "ComfySwitchNode", inputs: {{ switch: ["3", 0], on_true: ["1", 0], on_false: ["2", 0] }} }},
+      "5": {{ class_type: "CLIPTextEncode", inputs: {{ text: ["4", 0] }} }},
+      "6": {{ class_type: "KSampler", inputs: {{ positive: ["5", 0], steps: 20, latent_image: ["7", 0] }} }},
+      "7": {{ class_type: "EmptyLatentImage", inputs: {{ width: 1024, height: 1024 }} }},
+      "8": {{ class_type: "VAEDecode", inputs: {{ samples: ["6", 0] }} }},
+      "9": {{ class_type: "SaveImage", inputs: {{ images: ["8", 0] }} }},
+    }};
+    const t2iPlan = buildPipelinePlanFromPrompt(t2iPrompt, {{ profileId: "qwen-image" }});
+    const t2iKeys = t2iPlan.stages.map((s) => s.key);
+    if (JSON.stringify(t2iKeys) !== JSON.stringify(["encode", "sampler", "decode", "archive"])) {{
+      throw new Error("Unexpected T2I stages: " + JSON.stringify(t2iKeys));
+    }}
+    if (t2iPlan.stages[1].expectedSteps !== 20) {{
+      throw new Error("Expected 20 steps, got " + t2iPlan.stages[1].expectedSteps);
+    }}
+
+    // 3. Audio-Video Subgraph workflow (MiniMax-H3 I2V): 0/1 pre-step, monotonic %, no backward jumps, no cross-node 8/8 leak
+    const h3Prompt = {{
+      "114": {{ class_type: "LoadImage", inputs: {{ image: "ref.png" }} }},
+      "105:126": {{ class_type: "PrimitiveBoolean", inputs: {{ value: true }} }},
+      "105:124": {{ class_type: "PrimitiveInt", inputs: {{ value: 20 }} }},
+      "105:125": {{ class_type: "PrimitiveInt", inputs: {{ value: 8 }} }},
+      "105:123": {{ class_type: "ComfySwitchNode", inputs: {{ switch: ["105:126", 0], on_false: ["105:124", 0], on_true: ["105:125", 0] }} }},
+      "105:9": {{ class_type: "BasicScheduler", inputs: {{ steps: ["105:123", 0] }} }},
+      "105:17": {{ class_type: "KSamplerSelect", inputs: {{ sampler_name: "res_multistep" }} }},
+      "105:104": {{ class_type: "MiniMaxH3ImageToVideo", inputs: {{ first_frame: ["114", 0], prompt: "ocean" }} }},
+      "105:16": {{ class_type: "BasicGuider", inputs: {{ conditioning: ["105:104", 0] }} }},
+      "105:14": {{ class_type: "SamplerCustomAdvanced", inputs: {{ guider: ["105:16", 0], sampler: ["105:17", 0], sigmas: ["105:9", 0], latent_image: ["105:104", 1] }} }},
+      "105:10": {{ class_type: "VAEDecode", inputs: {{ samples: ["105:14", 0] }} }},
+      "105:23": {{ class_type: "VAEDecodeAudio", inputs: {{ samples: ["105:14", 0] }} }},
+      "105:91": {{ class_type: "CreateVideo", inputs: {{ images: ["105:10", 0], audio: ["105:23", 0] }} }},
+      "92": {{ class_type: "SaveVideo", inputs: {{ video: ["105:91", 0] }} }},
+    }};
+    const h3Plan = buildPipelinePlanFromPrompt(h3Prompt, {{ profileId: "minimax-h3-video", workflowId: "h3-i2v", retries: 0 }});
+    cacheJobPipelinePlan(["job-1", "pid-1"], h3Plan);
+    if (h3Plan.stages.find((s) => s.key === "sampler").expectedSteps !== 8) {{
+      throw new Error("Failed to resolve 8 turbo steps via ComfySwitchNode");
+    }}
+
+    const job1 = {{ id: "job-1", client_prompt_id: "pid-1", comfy_prompt_id: "pid-1", status: "running", retries: 0, project_id: "default", accelerator: "A100", started_at: 1000 }};
+    const job2 = {{ id: "job-2", client_prompt_id: "pid-2", comfy_prompt_id: "", status: "queued", retries: 0, project_id: "vault-1", created_at: 1005 }};
+    cacheJobPipelinePlan(["job-2", "pid-2"], h3Plan);
+    st.jobs = [job1, job2];
+
+    const exec = ensureLiveExecBucket("pid-1");
+    exec.finishedNodes.add("114");
+    exec.finishedNodes.add("105:104");
+    // Mid-workflow PreviewAny / PreviewImage must NOT jump active stage to decode!
+    exec.runningNodeId = "105:999";
+    exec.stageInfo = {{ nodeId: "105:999", stageKind: "preview" }};
+    const vMidPreview = evaluateJobStagePipeline(job1);
+    if (vMidPreview.rows[1].state === "done" || vMidPreview.rows[2].state === "active") {{
+      throw new Error("Mid-workflow preview prematurely jumped to decode: " + JSON.stringify(vMidPreview.rows));
+    }}
+
+    exec.runningNodeId = "105:14";
+    exec.stageInfo = {{ nodeId: "105:14", stageKind: "sampler" }};
+    exec.liveStep = null;
+
+    const vPreStep = evaluateJobStagePipeline(job1);
+    if (vPreStep.rows[0].state !== "done" || vPreStep.rows[0].rightText !== "100%") {{
+      throw new Error("Encode stage should be 100% done: " + JSON.stringify(vPreStep.rows[0]));
+    }}
+    if (vPreStep.rows[1].state !== "active" || vPreStep.rows[1].rightText !== "0%" || !vPreStep.rows[1].detail.includes("1 / 8")) {{
+      throw new Error("Sampler pre-step should show 0% and 1 / 8, never 0 / 1: " + JSON.stringify(vPreStep.rows[1]));
+    }}
+    if (vPreStep.thumbBarPct > 15) {{
+      throw new Error("Weighted global bar jumped too high before sampling started: " + vPreStep.thumbBarPct);
+    }}
+    if (vPreStep.rows[2].state !== "pending" || vPreStep.rows[2].rightText !== "0%") {{
+      throw new Error("Decode stage should stay 0% pending");
+    }}
+
+    // Step 3 / 8 -> 38%, then out-of-order 2 / 8 must NOT regress below 38%
+    exec.liveStep = {{ nodeId: "105:14", value: 3, max: 8 }};
+    const vStep3 = evaluateJobStagePipeline(job1);
+    if (vStep3.rows[1].rightText !== "38%" || vStep3.rows[1].detail !== "第 3 / 8 步") {{
+      throw new Error("Expected 38% step 3/8, got: " + JSON.stringify(vStep3.rows[1]));
+    }}
+    if (vStep3.thumbBarPct < 25 || vStep3.thumbBarPct > 45) {{
+      throw new Error("Weighted global bar at 38% sampling should be ~34%, got: " + vStep3.thumbBarPct);
+    }}
+    exec.liveStep = {{ nodeId: "105:14", value: 2, max: 8 }};
+    const vNoRegress = evaluateJobStagePipeline(job1);
+    if (vNoRegress.rows[1].rightText !== "38%") {{
+      throw new Error("Stage percentage regressed backwards: " + vNoRegress.rows[1].rightText);
+    }}
+
+    // Sampler hits 8/8, then node switches to 105:10 (VAEDecode) with stale liveStep from 105:14: must NOT pollute decode with 100%!
+    exec.liveStep = {{ nodeId: "105:14", value: 8, max: 8 }};
+    evaluateJobStagePipeline(job1);
+    exec.finishedNodes.add("105:14");
+    exec.runningNodeId = "105:10";
+    exec.stageInfo = {{ nodeId: "105:10", stageKind: "vae_decode" }};
+    const vDecode = evaluateJobStagePipeline(job1);
+    if (vDecode.rows[2].state !== "active" || vDecode.rows[2].rightText !== "进行中" || vDecode.rows[2].pct !== null) {{
+      throw new Error("Stale 8/8 sampler progress leaked into decode stage: " + JSON.stringify(vDecode.rows[2]));
+    }}
+
+    // Queued job2 must stay isolated at 0% queued (and reflect vault archive stage name)
+    const vQueued = evaluateJobStagePipeline(job2);
+    if (vQueued.thumbTxt !== "排队" || vQueued.rows.some((r) => r.state !== "pending" || r.rightText !== "0%")) {{
+      throw new Error("Queued job leaked running job progress: " + JSON.stringify(vQueued));
+    }}
+    if (vQueued.rows[3].label !== "离线加密写入与归档") {{
+      throw new Error("Expected vault archive label on vault project, got " + vQueued.rows[3].label);
+    }}
+
+    // Cross-project sequential run: after job1 completes (`allComputeDone = true`), a new running job in project B (`pid-b`)
+    // before ComfyUI emits `execution_start` must NOT borrow `pid-1` (`allComputeDone`) or `pid-1`'s preview blob!
+    exec.allComputeDone = true;
+    st.latestExecPid = "pid-1";
+    st.livePreviewUrl = "blob:http://localhost/lat-1";
+    st.livePreviewPid = "pid-1";
+    const jobProjB = {{ id: "job-b", client_prompt_id: "pid-b", comfy_prompt_id: "", status: "running", retries: 0, project_id: "vault-1" }};
+    st.jobs = [jobProjB]; // Project switched: job1 is no longer in st.jobs
+    cacheJobPipelinePlan(["job-b", "pid-b"], h3Plan);
+    if (getLiveExecForJob(jobProjB) !== null) {{
+      throw new Error("New project job falsely borrowed previous project's finished liveExec");
+    }}
+    if (getLivePreviewUrlForJob(jobProjB) !== "") {{
+      throw new Error("New project job leaked previous project's latent preview URL");
+    }}
+
+    // Image width/height fallback on value & value_1 (flux2-klein-t2i): must be number=1024, not multiline or video 5s!
+    activeProf = {{ id: "flux-klein", family: "FLUX-Klein", accelerator: "L4", workflows: [] }};
+    const imgDimFb = fallbackInputsFromProfile({{
+      id: "flux2-klein-t2i",
+      title: "文生图",
+      app_inputs: [[76, "value", "提示词"], [75, "value", "图像宽度 (Width)"], [75, "value_1", "图像高度 (Height)"]],
+    }});
+    if (imgDimFb[0].kind !== "multiline" || imgDimFb[1].kind !== "number" || imgDimFb[1].value !== 1024 || imgDimFb[2].kind !== "number" || imgDimFb[2].value !== 1024) {{
+      throw new Error("flux2-klein-t2i width/height fallback wrong: " + JSON.stringify(imgDimFb));
+    }}
+    activeProf = {{ id: "minimax-h3-video", family: "MiniMax-H3-Video", accelerator: "A100", workflows: [] }};
+
+    // Pure-frontend retry detection via `started_at` change (without any backend comfy_prompt_id rotation):
+    const beforeStartedCalls = fetchCalls;
+    h3Plan.startedAt = 1000;
+    cacheJobPipelinePlan(["job-st", "pid-st"], h3Plan);
+    const jobRetrySamePid = {{ id: "job-st", client_prompt_id: "pid-st", comfy_prompt_id: "pid-st", status: "running", retries: 0, started_at: 2000, project_id: "default" }};
+    ensureLiveExecBucket("pid-st");
+    resolveJobPipelinePlan(jobRetrySamePid);
+    if (fetchCalls <= beforeStartedCalls || st.liveExecByPid["pid-st"]) {{
+      throw new Error("Pure-frontend started_at change failed to invalidate stale cached plan and liveExecByPid");
+    }}
+
+    // Same-ID retry (comfy_prompt_id rotated by backend retry_job even when retries stays 0):
+    // invalidates old cached plan & old `pid-1` exec, while PRESERVING live WS progress that already arrived for new `pid-1-retried`!
+    const earlyRetryExec = ensureLiveExecBucket("pid-1-retried");
+    earlyRetryExec.runningNodeId = "105:14";
+    earlyRetryExec.liveStep = {{ nodeId: "105:14", value: 2, max: 8 }};
+    st.livePreviewUrl = "blob:http://localhost/lat-retried";
+    st.livePreviewPid = "pid-1-retried";
+    const beforeCalls = fetchCalls;
+    job1.comfy_prompt_id = "pid-1-retried";
+    resolveJobPipelinePlan(job1);
+    if (fetchCalls <= beforeCalls || st.liveExecByPid["pid-1"]) {{
+      throw new Error("Same-ID retry with rotated comfy_prompt_id failed to invalidate stale cached plan and old liveExecByPid");
+    }}
+    if (!st.liveExecByPid["pid-1-retried"] || st.liveExecByPid["pid-1-retried"].liveStep?.value !== 2) {{
+      throw new Error("invalidateJobExecutionCache wrongly wiped new attempt's liveExecByPid['pid-1-retried']");
+    }}
+    if (st.livePreviewUrl !== "blob:http://localhost/lat-retried") {{
+      throw new Error("invalidateJobExecutionCache wrongly wiped new attempt's livePreviewUrl");
+    }}
+
+    // Fallback control_extract rank parity: encode running before control_extract during fallback must NOT lock control_extract done!
+    const ctrlJob = {{
+      id: "job-ctrl-fb",
+      client_prompt_id: "pid-ctrl-fb",
+      comfy_prompt_id: "pid-ctrl-fb",
+      profile_id: "minimax-h3-video",
+      workflow_id: "h3-pose-controlnet",
+      status: "running",
+      project_id: "default",
+    }};
+    const fbCtrlPlan = fallbackPipelinePlanForJob(ctrlJob);
+    const fbCtrlStage = fbCtrlPlan.stages.find((s) => s.key === "control_extract");
+    const fbEncStage = fbCtrlPlan.stages.find((s) => s.key === "encode");
+    if (!fbCtrlStage || !fbEncStage || fbCtrlStage.orderRank !== fbEncStage.orderRank) {{
+      throw new Error("Fallback control_extract and encode must share orderRank 20: " + JSON.stringify(fbCtrlPlan.stages));
+    }}
+    const execCtrlFb = ensureLiveExecBucket("pid-ctrl-fb");
+    execCtrlFb.runningNodeId = "99";
+    execCtrlFb.stageInfo = {{ nodeId: "99", stageKind: "text_encode" }};
+    evaluateJobStagePipeline(ctrlJob);
+    if (execCtrlFb.doneStageKeys.has("control_extract")) {{
+      throw new Error("Text encoding prematurely marked sibling control_extract done in fallback plan");
+    }}
+
+    // 4. Complex 7-stage 2-pass upscale WITH intermediate VAEDecode -> Upscale -> VAEEncode + TextGenerateQwenVL + Vault
+    const complexPrompt = {{
+      "1": {{ class_type: "TextGenerateQwenVL", inputs: {{ prompt: "dance" }} }},
+      "2": {{ class_type: "LoadVideo", inputs: {{ file: "pose.mp4" }} }},
+      "3": {{ class_type: "SDPoseKeypointExtractor", inputs: {{ image: ["2", 0] }} }},
+      "4": {{ class_type: "MiniMaxH3ReferenceToVideo", inputs: {{ prompt: ["1", 0] }} }},
+      "5": {{ class_type: "MiniMaxH3FunControlNetApply", inputs: {{ conditioning: ["4", 0], image: ["3", 0] }} }},
+      "6": {{ class_type: "SamplerCustomAdvanced", inputs: {{ guider: ["5", 0], steps: 8 }} }},
+      "6b": {{ class_type: "VAEDecode", inputs: {{ samples: ["6", 0] }} }},
+      "6c": {{ class_type: "VAEEncode", inputs: {{ pixels: ["6b", 0] }} }},
+      "7": {{ class_type: "SamplerCustomAdvanced", inputs: {{ latent_image: ["6c", 0], steps: 4 }} }},
+      "8": {{ class_type: "VAEDecode", inputs: {{ samples: ["7", 0] }} }},
+      "9": {{ class_type: "VAEDecodeAudio", inputs: {{ samples: ["7", 0] }} }},
+      "10": {{ class_type: "SaveVideo", inputs: {{ images: ["8", 0], audio: ["9", 0] }} }},
+    }};
+    const complexPlan = buildPipelinePlanFromPrompt(complexPrompt, {{ profileId: "minimax-h3-video" }});
+    const complexKeys = complexPlan.stages.map((s) => s.key);
+    const expected7 = ["prompt_llm", "control_extract", "encode", "sampler_1", "sampler_2", "decode", "archive"];
+    if (JSON.stringify(complexKeys) !== JSON.stringify(expected7)) {{
+      throw new Error("Expected 7 stages, got: " + JSON.stringify(complexKeys));
+    }}
+    if (complexPlan.nodeStageMap["6b"] !== "sampler_2" || complexPlan.nodeStageMap["6c"] !== "sampler_2") {{
+      throw new Error("Inter-pass VAEDecode/VAEEncode must map to sampler_2, not decode/encode: " + JSON.stringify(complexPlan.nodeStageMap));
+    }}
+    // Sibling rank-20 stages (control_extract & encode): running control_extract must NOT mark encode 100%,
+    // and unmapped helper node ("2" LoadVideo) with wrong-workflow stageKind="save" must NOT hijack fromPrompt plan!
+    cacheJobPipelinePlan(["job-c", "pid-c"], complexPlan);
+    const jobC = {{ id: "job-c", client_prompt_id: "pid-c", comfy_prompt_id: "pid-c", status: "running", project_id: "vault-1" }};
+    st.jobs = [jobC];
+    const execC = ensureLiveExecBucket("pid-c");
+    execC.runningNodeId = "2";
+    execC.stageInfo = {{ nodeId: "2", stageKind: "save" }}; // Wrong workflow tab in overlay.js a.graph!
+    const vWrongTab = evaluateJobStagePipeline(jobC);
+    if (vWrongTab.rows[0].state !== "active" || vWrongTab.rows[5].state === "active") {{
+      throw new Error("Wrong workflow tab stageKind polluted fromPrompt pipeline: " + JSON.stringify(vWrongTab.rows));
+    }}
+    execC.finishedNodes.add("1");
+    execC.runningNodeId = "3";
+    execC.stageInfo = {{ nodeId: "3", stageKind: "control_extract" }};
+    execC.liveStep = {{ nodeId: "3", value: 60, max: 120 }};
+    const vc = evaluateJobStagePipeline(jobC);
+    if (vc.rows[0].state !== "done" || vc.rows[1].state !== "active" || vc.rows[1].rightText !== "50%" || vc.rows[2].state !== "pending") {{
+      throw new Error("Sibling stage state mismatch: " + JSON.stringify(vc.rows));
+    }}
+    // Mid VAEDecode ("6b") between pass1 and pass2 must keep sampler_2 active at 0% instead of jumping to decode!
+    execC.finishedNodes.add("3");
+    execC.finishedNodes.add("4");
+    execC.finishedNodes.add("5");
+    execC.finishedNodes.add("6");
+    execC.runningNodeId = "6b";
+    execC.liveStep = null;
+    const vInter = evaluateJobStagePipeline(jobC);
+    if (vInter.rows[3].state !== "done" || vInter.rows[4].state !== "active" || vInter.rows[5].state !== "pending") {{
+      throw new Error("Inter-pass VAEDecode prematurely jumped past sampler_2: " + JSON.stringify(vInter.rows));
+    }}
+    console.log("PIPELINE_AND_VIDEO_MP_OK");
+    """
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, res.stderr
+    assert "PIPELINE_AND_VIDEO_MP_OK" in res.stdout
+
+
+def test_overlay_progress_state_filters_zero_of_one_and_prefers_inner_node_id():
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    overlay_src = (ROOT / "apps/gate/web/overlay.js").read_text(encoding="utf-8")
+    d_start = overlay_src.index("function resolveNodeAnyDepth(")
+    d_end = overlay_src.index("function linear(")
+
+    harness = f"""
+    const posted = [];
+    let currentExecNodeId = "";
+    let currentPromptId = "";
+    let apiBound = false;
+    const listeners = {{}};
+    const fakeSubgraph = {{
+      _nodes: [
+        {{ id: 14, type: "SamplerCustomAdvanced", title: "自定义采样器（高级）" }},
+        {{ id: 17, type: "KSamplerSelect", title: "KSamplerSelect" }},
+        {{ id: 18, type: "PreviewAny", title: "Preview Expanded Prompt" }},
+      ],
+    }};
+    const fakeGraph = {{
+      _nodes: [
+        {{ id: 10, type: "CLIPLoader", title: "Load Qwen3.5 text encoder (type moss_image)" }},
+        {{ id: 105, type: "4c314f31-ecda-4b08-ae98-faaba1bf613f", title: "Image to Video", subgraph: fakeSubgraph }},
+        {{ id: 92, type: "SaveVideo", title: "Save Video" }},
+      ],
+    }};
+    const findNode = (g, id) => (g?._nodes || []).find((n) => String(n.id) === String(id)) || null;
+    const comfy = () => ({{ graph: fakeGraph }});
+    const comfyApi = () => ({{
+      addEventListener: (name, fn) => {{ listeners[name] = fn; }},
+    }});
+    const notifyParent = (type, detail) => posted.push({{ type, detail }});
+
+    {overlay_src[d_start:d_end]}
+
+    if (describeNodeStage("10").stageKind !== "model_load") {{
+      throw new Error("CLIPLoader titled Qwen3.5 must be model_load, not prompt_llm: " + JSON.stringify(describeNodeStage("10")));
+    }}
+    if (describeNodeStage("105:18").stageKind !== "preview") {{
+      throw new Error("PreviewAny must be preview, not save: " + JSON.stringify(describeNodeStage("105:18")));
+    }}
+    if (describeNodeStage("92").stageKind !== "save") {{
+      throw new Error("SaveVideo must be save");
+    }}
+    if (describeNodeStage("105:17").stageKind !== "sampler_prep") {{
+      throw new Error("KSamplerSelect must be sampler_prep, not sampler");
+    }}
+    if (describeNodeStage("105:14").stageKind !== "sampler") {{
+      throw new Error("Inner SamplerCustomAdvanced must resolve to sampler");
+    }}
+
+    bindApiEvents();
+    listeners.progress_state({{
+      detail: {{
+        prompt_id: "pid-sub",
+        nodes: {{
+          "105:17": {{ node_id: "105:17", display_node_id: "105", state: "finished", value: 1, max: 1 }},
+          "105:14": {{ node_id: "105:14", display_node_id: "105", state: "running", value: 0, max: 1 }},
+        }},
+      }},
+    }});
+    const ev1 = posted.pop().detail.data;
+    if (ev1.nodeId !== "105:14" || ev1.stage?.stageKind !== "sampler") {{
+      throw new Error("Expected inner node_id 105:14 sampler, got: " + JSON.stringify(ev1));
+    }}
+    if (ev1.value !== null || ev1.max !== null) {{
+      throw new Error("0/1 placeholder must not be emitted as step progress: " + JSON.stringify(ev1));
+    }}
+    if (!ev1.finishedNodeIds.includes("105:17")) {{
+      throw new Error("Missing finishedNodeIds: " + JSON.stringify(ev1));
+    }}
+
+    // When all listed nodes are finished and no runningEntry is active, nodeId must reset to ""
+    listeners.progress_state({{
+      detail: {{
+        prompt_id: "pid-sub",
+        nodes: {{
+          "105:14": {{ node_id: "105:14", display_node_id: "105", state: "finished", value: 8, max: 8 }},
+        }},
+      }},
+    }});
+    const evBetween = posted.pop().detail.data;
+    if (evBetween.nodeId !== "" || evBetween.stage !== null) {{
+      throw new Error("Expected cleared nodeId when no runningEntry exists, got: " + JSON.stringify(evBetween));
+    }}
+
+    // Concurrent running entries (e.g. outer subgraph wrapper "105" at 0/1 alongside inner "105:14" at 3/8):
+    // inner multi-step entry MUST win regardless of key enumeration order!
+    listeners.progress_state({{
+      detail: {{
+        prompt_id: "pid-sub",
+        nodes: {{
+          "105:14": {{ node_id: "105:14", display_node_id: "105", state: "running", value: 3, max: 8 }},
+          "999": {{ node_id: "999", display_node_id: "999", state: "running", value: 0, max: 1 }},
+        }},
+      }},
+    }});
+    const ev2 = posted.pop().detail.data;
+    if (ev2.nodeId !== "105:14" || ev2.value !== 3 || ev2.max !== 8) {{
+      throw new Error("Multi-step running node should beat 0/1 wrapper: " + JSON.stringify(ev2));
+    }}
+
+    // Subgraph wrapper "105" set as currentExecNodeId by `executing` (`display_node`), followed by
+    // progress_state where BOTH outer "105" (0/1) and inner single-step/pre-step "105:14" (0/1) are running:
+    // inner "105:14" (depth 2) MUST beat outer "105" (depth 1)!
+    listeners.executing({{ detail: {{ prompt_id: "pid-sub", node: "105", display_node: "105" }} }});
+    listeners.progress_state({{
+      detail: {{
+        prompt_id: "pid-sub",
+        nodes: {{
+          "105": {{ node_id: "105", display_node_id: "105", state: "running", value: 0, max: 1 }},
+          "105:14": {{ node_id: "105:14", display_node_id: "105", state: "running", value: 0, max: 1 }},
+        }},
+      }},
+    }});
+    const ev3 = posted.pop().detail.data;
+    if (ev3.nodeId !== "105:14" || ev3.stage?.stageKind !== "sampler") {{
+      throw new Error("Inner subgraph node 105:14 (0/1) was shadowed by outer display_node 105: " + JSON.stringify(ev3));
+    }}
+    console.log("OVERLAY_PROGRESS_OK");
+    """
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, res.stderr
+    assert "OVERLAY_PROGRESS_OK" in res.stdout
+
+
+def test_studio_upload_rollback_blob_revoke_and_reset_epoch_isolation():
+    """Verify failed file upload rolls back without mutating slot thumb or leaking blob:, and resetProfileStudioState isolates in-flight fetches."""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+    thumb_start = studio_src.index("function setSlotUploadedThumb(")
+    thumb_end = studio_src.index("function toggleAssetPickerForSlot(")
+    reset_start = studio_src.index("function resetProfileStudioState(")
+    reset_end = studio_src.index("window.kitStudio = {")
+    ensure_start = studio_src.index("function invalidateJobExecutionCache(")
+    ensure_end = studio_src.index("function ensureLiveExecBucket(")
+
+    harness = f"""
+    const createdBlobs = [];
+    const revokedBlobs = [];
+    let blobSeq = 0;
+    const URL = {{
+      createObjectURL: () => {{
+        const u = `blob:http://localhost/up-${{++blobSeq}}`;
+        createdBlobs.push(u);
+        return u;
+      }},
+      revokeObjectURL: (u) => revokedBlobs.push(u),
+    }};
+    let shouldFailUpload = true;
+    const alerts = [];
+    const alert = (m) => alerts.push(m);
+    const uploadFileToComfy = async () => {{
+      if (shouldFailUpload) throw new Error("423 project_locked");
+      return "fresh_ref.png";
+    }};
+    const st = {{
+      uploadedThumbs: {{ "12:image": "blob:http://localhost/old-valid" }},
+      openAssetSlotIdx: 0,
+      mobilePickerSlotIdx: -1,
+      jobPipelines: {{}},
+      liveExecByPid: {{}},
+      latestExecPid: "",
+      livePreviewUrl: "",
+      livePreviewPid: "",
+      _fetchingJobPipelines: new Set(),
+      _pipelineReqEpoch: 0,
+      _jobPipelineSeq: {{}},
+      _jobsReqSeq: 0,
+      _libReqSeq: 0,
+      jobs: [],
+      widgets: [],
+      activeWorkflowId: "",
+    }};
+    let gateLocked = false;
+    const currentStatus = () => ({{ private_task_gate: {{ locked: gateLocked }} }});
+    const currentProfiles = () => [];
+    const activeProfileObj = () => null;
+    const isVideoWorkflowContext = () => false;
+    const isEnhancerWidget = () => false;
+    const setWidgetVal = (mw, v) => {{ mw.value = v; }};
+    const refreshAssetLibrary = () => {{}};
+    const cancelPendingBridgeWrites = () => {{}};
+    const clearLivePreviewBlob = () => {{ st.livePreviewUrl = ""; st.livePreviewPid = ""; }};
+    const scheduleProgressRender = () => {{}};
+    const buildPipelinePlanFromPrompt = (_p, opts) => ({{
+      stages: [{{ key: "sampler", kind: "sampler", orderRank: 30 }}],
+      fromPrompt: true,
+      retries: opts.retries ?? 0,
+      comfyPid: opts.comfyPid || "",
+    }});
+    let pendingPipelineResolvers = [];
+    const gateApi = () => new Promise((resolve) => pendingPipelineResolvers.push(resolve));
+
+    {studio_src[thumb_start:thumb_end]}
+    {studio_src[ensure_start:ensure_end]}
+    {studio_src[reset_start:reset_end]}
+
+    (async () => {{
+      // 1) Failed upload MUST NOT revoke existing slot thumb, MUST NOT create/leak a new blob:, and MUST keep mw.value intact
+      const mw = {{ nodeId: 12, widgetName: "image", value: "existing_ok.png" }};
+      await handleDirectFileUploadForSlot(mw, {{ name: "fail.png" }});
+      if (mw.value !== "existing_ok.png" || st.uploadedThumbs["12:image"] !== "blob:http://localhost/old-valid") {{
+        throw new Error("Failed upload corrupted existing slot state: " + JSON.stringify({{ mw, thumbs: st.uploadedThumbs }}));
+      }}
+      if (createdBlobs.length !== 0 || revokedBlobs.length !== 0 || alerts.length !== 1) {{
+        throw new Error("Failed upload should not allocate/revoke blobs: " + JSON.stringify({{ createdBlobs, revokedBlobs, alerts }}));
+      }}
+
+      // 2) Successful upload creates new blob: and revokes replaced old blob:; switching to archive/comfy revokes that blob: too!
+      shouldFailUpload = false;
+      await handleDirectFileUploadForSlot(mw, {{ name: "ok.png" }});
+      if (mw.value !== "fresh_ref.png" || st.uploadedThumbs["12:image"] !== "blob:http://localhost/up-1") {{
+        throw new Error("Successful upload did not update slot");
+      }}
+      if (!revokedBlobs.includes("blob:http://localhost/old-valid")) {{
+        throw new Error("Replaced blob URL was not revoked: " + JSON.stringify(revokedBlobs));
+      }}
+      setSlotUploadedThumb("12:image", "/_gate/archive/thumbs/ast_1");
+      if (!revokedBlobs.includes("blob:http://localhost/up-1")) {{
+        throw new Error("Switching slot from local upload to archived thumb leaked blob:http://localhost/up-1");
+      }}
+
+      // 3) In-flight ensureJobPipelinePlan before resetProfileStudioState() / private-task gate lock MUST be ignored on late arrival!
+      ensureJobPipelinePlan({{ id: "job-priv", client_prompt_id: "cp-1", comfy_prompt_id: "cp-1" }});
+      if (pendingPipelineResolvers.length !== 1) throw new Error("Expected in-flight pipeline request");
+      const seqBefore = st._jobsReqSeq;
+      const libBefore = st._libReqSeq;
+      resetProfileStudioState();
+      if (st._jobsReqSeq <= seqBefore || st._libReqSeq <= libBefore) {{
+        throw new Error("resetProfileStudioState failed to increment _jobsReqSeq / _libReqSeq");
+      }}
+      gateLocked = true;
+      pendingPipelineResolvers[0]({{ id: "job-priv", client_prompt_id: "cp-1", comfy_prompt_id: "cp-1", prompt: {{ "1": {{}} }} }});
+      await new Promise((r) => setTimeout(r, 10));
+      if (Object.keys(st.jobPipelines).length !== 0) {{
+        throw new Error("Late in-flight pipeline response polluted st.jobPipelines after reset/gate lock!");
+      }}
+      console.log("UPLOAD_AND_EPOCH_OK");
+    }})().catch((e) => {{
+      console.error(e);
+      process.exit(1);
+    }});
+    """
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, res.stderr
+    assert "UPLOAD_AND_EPOCH_OK" in res.stdout
+
+
+
 
 
 

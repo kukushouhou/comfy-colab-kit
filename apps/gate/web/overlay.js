@@ -11,6 +11,7 @@
   let workflowReady = false;
   let apiBound = false;
   let currentExecNodeId = "";
+  let currentPromptId = "";
 
   function notifyParent(type, detail) {
     try {
@@ -27,13 +28,15 @@
     const parts = String(rawNodeId).split(":");
     let curGraph = g;
     let found = null;
-    for (const pid of parts) {
-      if (!curGraph) break;
-      found = findNode(curGraph, pid);
-      if (!found) break;
-      curGraph = found.subgraph || found.innerGraph || null;
+    for (let i = 0; i < parts.length; i += 1) {
+      if (!curGraph) return null;
+      found = findNode(curGraph, parts[i]);
+      if (!found) return null;
+      if (i + 1 < parts.length) {
+        curGraph = found.subgraph || found.innerGraph || null;
+      }
     }
-    return found || findNode(g, parts[0]);
+    return found;
   }
 
   function describeNodeStage(rawNodeId) {
@@ -41,23 +44,30 @@
     const node = resolveNodeAnyDepth(rawNodeId);
     const ntype = String(node?.type || node?.comfyClass || "");
     const ntitle = String(node?.title || "");
+    const typeLow = ntype.toLowerCase();
     const sig = `${ntype} ${ntitle}`.toLowerCase();
     let stageKind = "running";
-    if (/textgenerate|qwen3\.?5|prompt.*enhanc|pe_|refine|thinking/.test(sig)) {
-      stageKind = "prompt_llm";
-    } else if (/cliptextencode|textencode/.test(sig)) {
-      stageKind = "text_encode";
-    } else if (/ksampler|sampler/.test(sig)) {
-      stageKind = "sampler";
-    } else if (/vaedecode/.test(sig)) {
-      stageKind = "vae_decode";
-    } else if (/vaeencode/.test(sig)) {
-      stageKind = "vae_encode";
-    } else if (/resize|imagescale/.test(sig)) {
-      stageKind = "resize";
-    } else if (/loader|checkpoint|unet|cliploader|vaeloader/.test(sig)) {
+    if (/loader|checkpoint|modelpatchloader/.test(typeLow)) {
       stageKind = "model_load";
-    } else if (/saveimage|savevideo|vhs_videocombine|preview/.test(sig)) {
+    } else if (/^preview|^imagecompare/.test(typeLow)) {
+      stageKind = "preview";
+    } else if (/textgenerate|jsonextract/.test(typeLow) || (!/encode|loader/.test(typeLow) && /prompt.*enhanc|\bpe_/.test(sig))) {
+      stageKind = "prompt_llm";
+    } else if (/sdpose|rtdetr|controlnet|dwpreprocessor|depthanything|canny/.test(sig)) {
+      stageKind = "control_extract";
+    } else if (/cliptextencode|textencode|imageconditioning|referencetovideo|imagetovideo|imgtovideo|ltxvconditioning|latentvideo|qwenimage21cache/.test(typeLow)) {
+      stageKind = "text_encode";
+    } else if (/ksamplerselect|samplerer_sde|samplerdpmpp|samplereuler|samplerlms|samplerlcm|scheduler|guider|randomnoise|manualsigmas/.test(typeLow)) {
+      stageKind = "sampler_prep";
+    } else if (/ksampler|samplercustom|minimaxh3extender|\bsampler\b/.test(typeLow)) {
+      stageKind = "sampler";
+    } else if (/vaedecode|createvideo|motioncontextdiskfinaldecode/.test(typeLow)) {
+      stageKind = "vae_decode";
+    } else if (/vaeencode|referencelatent/.test(typeLow)) {
+      stageKind = "vae_encode";
+    } else if (/resize|imagescale/.test(typeLow)) {
+      stageKind = "resize";
+    } else if (/^(saveimage|saveimageadvanced|savevideo|saveanimatedwebp|saveanimatedpng|vhs_videocombine)$/.test(typeLow)) {
       stageKind = "save";
     }
     return { nodeId: String(rawNodeId), nodeType: ntype, nodeTitle: ntitle, stageKind };
@@ -71,51 +81,106 @@
     for (const evName of ["progress", "progress_state", "executing", "executed", "execution_start", "execution_error", "status"]) {
       api.addEventListener(evName, (ev) => {
         const detail = ev?.detail ?? null;
+        if (evName === "execution_start") {
+          currentPromptId = typeof detail === "object" && detail !== null ? String(detail.prompt_id || "") : "";
+          currentExecNodeId = "";
+          notifyParent("comfy_event", { event: evName, data: detail });
+          return;
+        }
         if (evName === "executing") {
+          // Tradeoff note: ComfyUI's Python WebSocket JSON protocol always serializes active node IDs
+          // as non-empty strings (e.g. "14" or "105:14") and end-of-prompt as `null`; keep standard truthy string coercion.
           const nid = typeof detail === "object" && detail !== null ? (detail.node ?? detail.display_node ?? "") : (detail ?? "");
+          const promptId = typeof detail === "object" && detail !== null ? String(detail.prompt_id || currentPromptId || "") : currentPromptId;
+          if (promptId) currentPromptId = promptId;
           currentExecNodeId = nid ? String(nid) : "";
           notifyParent("comfy_event", {
             event: "executing",
-            data: { raw: detail, stage: describeNodeStage(currentExecNodeId) },
+            data: {
+              raw: detail,
+              promptId,
+              nodeId: currentExecNodeId,
+              stage: describeNodeStage(currentExecNodeId),
+            },
           });
           return;
         }
         if (evName === "progress" && detail) {
           const nid = detail.node || detail.display_node || currentExecNodeId || "";
+          const promptId = String(detail.prompt_id || currentPromptId || "");
+          if (promptId) currentPromptId = promptId;
           if (nid) currentExecNodeId = String(nid);
           notifyParent("comfy_event", {
             event: "progress",
-            data: { ...detail, stage: describeNodeStage(currentExecNodeId) },
+            data: {
+              ...detail,
+              promptId,
+              nodeId: currentExecNodeId,
+              isStepProgress: true,
+              stage: describeNodeStage(currentExecNodeId),
+            },
           });
           return;
         }
         if (evName === "progress_state" && detail && detail.nodes && typeof detail.nodes === "object") {
-          const entries = Object.values(detail.nodes);
-          const totalNodes = entries.length;
-          let doneNodes = 0;
-          let runningEntry = null;
-          for (const ent of entries) {
+          const promptId = String(detail.prompt_id || currentPromptId || "");
+          if (promptId) currentPromptId = promptId;
+          const finishedNodeIds = [];
+          const runningCandidates = [];
+          for (const [k, ent] of Object.entries(detail.nodes)) {
             if (!ent) continue;
-            if (ent.state === "finished") doneNodes += 1;
-            else if (ent.state === "running") runningEntry = ent;
+            const nidKey = String(ent.node_id || k);
+            if (ent.state === "finished") {
+              finishedNodeIds.push(nidKey);
+            } else if (ent.state === "running") {
+              runningCandidates.push({ key: nidKey, ent });
+            }
           }
-          let activeFrac = 0;
+          // When ComfyUI reports both an outer subgraph wrapper ({value:0, max:1}) and an inner node
+          // ({value:0, max:1} or {value:k, max:N}) as "running", prefer genuine multi-step progress (max > 1),
+          // then deeper subgraph path depth (`"105:18"` over outer `"105"`, since `executing` sets
+          // `currentExecNodeId` to `display_node`), then `currentExecNodeId` to break same-depth ties.
+          let runningEntry = null;
+          let runningKey = "";
+          if (runningCandidates.length > 0) {
+            runningCandidates.sort((a, b) => {
+              const aMulti = typeof a.ent.max === "number" && a.ent.max > 1 ? 1 : 0;
+              const bMulti = typeof b.ent.max === "number" && b.ent.max > 1 ? 1 : 0;
+              if (aMulti !== bMulti) return bMulti - aMulti;
+              const aDepth = a.key.split(":").length;
+              const bDepth = b.key.split(":").length;
+              if (aDepth !== bDepth) return bDepth - aDepth;
+              const aCur = currentExecNodeId && a.key === currentExecNodeId ? 1 : 0;
+              const bCur = currentExecNodeId && b.key === currentExecNodeId ? 1 : 0;
+              return bCur - aCur;
+            });
+            runningEntry = runningCandidates[0].ent;
+            runningKey = runningCandidates[0].key;
+          }
           let stageInfo = null;
+          let stepValue = null;
+          let stepMax = null;
           if (runningEntry) {
-            const nid = runningEntry.display_node_id || runningEntry.node_id || currentExecNodeId || "";
-            if (nid) currentExecNodeId = String(nid);
+            const nid = runningEntry.node_id || runningKey || runningEntry.display_node_id || "";
+            currentExecNodeId = nid ? String(nid) : "";
             stageInfo = describeNodeStage(currentExecNodeId);
-            if (runningEntry.max > 0) activeFrac = Math.min(1, Math.max(0, (runningEntry.value || 0) / runningEntry.max));
+            // ComfyUI initializes every running node in progress_state with {value: 0, max: 1};
+            // only treat max > 1 as genuine multi-step progress so 0/1 never masquerades as "Step 0 / 1".
+            if (typeof runningEntry.max === "number" && runningEntry.max > 1) {
+              stepValue = typeof runningEntry.value === "number" ? runningEntry.value : 0;
+              stepMax = runningEntry.max;
+            }
+          } else {
+            currentExecNodeId = "";
           }
-          const overallPct = totalNodes > 0 ? Math.min(100, Math.round(((doneNodes + activeFrac) / totalNodes) * 100)) : null;
           notifyParent("comfy_event", {
             event: "progress_state",
             data: {
-              overallPct,
-              doneNodes,
-              totalNodes,
-              value: runningEntry?.value ?? null,
-              max: runningEntry?.max ?? null,
+              promptId,
+              nodeId: currentExecNodeId,
+              finishedNodeIds,
+              value: stepValue,
+              max: stepMax,
               stage: stageInfo,
             },
           });
@@ -129,6 +194,7 @@
       if (blob instanceof Blob) {
         notifyParent("comfy_preview_blob", {
           blob,
+          promptId: currentPromptId,
           stage: describeNodeStage(currentExecNodeId),
         });
       }
@@ -977,7 +1043,7 @@
         const msg = data?.error?.message || data?.message || (typeof data?.error === "string" ? data.error : "") || `提交失败 (${resp.status})`;
         throw new Error(msg);
       }
-      return { ...data, applied_seeds: appliedSeeds };
+      return { ...data, applied_seeds: appliedSeeds, compiled_prompt: compiled?.output || null };
     },
   };
 
