@@ -9,6 +9,7 @@ import logging
 import mimetypes
 import re
 import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -23,7 +24,18 @@ from .db import GateDB
 from .proxy import Proxy, service_headers
 from .session import Session
 from .state import Event, State
-from .storage import ArchiveStore, save_thumbnail
+from .storage import ArchiveStore, LocalArchiveStore, atomic_write_bytes, save_thumbnail
+from .vault import (
+    DEFAULT_PROJECT_ID,
+    ProjectVaultManager,
+    VaultLockedError,
+    decrypt_bytes,
+    decrypt_text_field,
+    encrypt_async_stream,
+    encrypt_bytes,
+    encrypt_text_field,
+    is_encrypted_text,
+)
 
 log = logging.getLogger("gate.queue")
 
@@ -630,12 +642,14 @@ class JobManager:
         store: ArchiveStore,
         thumbs_dir: Path | None = None,
         poll_interval_s: float = 1.0,
+        vault: ProjectVaultManager | None = None,
     ) -> None:
         self.settings = settings
         self.session = session
         self.proxy = proxy
         self.db = db
         self.store = store
+        self.vault = vault if vault is not None else ProjectVaultManager()
         self.thumbs_dir = thumbs_dir or Path(settings.thumbs_dir or (Path(settings.state_dir).parent / "thumbs"))
         self.poll_interval_s = poll_interval_s
 
@@ -697,6 +711,10 @@ class JobManager:
             self._cancel_and_clear_staging_tasks()
             self._wake_event.set()
 
+        if ev.state in (State.SLEEPING, State.STOPPING, State.FAILED):
+            keep = {self._active_job_id} if self._active_job_id else set()
+            self.vault.release_non_executing_jobs(keep_job_ids=keep)
+
     def _backend_headers(self) -> dict[str, str]:
         h = service_headers(self.proxy.token_file)
         backend_host = self.proxy.backend.split("://", 1)[-1]
@@ -709,34 +727,103 @@ class JobManager:
         for ev in waiters:
             ev.set()
 
+    @staticmethod
+    def _storage_bucket(project_id: str, profile_id: str) -> str:
+        pid = (project_id or "").strip() or DEFAULT_PROJECT_ID
+        prof = (profile_id or "").strip() or "default"
+        if pid == DEFAULT_PROJECT_ID:
+            return prof
+        return f"{pid}__{prof}"
+
+    def _locked_vault_project_ids(self) -> set[str]:
+        """Return vault project IDs that currently have no DEK mounted in server RAM."""
+        locked: set[str] = set()
+        for p in self.db.list_projects(include_secrets=False):
+            if p.get("mode") == "vault" and not self.vault.has_dek_in_memory(p["id"]):
+                locked.add(str(p["id"]))
+        return locked
+
+    def decrypt_job_for_view(self, job: dict[str, Any], dek: bytes | None) -> dict[str, Any]:
+        out = dict(job)
+        raw_pjson = out.pop("_raw_prompt_json", None)
+        raw_extra = out.pop("_raw_extra_data_json", None)
+        cpid = str(out.get("client_prompt_id") or "")
+        if is_encrypted_text(out.get("prompt_text")):
+            out["prompt_text"] = decrypt_text_field(dek, str(out["prompt_text"]), aad=cpid)
+        if is_encrypted_text(out.get("enhanced_prompt")):
+            out["enhanced_prompt"] = decrypt_text_field(dek, str(out["enhanced_prompt"]), aad=cpid)
+        if raw_pjson and is_encrypted_text(raw_pjson):
+            dec_json = decrypt_text_field(dek, str(raw_pjson), aad=cpid)
+            if dec_json:
+                try:
+                    out["prompt"] = json.loads(dec_json)
+                except ValueError:
+                    out["prompt"] = {}
+            else:
+                out["prompt"] = {}
+        if raw_extra and is_encrypted_text(raw_extra):
+            dec_extra = decrypt_text_field(dek, str(raw_extra), aad=cpid)
+            if dec_extra:
+                try:
+                    parsed_ed = json.loads(dec_extra)
+                    out["extra_data"] = parsed_ed if isinstance(parsed_ed, dict) else {}
+                except ValueError:
+                    out["extra_data"] = {}
+            else:
+                out["extra_data"] = {}
+        return out
+
+    def _is_terminal_job_state(self, job: dict[str, Any]) -> bool:
+        st = str(job.get("status") or "")
+        if st in ("completed", "failed", "canceled"):
+            return True
+        if st == "interrupted":
+            if not self.settings.queue_auto_retry:
+                return True
+            if int(job.get("retries") or 0) >= int(job.get("max_retries") or 0):
+                return True
+            if self.session.machine.state in (State.SLEEPING, State.STOPPING, State.FAILED):
+                return True
+        return False
+
     def _publish_job_event(self, job: dict[str, Any] | None, event: str = "update") -> None:
         if not job:
             return
+        pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
         payload = {
             "event": event,
             "id": job["id"],
+            "project_id": pid,
             "status": job["status"],
             "profile_id": job["profile_id"],
             "queue": self.active_queue_summary(),
         }
         self.session.bus.publish("job", payload)
         if event == "completed" and job["status"] == "completed":
+            proj = self.db.get_project(pid, include_secrets=False)
+            is_protected = bool(proj and proj.get("mode") in ("passcode", "vault"))
+            safe_prompt = "" if (is_protected or is_encrypted_text(job.get("prompt_text"))) else (job.get("prompt_text") or "")
             self.session._emit_event("job_completed", {
                 "id": job["id"],
+                "project_id": pid,
                 "profile_id": job["profile_id"],
                 "accelerator": job.get("accelerator") or self.session.active_accelerator,
-                "prompt_text": job.get("prompt_text") or "",
+                "prompt_text": safe_prompt,
                 "elapsed_s": job.get("elapsed_s"),
             })
-        if job["status"] in ("completed", "failed", "canceled"):
-            self._notify_terminal(job["id"])
+        if self._is_terminal_job_state(job):
+            self.vault.release_inflight_job(pid, job["id"])
+            if job["status"] in ("completed", "failed", "canceled"):
+                self._notify_terminal(job["id"])
 
-    def queue_summary(self, profile_id: str | None = None) -> dict[str, int]:
-        return self.db.count_jobs_by_status(profile_id)
+    def queue_summary(
+        self, profile_id: str | None = None, *, allowed_project_ids: set[str] | None = None
+    ) -> dict[str, int]:
+        return self.db.count_jobs_by_status(profile_id, allowed_project_ids=allowed_project_ids)
 
-    def active_queue_summary(self) -> dict[str, int]:
+    def active_queue_summary(self, *, allowed_project_ids: set[str] | None = None) -> dict[str, int]:
         pid = self.session.machine.profile if self.session.machine.state == State.READY else None
-        return self.queue_summary(pid)
+        return self.queue_summary(pid, allowed_project_ids=allowed_project_ids)
 
     def has_active_work_for(self, profile_id: str | None) -> bool:
         if self._active_job_id is not None:
@@ -744,7 +831,9 @@ class JobManager:
         if not profile_id:
             return False
         return self.db.next_dispatchable_job(
-            profile_id, include_interrupted_retry=self.settings.queue_auto_retry
+            profile_id,
+            include_interrupted_retry=self.settings.queue_auto_retry,
+            exclude_project_ids=self._locked_vault_project_ids(),
         ) is not None
 
     # ── DB hot backup ─────────────────────────────────────────────────────────
@@ -773,9 +862,11 @@ class JobManager:
     async def backup_now(self) -> dict[str, Any]:
         async with self._backup_lock:
             snap_path = Path(self.settings.state_dir) / f"gate.db.snap.{uuid4().hex[:8]}.tmp"
+            snap_fut: asyncio.Future[Any] | None = None
             try:
                 loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self.db.create_backup_snapshot, snap_path)
+                snap_fut = loop.run_in_executor(None, self.db.create_backup_snapshot, snap_path)
+                await asyncio.shield(snap_fut)
                 meta = {
                     "backed_up_at": self.session.clock(),
                     "counts": self.db.count_jobs_by_status(),
@@ -785,6 +876,11 @@ class JobManager:
                     self._db_dirty = False
                 return {"ok": ok, "backend": self.store.backend_name, "meta": meta}
             finally:
+                if snap_fut is not None and not snap_fut.done():
+                    try:
+                        await snap_fut
+                    except Exception:
+                        pass
                 snap_path.unlink(missing_ok=True)
 
     # ── Input storage & upload handling ───────────────────────────────────────
@@ -794,28 +890,71 @@ class JobManager:
         data: bytes,
         mime: str = "",
         subfolder: str = "",
+        *,
+        project_id: str = DEFAULT_PROJECT_ID,
+        dek: bytes | None = None,
     ) -> dict[str, Any]:
+        pid = (project_id or "").strip() or DEFAULT_PROJECT_ID
+        proj = self.db.get_project(pid, include_secrets=False)
+        is_vault = bool(proj and proj.get("mode") == "vault")
         clean_name = Path(filename or "upload.bin").name or "upload.bin"
         resolved_mime = mime or _guess_mime(clean_name)
         sha256 = hashlib.sha256(data).hexdigest()
-        ext = Path(clean_name).suffix.lower() or _ext_from_mime(resolved_mime)
-        blob = await self.store.put_input(sha256, ext, data, resolved_mime)
-        thumb_rel = await asyncio.to_thread(
-            save_thumbnail, self.thumbs_dir, "_inputs", sha256[:16], 0, data, resolved_mime
-        )
-        asset = self.db.upsert_input_asset(
-            sha256=sha256,
-            filename=clean_name,
-            mime=resolved_mime,
-            size_bytes=len(data),
-            storage_backend=blob.storage_backend,
-            storage_key=blob.storage_key,
-            remote_id=blob.remote_id,
-            thumb_relpath=thumb_rel,
-        )
+
+        if is_vault:
+            eff_dek = dek or self.vault.get_archive_write_dek(pid)
+            if not eff_dek:
+                raise VaultLockedError("该项目已锁定")
+            cipher_data = await asyncio.to_thread(encrypt_bytes, eff_dek, data)
+            cipher_sha = hashlib.sha256(cipher_data).hexdigest()
+            blob = await self.store.put_input(cipher_sha, ".enc", cipher_data, "application/octet-stream")
+            thumb_rel = await asyncio.to_thread(
+                save_thumbnail,
+                self.thumbs_dir,
+                f"_inputs_{pid}",
+                sha256[:16],
+                0,
+                data,
+                resolved_mime,
+                encrypt_fn=lambda b: encrypt_bytes(eff_dek, b),
+            )
+            asset = self.db.upsert_input_asset(
+                sha256=sha256,
+                filename=clean_name,
+                mime=resolved_mime,
+                size_bytes=len(data),
+                storage_backend=blob.storage_backend,
+                storage_key=blob.storage_key,
+                remote_id=blob.remote_id,
+                thumb_relpath=thumb_rel,
+                project_id=pid,
+                encrypted=True,
+            )
+        else:
+            ext = Path(clean_name).suffix.lower() or _ext_from_mime(resolved_mime)
+            blob = await self.store.put_input(sha256, ext, data, resolved_mime)
+            thumb_bucket = "_inputs" if pid == DEFAULT_PROJECT_ID else f"_inputs_{pid}"
+            thumb_rel = await asyncio.to_thread(
+                save_thumbnail, self.thumbs_dir, thumb_bucket, sha256[:16], 0, data, resolved_mime
+            )
+            asset = self.db.upsert_input_asset(
+                sha256=sha256,
+                filename=clean_name,
+                mime=resolved_mime,
+                size_bytes=len(data),
+                storage_backend=blob.storage_backend,
+                storage_key=blob.storage_key,
+                remote_id=blob.remote_id,
+                thumb_relpath=thumb_rel,
+                project_id=pid,
+                encrypted=False,
+            )
         key = f"{subfolder}/{clean_name}" if subfolder else clean_name
-        self._filename_aliases[clean_name] = asset["id"]
-        self._filename_aliases[key] = asset["id"]
+        self._filename_aliases[f"{pid}:{clean_name}"] = asset["id"]
+        self._filename_aliases[f"{pid}:{key}"] = asset["id"]
+        if pid == DEFAULT_PROJECT_ID:
+            self._filename_aliases[clean_name] = asset["id"]
+            self._filename_aliases[key] = asset["id"]
         self.mark_db_dirty()
         return asset
 
@@ -864,13 +1003,21 @@ class JobManager:
             "overwrite": overwrite,
         }
 
-    async def handle_offline_upload(self, request: web.Request) -> web.Response:
+    async def handle_offline_upload(
+        self,
+        request: web.Request,
+        *,
+        project_id: str = DEFAULT_PROJECT_ID,
+        dek: bytes | None = None,
+    ) -> web.Response:
         parsed = await self._parse_upload_multipart(request)
         asset = await self.store_input_bytes(
             parsed["filename"],
             parsed["data"],
             mime=parsed["mime"],
             subfolder=parsed["subfolder"],
+            project_id=project_id,
+            dek=dek,
         )
         return web.json_response({
             **asset,
@@ -879,14 +1026,23 @@ class JobManager:
             "type": parsed["type"],
         }, status=201)
 
-    async def handle_upload_proxy(self, request: web.Request) -> web.Response:
+    async def handle_upload_proxy(
+        self,
+        request: web.Request,
+        *,
+        project_id: str = DEFAULT_PROJECT_ID,
+        dek: bytes | None = None,
+    ) -> web.Response:
         self.session.touch()
+        pid = (project_id or "").strip() or DEFAULT_PROJECT_ID
         parsed = await self._parse_upload_multipart(request)
         asset = await self.store_input_bytes(
             parsed["filename"],
             parsed["data"],
             mime=parsed["mime"],
             subfolder=parsed["subfolder"],
+            project_id=pid,
+            dek=dek,
         )
         form = aiohttp.FormData(quote_fields=False)
         form.add_field(
@@ -927,8 +1083,11 @@ class JobManager:
                 vm_key = f"{b_sub}/{b_name}" if b_sub else b_name
                 self._vm_uploaded_files.add(b_name)
                 self._vm_uploaded_files.add(vm_key)
-                self._filename_aliases[b_name] = asset["id"]
-                self._filename_aliases[vm_key] = asset["id"]
+                self._filename_aliases[f"{pid}:{b_name}"] = asset["id"]
+                self._filename_aliases[f"{pid}:{vm_key}"] = asset["id"]
+                if pid == DEFAULT_PROJECT_ID:
+                    self._filename_aliases[b_name] = asset["id"]
+                    self._filename_aliases[vm_key] = asset["id"]
                 if b_name != parsed["filename"]:
                     aliased = self.db.upsert_input_asset(
                         sha256=asset["sha256"],
@@ -939,25 +1098,44 @@ class JobManager:
                         storage_key=asset["storage_key"],
                         remote_id=asset["remote_id"],
                         thumb_relpath=asset["thumb_relpath"],
+                        project_id=pid,
+                        encrypted=bool(asset.get("encrypted")),
                     )
-                    self._filename_aliases[b_name] = aliased["id"]
-                    self._filename_aliases[vm_key] = aliased["id"]
+                    self._filename_aliases[f"{pid}:{b_name}"] = aliased["id"]
+                    self._filename_aliases[f"{pid}:{vm_key}"] = aliased["id"]
+                    if pid == DEFAULT_PROJECT_ID:
+                        self._filename_aliases[b_name] = aliased["id"]
+                        self._filename_aliases[vm_key] = aliased["id"]
                 return web.json_response(out, status=resp.status)
             return web.Response(status=resp.status, body=raw, content_type="application/json")
 
     # ── Enqueue & Proxy Interception ──────────────────────────────────────────
-    async def ensure_asset_thumbnail(self, asset: dict[str, Any]) -> Path | None:
+    async def ensure_asset_thumbnail(
+        self, asset: dict[str, Any], *, dek: bytes | None = None
+    ) -> Path | None:
         """Lazily generate and persist a <=384px WebP thumbnail for historical image assets lacking one."""
         if not asset or not asset.get("id"):
             return None
         mime = str(asset.get("mime") or "")
         if not mime.lower().startswith("image/"):
             return None
-        data = await self.read_asset_bytes(asset)
+        is_enc = bool(asset.get("encrypted"))
+        eff_dek = dek or (self.vault.get_archive_write_dek(str(asset.get("project_id") or "")) if is_enc else None)
+        if is_enc and not eff_dek:
+            return None
+        data = await self.read_asset_bytes(asset, dek=eff_dek)
         if not data:
             return None
+        enc_fn = (lambda b: encrypt_bytes(eff_dek, b)) if (is_enc and eff_dek) else None
         rel = await asyncio.to_thread(
-            save_thumbnail, self.thumbs_dir, "_backfill", asset["id"], 0, data, mime
+            save_thumbnail,
+            self.thumbs_dir,
+            "_backfill",
+            asset["id"],
+            0,
+            data,
+            mime,
+            encrypt_fn=enc_fn,
         )
         if not rel:
             return None
@@ -965,9 +1143,24 @@ class JobManager:
         self.mark_db_dirty()
         return (self.thumbs_dir / rel).resolve()
 
-    async def read_asset_bytes(self, asset: dict[str, Any]) -> bytes | None:
-        """Read raw bytes for either an `input` or `output` archived asset from `self.store`."""
+    async def read_asset_bytes(
+        self, asset: dict[str, Any], *, dek: bytes | None = None
+    ) -> bytes | None:
+        """Read (and decrypt in RAM if vault-encrypted) raw bytes for an archived asset."""
+        is_enc = bool(asset.get("encrypted"))
+        eff_dek = dek or (self.vault.get_archive_write_dek(str(asset.get("project_id") or "")) if is_enc else None)
+        if is_enc and not eff_dek:
+            return None
+
         if asset.get("kind") == "input":
+            if is_enc:
+                skey_path = Path(str(asset.get("storage_key") or ""))
+                cipher_sha = skey_path.stem
+                cipher_ext = skey_path.suffix or ".enc"
+                raw_cipher = await self.store.get_input(cipher_sha, cipher_ext, asset.get("remote_id", ""))
+                if raw_cipher is None:
+                    return None
+                return await asyncio.to_thread(decrypt_bytes, eff_dek, raw_cipher)  # type: ignore[arg-type]
             ext = Path(asset["filename"]).suffix.lower() or _ext_from_mime(asset["mime"])
             return await self.store.get_input(asset["sha256"], ext, asset.get("remote_id", ""))
         try:
@@ -977,7 +1170,10 @@ class JobManager:
             chunks: list[bytes] = []
             async for ch in byte_iter:
                 chunks.append(ch)
-            return b"".join(chunks)
+            raw_blob = b"".join(chunks)
+            if is_enc:
+                return await asyncio.to_thread(decrypt_bytes, eff_dek, raw_blob)  # type: ignore[arg-type]
+            return raw_blob
         except FileNotFoundError:
             return None
 
@@ -1012,32 +1208,48 @@ class JobManager:
             self._vm_uploaded_files.add(uploaded_name)
             return uploaded_name
 
-    async def _stage_asset_bg(self, asset: dict[str, Any], staged_name: str) -> str:
+    async def _stage_asset_bg(
+        self, asset: dict[str, Any], staged_name: str, *, dek: bytes | None = None
+    ) -> str:
         try:
             if staged_name in self._vm_uploaded_files:
                 return staged_name
-            data = await self.read_asset_bytes(asset)
+            data = await self.read_asset_bytes(asset, dek=dek)
             if data is None:
                 raise FileNotFoundError(f"asset {asset['id']} missing bytes")
             uploaded = await self._upload_bytes_to_vm_input(staged_name, data, asset.get("mime", ""))
-            self._filename_aliases[uploaded] = asset["id"]
+            pid = str(asset.get("project_id") or DEFAULT_PROJECT_ID)
+            self._filename_aliases[f"{pid}:{uploaded}"] = asset["id"]
+            if pid == DEFAULT_PROJECT_ID:
+                self._filename_aliases[uploaded] = asset["id"]
             return uploaded
         finally:
             self._staging_tasks.pop(staged_name, None)
 
-    async def stage_archive_asset_as_input(self, asset_id: str) -> dict[str, Any]:
+    async def stage_archive_asset_as_input(
+        self,
+        asset_id: str,
+        *,
+        target_project_id: str = "",
+        dek: bytes | None = None,
+    ) -> dict[str, Any]:
         """Stage an archived input/output asset onto the ComfyUI VM without client image round-trip."""
         self.session.touch()
         asset = self.db.get_asset(asset_id)
         if not asset:
             raise KeyError(asset_id)
         staged_name = self.staged_input_name_for_asset(asset)
-        self._filename_aliases[staged_name] = asset["id"]
+        src_pid = str(asset.get("project_id") or DEFAULT_PROJECT_ID)
+        self._filename_aliases[f"{src_pid}:{staged_name}"] = asset["id"]
+        if target_project_id:
+            self._filename_aliases[f"{target_project_id}:{staged_name}"] = asset["id"]
+        if src_pid == DEFAULT_PROJECT_ID:
+            self._filename_aliases[staged_name] = asset["id"]
         cached = staged_name in self._vm_uploaded_files
         if not cached and self.session.machine.state == State.READY:
             existing = self._staging_tasks.get(staged_name)
             if existing is None or existing.done():
-                task = asyncio.create_task(self._stage_asset_bg(asset, staged_name))
+                task = asyncio.create_task(self._stage_asset_bg(asset, staged_name, dek=dek))
                 task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
                 self._staging_tasks[staged_name] = task
         return {
@@ -1050,27 +1262,49 @@ class JobManager:
             "mime": asset.get("mime", ""),
         }
 
-    def _match_input_asset(self, filename: str) -> dict[str, Any] | None:
-        aid = self._filename_aliases.get(filename)
-        if aid:
-            a = self.db.get_asset(aid)
-            if a:
-                return a
+    def _match_input_asset(
+        self,
+        filename: str,
+        *,
+        project_id: str = DEFAULT_PROJECT_ID,
+        allowed_project_ids: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        def _is_allowed(a: dict[str, Any] | None) -> bool:
+            if not a:
+                return False
+            if allowed_project_ids is None:
+                return True
+            return str(a.get("project_id") or DEFAULT_PROJECT_ID) in allowed_project_ids
+
+        for alias_key in (f"{project_id}:{filename}", filename):
+            aid = self._filename_aliases.get(alias_key)
+            if aid:
+                a = self.db.get_asset(aid)
+                if _is_allowed(a):
+                    return a
         base = Path(filename).name if filename else ""
         if base.startswith("ref_"):
             parts = base.split("_", 2)
             if len(parts) >= 3 and len(parts[1]) >= 6:
-                by_sha = self.db.find_asset_by_sha_prefix(parts[1])
-                if by_sha:
-                    self._filename_aliases[filename] = by_sha["id"]
+                by_sha = self.db.find_asset_by_sha_prefix(
+                    parts[1], allowed_project_ids=allowed_project_ids
+                )
+                if _is_allowed(by_sha):
+                    assert by_sha is not None
+                    self._filename_aliases[f"{project_id}:{filename}"] = by_sha["id"]
                     return by_sha
-        return self.db.find_input_asset_by_filename_or_sha(filename=filename)
+        return self.db.find_input_asset_by_filename_or_sha(
+            filename=filename,
+            allowed_project_ids=allowed_project_ids,
+            prefer_project_id=project_id,
+        )
 
     async def enqueue_prompt(
         self,
         prompt_dict: dict[str, Any],
         profile_id: str,
         *,
+        project_id: str = DEFAULT_PROJECT_ID,
         submitted_by: str = "",
         workflow_id: str = "",
         extra_data: dict[str, Any] | None = None,
@@ -1078,9 +1312,20 @@ class JobManager:
         input_asset_ids: list[str] | None = None,
         client_prompt_id: str | None = None,
         disable_enhancer: bool = False,
+        allowed_project_ids: set[str] | None = None,
+        dek: bytes | None = None,
     ) -> dict[str, Any]:
         if not isinstance(prompt_dict, dict) or not prompt_dict:
             raise ValueError("prompt must be a non-empty JSON object")
+
+        pid = (project_id or "").strip() or DEFAULT_PROJECT_ID
+        proj = self.db.get_project(pid, include_secrets=False)
+        if not proj:
+            raise KeyError(pid)
+        is_vault = proj.get("mode") == "vault"
+        eff_dek = dek or (self.vault.get_archive_write_dek(pid) if is_vault else None)
+        if is_vault and not eff_dek:
+            raise VaultLockedError("该项目已锁定")
 
         prompt_payload = copy.deepcopy(prompt_dict)
         stripped = _strip_orphaned_null_class_nodes(prompt_payload)
@@ -1089,7 +1334,10 @@ class JobManager:
         has_ref = bool(
             extra_input_filenames
             or input_asset_ids
-            or any(self._match_input_asset(v) for _, _, v in iter_input_string_values(prompt_payload))
+            or any(
+                self._match_input_asset(v, project_id=pid, allowed_project_ids=allowed_project_ids)
+                for _, _, v in iter_input_string_values(prompt_payload)
+            )
         )
         if disable_enhancer:
             prompt_payload = self._patch_prompt_disable_enhancer(
@@ -1110,31 +1358,52 @@ class JobManager:
             cpid = str(uuid4())
         prompt_text = extract_prompt_text(prompt_payload)
         seed = extract_seed(prompt_payload)
+
+        if is_vault and eff_dek:
+            stored_prompt: dict[str, Any] | str = encrypt_text_field(
+                eff_dek, json.dumps(prompt_payload, ensure_ascii=False), aad=cpid
+            )
+            stored_pt = encrypt_text_field(eff_dek, prompt_text, aad=cpid) if prompt_text else ""
+            stored_extra: dict[str, Any] | str = encrypt_text_field(
+                eff_dek, json.dumps(extra_data or {}, ensure_ascii=False), aad=cpid
+            )
+        else:
+            stored_prompt = prompt_payload
+            stored_pt = prompt_text
+            stored_extra = extra_data or {}
+
         job = self.db.create_job(
             client_prompt_id=cpid,
             profile_id=profile_id,
-            prompt_json=prompt_payload,
+            prompt_json=stored_prompt,
+            project_id=pid,
             workflow_id=workflow_id,
             status="queued",
             submitted_by=submitted_by,
-            extra_data_json=extra_data or {},
-            prompt_text=prompt_text,
+            extra_data_json=stored_extra,
+            prompt_text=stored_pt,
             seed=seed,
             max_retries=self.settings.queue_max_retries,
             created_at=self.session.clock(),
         )
+        if is_vault and self.session.machine.state not in (State.SLEEPING, State.STOPPING, State.FAILED):
+            self.vault.register_inflight_job(pid, job["id"])
 
         linked_ids: set[str] = set()
         link_idx = 0
         for nid, field_name, val in iter_input_string_values(prompt_payload):
-            asset = self._match_input_asset(val)
+            asset = self._match_input_asset(
+                val, project_id=pid, allowed_project_ids=allowed_project_ids
+            )
             if asset and asset["id"] not in linked_ids:
                 self.db.link_job_asset(job["id"], asset["id"], "input", node_id=nid, field_name=field_name, idx=link_idx)
                 linked_ids.add(asset["id"])
                 link_idx += 1
 
         for fname in extra_input_filenames or []:
-            asset = self._match_input_asset(str(fname).strip())
+            asset = self._match_input_asset(
+                str(fname).strip(), project_id=pid, allowed_project_ids=allowed_project_ids
+            )
             if asset and asset["id"] not in linked_ids:
                 self.db.link_job_asset(job["id"], asset["id"], "input", idx=link_idx)
                 linked_ids.add(asset["id"])
@@ -1143,17 +1412,27 @@ class JobManager:
         for aid in input_asset_ids or []:
             asset = self.db.get_asset(str(aid).strip())
             if asset and asset["id"] not in linked_ids:
-                self.db.link_job_asset(job["id"], asset["id"], "input", idx=link_idx)
-                linked_ids.add(asset["id"])
-                link_idx += 1
+                if allowed_project_ids is None or str(asset.get("project_id") or DEFAULT_PROJECT_ID) in allowed_project_ids:
+                    self.db.link_job_asset(job["id"], asset["id"], "input", idx=link_idx)
+                    linked_ids.add(asset["id"])
+                    link_idx += 1
 
         full_job = self.db.get_job(job["id"], include_prompt=True) or job
+        if is_vault and eff_dek:
+            full_job = self.decrypt_job_for_view(full_job, eff_dek)
         self._wake_event.set()
         self.mark_db_dirty()
         self._publish_job_event(full_job, "queued")
         return full_job
 
-    async def handle_prompt_proxy(self, request: web.Request) -> web.Response:
+    async def handle_prompt_proxy(
+        self,
+        request: web.Request,
+        *,
+        project_id: str = DEFAULT_PROJECT_ID,
+        allowed_project_ids: set[str] | None = None,
+        dek: bytes | None = None,
+    ) -> web.Response:
         self.session.touch()
         try:
             body = await request.json()
@@ -1164,7 +1443,7 @@ class JobManager:
                 {"error": {"type": "invalid_prompt", "message": "prompt must be a non-empty object"}, "node_errors": {}},
                 status=400,
             )
-        extra_data = dict(body.get("extra_data") or {}) if isinstance(body.get("extra_data"), dict) else {}
+        extra_data = dict(body.get("extra_data") or {}) if isinstance(body.get("extra_data") or {}, dict) else {}
         if body.get("client_id") and "client_id" not in extra_data:
             extra_data["client_id"] = body["client_id"]
 
@@ -1175,26 +1454,64 @@ class JobManager:
         job = await self.enqueue_prompt(
             body["prompt"],
             profile_id=profile_id,
+            project_id=project_id,
             submitted_by=submitted_by,
             workflow_id=wf_id,
             extra_data=extra_data,
             client_prompt_id=body.get("prompt_id") if isinstance(body.get("prompt_id"), str) else None,
             disable_enhancer=bool(body.get("disable_enhancer")),
+            allowed_project_ids=allowed_project_ids,
+            dek=dek,
         )
         return web.json_response({
             "prompt_id": job["client_prompt_id"],
             "number": 1,
             "node_errors": {},
             "job_id": job["id"],
+            "project_id": job["project_id"],
         })
 
-    async def handle_history_proxy(self, request: web.Request) -> web.StreamResponse:
+    async def handle_history_proxy(
+        self,
+        request: web.Request,
+        *,
+        allowed_project_ids: set[str] | None = None,
+        session_key: str = "",
+    ) -> web.StreamResponse:
         self.session.touch()
         path = request.path
         norm = path[4:] if path.startswith("/api/") else path
         if norm in ("/history", "/history/"):
-            return await self.proxy.handle(request)
+            try:
+                client = await self.proxy.client()
+                async with client.get(
+                    f"{self.proxy.backend}{request.raw_path}",
+                    headers=self._backend_headers(),
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as r:
+                    if r.status == 200:
+                        data = await r.json()
+                        if isinstance(data, dict):
+                            if allowed_project_ids is None:
+                                return web.json_response(data)
+                            filtered: dict[str, Any] = {}
+                            for k, v in data.items():
+                                j = self.db.get_job(str(k), include_prompt=False)
+                                if j is not None and str(j.get("project_id") or DEFAULT_PROJECT_ID) not in allowed_project_ids:
+                                    continue
+                                filtered[k] = v
+                            return web.json_response(filtered)
+            except Exception:  # noqa: BLE001
+                pass
+            return web.json_response({})
         pid = norm[len("/history/"):].strip("/")
+
+        job = self.db.get_job(pid, include_prompt=True)
+        if job is not None and allowed_project_ids is not None:
+            job_proj_id = str(job.get("project_id") or DEFAULT_PROJECT_ID)
+            if job_proj_id not in allowed_project_ids:
+                return web.json_response({})
+
         try:
             client = await self.proxy.client()
             async with client.get(
@@ -1209,9 +1526,13 @@ class JobManager:
         except Exception:  # noqa: BLE001
             pass
 
-        job = self.db.get_job(pid, include_prompt=True)
         if not job:
             return web.json_response({})
+        job_proj_id = str(job.get("project_id") or DEFAULT_PROJECT_ID)
+        proj = self.db.get_project(job_proj_id, include_secrets=False)
+        if proj and proj.get("mode") == "vault":
+            dek = self.vault.get_read_dek(session_key, proj, touch=False)
+            job = self.decrypt_job_for_view(job, dek)
         outputs: dict[str, dict[str, list[dict[str, Any]]]] = {}
         for out in job.get("outputs") or []:
             nid = out.get("node_id") or "0"
@@ -1235,6 +1556,42 @@ class JobManager:
                 },
             }
         })
+
+    async def handle_queue_proxy(
+        self,
+        request: web.Request,
+        *,
+        allowed_project_ids: set[str] | None = None,
+    ) -> web.StreamResponse:
+        self.session.touch()
+        try:
+            client = await self.proxy.client()
+            async with client.get(
+                f"{self.proxy.backend}{request.raw_path}",
+                headers=self._backend_headers(),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as r:
+                if r.status == 200:
+                    data = await r.json()
+                    if isinstance(data, dict) and allowed_project_ids is not None:
+                        for q_key in ("queue_running", "queue_pending"):
+                            raw_list = data.get(q_key)
+                            if not isinstance(raw_list, list):
+                                continue
+                            sanitized = []
+                            for entry in raw_list:
+                                if isinstance(entry, list) and len(entry) >= 2:
+                                    j = self.db.get_job(str(entry[1]), include_prompt=False)
+                                    if j is not None and str(j.get("project_id") or DEFAULT_PROJECT_ID) not in allowed_project_ids:
+                                        tail = entry[4:] if len(entry) > 4 else [[]]
+                                        sanitized.append([entry[0], entry[1], {}, {}, *tail])
+                                        continue
+                                sanitized.append(entry)
+                            data[q_key] = sanitized
+                    return web.json_response(data)
+        except Exception:  # noqa: BLE001
+            pass
+        return await self.proxy.handle(request)
 
     async def wait_for_job(self, job_id: str, timeout_s: float = 180.0) -> dict[str, Any] | None:
         job = self.db.get_job(job_id, include_prompt=True)
@@ -1352,13 +1709,30 @@ class JobManager:
                     _auto_bind_raw_branch(inps["on_false"])
         return patched
 
-    async def retry_job(self, job_id: str, *, disable_enhancer: bool = False) -> tuple[dict[str, Any] | None, str]:
+    async def retry_job(
+        self,
+        job_id: str,
+        *,
+        disable_enhancer: bool = False,
+        dek: bytes | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
         job = self.db.get_job(job_id, include_prompt=True)
         if not job:
             return None, "not_found"
         if job["status"] in ("queued", "running", "archiving"):
             return job, "already_active"
-        prompt_payload = copy.deepcopy(job.get("prompt") or {})
+
+        pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
+        proj = self.db.get_project(pid, include_secrets=False)
+        is_vault = bool(proj and proj.get("mode") == "vault")
+        eff_dek = dek or (self.vault.get_archive_write_dek(pid) if is_vault else None)
+        if is_vault and not eff_dek:
+            raise VaultLockedError("该项目已锁定")
+
+        dec_job = self.decrypt_job_for_view(job, eff_dek) if is_vault else job
+        prompt_payload = copy.deepcopy(dec_job.get("prompt") or {})
+        if not prompt_payload:
+            return None, "missing_prompt"
         if disable_enhancer:
             prompt_payload = self._patch_prompt_disable_enhancer(
                 prompt_payload,
@@ -1368,15 +1742,23 @@ class JobManager:
         else:
             _randomize_zero_textgen_seeds(prompt_payload, force_new=True)
         if job["status"] in ("failed", "interrupted", "canceled"):
+            cpid = str(job.get("client_prompt_id") or "")
+            stored_pjson: dict[str, Any] | str = (
+                encrypt_text_field(eff_dek, json.dumps(prompt_payload, ensure_ascii=False), aad=cpid)
+                if (is_vault and eff_dek)
+                else prompt_payload
+            )
             extra_upd: dict[str, Any] = {
                 "enhanced_prompt": "",
                 "warning_message": "",
-                "prompt_json": prompt_payload,
+                "prompt_json": stored_pjson,
             }
             if disable_enhancer and prompt_payload:
                 new_pt = extract_prompt_text(prompt_payload)
                 if new_pt:
-                    extra_upd["prompt_text"] = new_pt
+                    extra_upd["prompt_text"] = (
+                        encrypt_text_field(eff_dek, new_pt, aad=cpid) if (is_vault and eff_dek) else new_pt
+                    )
             updated = self.db.update_job_status(
                 job_id,
                 "queued",
@@ -1389,42 +1771,440 @@ class JobManager:
                 est_cu=None,
                 **extra_upd,
             )
+            if is_vault and self.session.machine.state not in (State.SLEEPING, State.STOPPING, State.FAILED):
+                self.vault.register_inflight_job(pid, job_id)
             self._canceled_jobs.discard(job_id)
             self._wake_event.set()
             self.mark_db_dirty()
+            if updated and is_vault and eff_dek:
+                updated = self.decrypt_job_for_view(updated, eff_dek)
             self._publish_job_event(updated, "queued")
             return updated, ""
-        # Completed job -> clone into a fresh queued job
+        # Completed job -> clone into a fresh queued job in the same project
         new_job = await self.enqueue_prompt(
             prompt_payload,
             profile_id=job["profile_id"],
+            project_id=pid,
             submitted_by=job.get("submitted_by", ""),
             workflow_id=job.get("workflow_id", ""),
             extra_data=job.get("extra_data") or {},
             input_asset_ids=[inp["id"] for inp in job.get("inputs") or []],
             disable_enhancer=disable_enhancer,
+            allowed_project_ids={pid, *(str(inp.get("project_id") or DEFAULT_PROJECT_ID) for inp in job.get("inputs") or [])},
+            dek=eff_dek,
         )
         return new_job, ""
 
+    def _job_manifest_key(self, project_id: str, profile_id: str, ts: float, job_id: str) -> str:
+        ym = datetime.fromtimestamp(float(ts or self.session.clock()), tz=timezone.utc).strftime("%Y-%m")
+        bucket = self._storage_bucket(project_id, profile_id)
+        return LocalArchiveStore._output_key(bucket, ym, job_id, "job.json")
+
+    @staticmethod
+    def _build_manifest_dict(
+        job_view: dict[str, Any],
+        *,
+        project_id: str,
+        is_vault: bool,
+        dek: bytes | None,
+        outputs_meta: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        base_info = {
+            "id": job_view["id"],
+            "project_id": project_id,
+            "client_prompt_id": job_view.get("client_prompt_id", ""),
+            "comfy_prompt_id": job_view.get("comfy_prompt_id", ""),
+            "profile_id": job_view.get("profile_id", ""),
+            "workflow_id": job_view.get("workflow_id", ""),
+            "submitted_by": job_view.get("submitted_by", ""),
+            "accelerator": job_view.get("accelerator", ""),
+            "prompt_text": job_view.get("prompt_text", ""),
+            "enhanced_prompt": job_view.get("enhanced_prompt", ""),
+            "seed": job_view.get("seed"),
+            "created_at": job_view.get("created_at"),
+            "started_at": job_view.get("started_at"),
+            "outputs": outputs_meta,
+        }
+        if is_vault and dek:
+            return {
+                "id": job_view["id"],
+                "project_id": project_id,
+                "encrypted": True,
+                "ciphertext": encrypt_text_field(
+                    dek, json.dumps(base_info, ensure_ascii=False), aad=str(job_view.get("client_prompt_id") or "")
+                ),
+            }
+        return base_info
+
     async def delete_job(self, job_id: str, delete_files: bool = False) -> bool:
+        existing = self.db.get_job(job_id, include_prompt=False)
         res = self.db.delete_job(job_id, delete_unshared_outputs=delete_files)
         if not res:
             return False
+        if existing:
+            self.vault.release_inflight_job(str(existing.get("project_id") or DEFAULT_PROJECT_ID), job_id)
         if delete_files:
             for asset in res.get("unshared_assets") or []:
+                await self._purge_asset_files(asset)
+            jmeta = res.get("job_meta")
+            if jmeta:
+                mkey = self._job_manifest_key(
+                    jmeta["project_id"], jmeta["profile_id"], jmeta["ts"], jmeta["job_id"]
+                )
                 try:
-                    await self.store.delete_blob(asset["storage_key"], asset.get("remote_id", ""))
-                except Exception as e:  # noqa: BLE001
-                    log.warning("failed to delete blob %s: %s", asset.get("storage_key"), e)
-                thumb_rel = asset.get("thumb_relpath") or ""
-                if thumb_rel:
-                    try:
-                        (self.thumbs_dir / thumb_rel).unlink(missing_ok=True)
-                    except Exception:
-                        pass
+                    await self.store.delete_blob(mkey)
+                except Exception:
+                    pass
         self.mark_db_dirty()
         self.session.bus.publish("job", {"event": "deleted", "id": job_id, "queue": self.active_queue_summary()})
         return True
+
+    async def _purge_asset_files(self, asset: dict[str, Any]) -> None:
+        skey = asset.get("storage_key") or ""
+        if skey:
+            try:
+                await self.store.delete_blob(skey, asset.get("remote_id", ""))
+            except Exception as e:  # noqa: BLE001
+                log.warning("failed to delete blob %s: %s", skey, e)
+        thumb_rel = asset.get("thumb_relpath") or ""
+        if thumb_rel:
+            try:
+                (self.thumbs_dir / thumb_rel).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    async def purge_deleted_project_assets(
+        self,
+        project_id: str,
+        unshared_assets: list[dict[str, Any]],
+        deleted_manifests: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.vault.force_purge_project(project_id)
+        for asset in unshared_assets or []:
+            await self._purge_asset_files(asset)
+        for m in deleted_manifests or []:
+            mkey = self._job_manifest_key(project_id, m["profile_id"], m["ts"], m["job_id"])
+            try:
+                await self.store.delete_blob(mkey)
+            except Exception:
+                pass
+        self.mark_db_dirty()
+
+    async def move_jobs_to_project(
+        self,
+        job_ids: list[str],
+        target_project_id: str,
+        *,
+        session_key: str,
+    ) -> dict[str, Any]:
+        """Move completed/terminal jobs to another unlocked project, re-encrypting/decrypting files atomically."""
+        dest_proj = self.db.get_project(target_project_id, include_secrets=False)
+        if not dest_proj:
+            raise KeyError(target_project_id)
+        if not self.vault.is_unlocked(session_key, dest_proj, touch=True):
+            raise VaultLockedError("目标项目已锁定")
+        dest_pid = str(dest_proj["id"])
+        dest_is_vault = dest_proj.get("mode") == "vault"
+        dest_dek = self.vault.get_read_dek(session_key, dest_proj, touch=True) if dest_is_vault else None
+        if dest_is_vault and not dest_dek:
+            raise VaultLockedError("目标项目已锁定")
+
+        clean_ids = list(dict.fromkeys(str(jid).strip() for jid in (job_ids or []) if str(jid).strip()))
+        if not clean_ids:
+            raise ValueError("请选择要移动的作品")
+
+        # Phase 1: Full pre-flight validation before mutating any state or file
+        jobs_to_move: list[tuple[dict[str, Any], dict[str, Any], bytes | None]] = []
+        for jid in clean_ids:
+            job = self.db.get_job(jid, include_prompt=True)
+            if not job:
+                raise KeyError(jid)
+            src_pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
+            if src_pid == dest_pid:
+                continue
+            src_proj = self.db.get_project(src_pid, include_secrets=False)
+            if src_proj and not self.vault.is_unlocked(session_key, src_proj, touch=True):
+                raise VaultLockedError("源项目已锁定")
+            if job["status"] in ("queued", "running", "archiving"):
+                raise RuntimeError("正在排队或生成的任务暂不可移动")
+            src_dek = (
+                self.vault.get_read_dek(session_key, src_proj, touch=False)
+                if (src_proj and src_proj.get("mode") == "vault")
+                else None
+            )
+            if src_proj and src_proj.get("mode") == "vault" and not src_dek:
+                raise VaultLockedError("源项目已锁定")
+            jobs_to_move.append((job, src_proj or {"id": src_pid, "mode": "open"}, src_dek))
+
+        if not jobs_to_move:
+            return {"moved": 0, "target_project_id": dest_pid}
+
+        # Phase 2: Pre-write converted input & output blobs/thumbnails + manifests; rollback new blobs on any error
+        created_blobs: list[tuple[str, str, str]] = []  # (storage_key, remote_id, thumb_rel)
+        old_files_to_delete: list[dict[str, Any]] = []
+        old_manifests_to_delete: list[str] = []
+        moving_job_id_set = {j["id"] for j, _, _ in jobs_to_move}
+        converted_unshared_cache: dict[str, dict[str, Any]] = {}
+
+        try:
+            job_migrations: list[dict[str, Any]] = []
+            for job, src_proj, src_dek in jobs_to_move:
+                jid = job["id"]
+                src_pid = str(src_proj.get("id") or DEFAULT_PROJECT_ID)
+                cpid = str(job.get("client_prompt_id") or "")
+                dec_view = self.decrypt_job_for_view(job, src_dek)
+                plain_prompt_dict = dec_view.get("prompt") or {}
+                plain_extra_dict = dec_view.get("extra_data") or {}
+                plain_pt = str(dec_view.get("prompt_text") or "")
+                plain_enh = str(dec_view.get("enhanced_prompt") or "")
+
+                if dest_is_vault and dest_dek:
+                    new_pjson: str | dict = encrypt_text_field(
+                        dest_dek, json.dumps(plain_prompt_dict, ensure_ascii=False), aad=cpid
+                    )
+                    new_extra: str | dict = encrypt_text_field(
+                        dest_dek, json.dumps(plain_extra_dict, ensure_ascii=False), aad=cpid
+                    )
+                    new_pt = encrypt_text_field(dest_dek, plain_pt, aad=cpid) if plain_pt else ""
+                    new_enh = encrypt_text_field(dest_dek, plain_enh, aad=cpid) if plain_enh else ""
+                else:
+                    new_pjson = plain_prompt_dict
+                    new_extra = plain_extra_dict
+                    new_pt = plain_pt
+                    new_enh = plain_enh
+
+                job_ts = float(job.get("started_at") or job.get("created_at") or self.session.clock())
+                yyyy_mm = datetime.fromtimestamp(job_ts, tz=timezone.utc).strftime("%Y-%m")
+                bucket = self._storage_bucket(dest_pid, job["profile_id"])
+
+                asset_updates: list[dict[str, Any]] = []
+                new_manifest_outputs: list[dict[str, Any]] = []
+
+                # Migrate input assets symmetrically with output assets
+                for inp_asset in job.get("inputs") or []:
+                    inp_pid = str(inp_asset.get("project_id") or DEFAULT_PROJECT_ID)
+                    if inp_pid == dest_pid and bool(inp_asset.get("encrypted")) == dest_is_vault:
+                        continue
+                    outside_refs = self.db.count_asset_references(
+                        inp_asset["id"], exclude_job_ids=moving_job_id_set
+                    )
+                    shared_outside = outside_refs > 0 or inp_pid != src_pid
+                    if not shared_outside and inp_asset["id"] in converted_unshared_cache:
+                        asset_updates.append(converted_unshared_cache[inp_asset["id"]])
+                        continue
+
+                    inp_dek: bytes | None = None
+                    if inp_asset.get("encrypted"):
+                        inp_proj = self.db.get_project(inp_pid, include_secrets=False)
+                        inp_dek = self.vault.get_read_dek(session_key, inp_proj, touch=False)
+                        if not inp_dek:
+                            raise VaultLockedError("参考图所属加密项目已锁定")
+                    raw_inp = await self.read_asset_bytes(inp_asset, dek=inp_dek)
+                    if raw_inp is None:
+                        raise FileNotFoundError(f"参考图原文件缺失: {inp_asset.get('filename')}")
+
+                    clean_inp_fn = Path(str(inp_asset.get("filename") or "input.png")).name or "input.png"
+                    inp_mime = str(inp_asset.get("mime") or _guess_mime(clean_inp_fn))
+                    inp_sha = hashlib.sha256(raw_inp).hexdigest()
+
+                    if dest_is_vault and dest_dek:
+                        cipher_inp = await asyncio.to_thread(encrypt_bytes, dest_dek, raw_inp)
+                        cipher_sha = hashlib.sha256(cipher_inp).hexdigest()
+                        new_inp_blob = await self.store.put_input(
+                            cipher_sha, ".enc", cipher_inp, "application/octet-stream"
+                        )
+                        new_inp_thumb = await asyncio.to_thread(
+                            save_thumbnail,
+                            self.thumbs_dir,
+                            f"_inputs_{dest_pid}",
+                            inp_sha[:16],
+                            0,
+                            raw_inp,
+                            inp_mime,
+                            encrypt_fn=lambda b: encrypt_bytes(dest_dek, b),
+                        )
+                    else:
+                        ext = Path(clean_inp_fn).suffix.lower() or _ext_from_mime(inp_mime)
+                        new_inp_blob = await self.store.put_input(inp_sha, ext, raw_inp, inp_mime)
+                        t_bucket = "_inputs" if dest_pid == DEFAULT_PROJECT_ID else f"_inputs_{dest_pid}"
+                        new_inp_thumb = await asyncio.to_thread(
+                            save_thumbnail, self.thumbs_dir, t_bucket, inp_sha[:16], 0, raw_inp, inp_mime
+                        )
+
+                    rb_inp_skey = "" if self.db.has_asset_storage_key(new_inp_blob.storage_key) else new_inp_blob.storage_key
+                    rb_inp_trel = "" if self.db.has_asset_thumb_relpath(new_inp_thumb) else new_inp_thumb
+                    if rb_inp_skey or rb_inp_trel:
+                        created_blobs.append((rb_inp_skey, new_inp_blob.remote_id, rb_inp_trel))
+                    inp_upd = {
+                        "kind": "input",
+                        "old_asset": inp_asset,
+                        "shared_outside": shared_outside,
+                        "new_blob": new_inp_blob,
+                        "new_thumb": new_inp_thumb,
+                        "orig_fn": clean_inp_fn,
+                        "orig_mime": inp_mime,
+                        "plain_size": len(raw_inp),
+                        "plain_sha": inp_sha,
+                    }
+                    if not shared_outside:
+                        converted_unshared_cache[inp_asset["id"]] = inp_upd
+                    asset_updates.append(inp_upd)
+
+                # Migrate output assets
+                for out_idx, out_asset in enumerate(job.get("outputs") or []):
+                    outside_refs = self.db.count_asset_references(
+                        out_asset["id"], exclude_job_ids=moving_job_id_set
+                    )
+                    shared_outside = outside_refs > 0
+                    if not shared_outside and out_asset["id"] in converted_unshared_cache:
+                        cached_upd = converted_unshared_cache[out_asset["id"]]
+                        asset_updates.append(cached_upd)
+                        nb_c = cached_upd["new_blob"]
+                        new_manifest_outputs.append({
+                            "id": out_asset["id"],
+                            "filename": cached_upd["orig_fn"],
+                            "mime": cached_upd["orig_mime"],
+                            "size_bytes": cached_upd["plain_size"],
+                            "sha256": cached_upd["plain_sha"],
+                            "storage_key": nb_c.storage_key,
+                            "remote_id": nb_c.remote_id,
+                        })
+                        continue
+
+                    raw_plain = await self.read_asset_bytes(out_asset, dek=src_dek)
+                    if raw_plain is None:
+                        raise FileNotFoundError(f"作品原文件缺失: {out_asset.get('filename')}")
+
+                    orig_fn = str(out_asset.get("filename") or f"out_{out_idx}.bin")
+                    clean_fn = orig_fn[:-8] if orig_fn.endswith(".ckitenc") else orig_fn
+                    orig_mime = str(out_asset.get("mime") or _guess_mime(clean_fn))
+                    plain_sha = hashlib.sha256(raw_plain).hexdigest()
+
+                    if dest_is_vault and dest_dek:
+                        stored_fn = f"{clean_fn}.ckitenc"
+                        cipher_blob = await asyncio.to_thread(encrypt_bytes, dest_dek, raw_plain)
+
+                        async def _c_iter(b: bytes = cipher_blob) -> AsyncIterator[bytes]:
+                            yield b
+
+                        new_blob = await self.store.put_output_stream(
+                            bucket, yyyy_mm, jid, stored_fn, _c_iter(), len(cipher_blob), "application/octet-stream"
+                        )
+                        new_thumb = await asyncio.to_thread(
+                            save_thumbnail,
+                            self.thumbs_dir,
+                            bucket,
+                            jid,
+                            out_idx,
+                            raw_plain,
+                            orig_mime,
+                            encrypt_fn=lambda b: encrypt_bytes(dest_dek, b),
+                        )
+                    else:
+                        async def _p_iter(b: bytes = raw_plain) -> AsyncIterator[bytes]:
+                            yield b
+
+                        new_blob = await self.store.put_output_stream(
+                            bucket, yyyy_mm, jid, clean_fn, _p_iter(), len(raw_plain), orig_mime
+                        )
+                        new_thumb = await asyncio.to_thread(
+                            save_thumbnail, self.thumbs_dir, bucket, jid, out_idx, raw_plain, orig_mime
+                        )
+
+                    rb_out_skey = "" if self.db.has_asset_storage_key(new_blob.storage_key) else new_blob.storage_key
+                    rb_out_trel = "" if self.db.has_asset_thumb_relpath(new_thumb) else new_thumb
+                    if rb_out_skey or rb_out_trel:
+                        created_blobs.append((rb_out_skey, new_blob.remote_id, rb_out_trel))
+                    out_upd = {
+                        "kind": "output",
+                        "old_asset": out_asset,
+                        "shared_outside": shared_outside,
+                        "new_blob": new_blob,
+                        "new_thumb": new_thumb,
+                        "orig_fn": clean_fn,
+                        "orig_mime": orig_mime,
+                        "plain_size": len(raw_plain),
+                        "plain_sha": plain_sha,
+                    }
+                    if not shared_outside:
+                        converted_unshared_cache[out_asset["id"]] = out_upd
+                    asset_updates.append(out_upd)
+                    new_manifest_outputs.append({
+                        "id": out_asset["id"],
+                        "filename": clean_fn,
+                        "mime": orig_mime,
+                        "size_bytes": len(raw_plain),
+                        "sha256": plain_sha,
+                        "storage_key": new_blob.storage_key,
+                        "remote_id": new_blob.remote_id,
+                    })
+
+                if job.get("outputs") or job.get("status") == "completed":
+                    new_manifest = self._build_manifest_dict(
+                        dec_view,
+                        project_id=dest_pid,
+                        is_vault=dest_is_vault,
+                        dek=dest_dek,
+                        outputs_meta=new_manifest_outputs,
+                    )
+                    new_mkey = await self.store.put_job_manifest(bucket, yyyy_mm, jid, new_manifest)
+                    old_mkey = self._job_manifest_key(src_pid, job["profile_id"], job_ts, jid)
+                    if new_mkey != old_mkey:
+                        created_blobs.append((new_mkey, "", ""))
+                        old_manifests_to_delete.append(old_mkey)
+
+                job_migrations.append({
+                    "job": job,
+                    "new_pjson": new_pjson,
+                    "new_extra": new_extra,
+                    "new_pt": new_pt,
+                    "new_enh": new_enh,
+                    "asset_updates": asset_updates,
+                })
+
+            # Phase 3: Commit all asset + job metadata updates in a single atomic SQLite transaction
+            old_files_to_delete = self.db.commit_jobs_move_transaction(
+                dest_pid=dest_pid,
+                dest_is_vault=dest_is_vault,
+                job_migrations=job_migrations,
+            )
+
+        except Exception:
+            # Rollback newly created blobs/thumbnails so no orphaned ciphertext/plaintext remains
+            for skey, rid, trel in created_blobs:
+                if skey:
+                    try:
+                        await self.store.delete_blob(skey, rid)
+                    except Exception:
+                        pass
+                if trel:
+                    try:
+                        (self.thumbs_dir / trel).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            raise
+
+        # Phase 4: Purge superseded old plaintext/ciphertext files & manifests
+        for old_f in old_files_to_delete:
+            if old_f.get("storage_key"):
+                try:
+                    await self.store.delete_blob(old_f["storage_key"], old_f.get("remote_id", ""))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("cleanup old moved blob %s failed: %s", old_f["storage_key"], e)
+            if old_f.get("thumb_relpath"):
+                try:
+                    (self.thumbs_dir / old_f["thumb_relpath"]).unlink(missing_ok=True)
+                except Exception:
+                    pass
+        for old_mkey in old_manifests_to_delete:
+            try:
+                await self.store.delete_blob(old_mkey)
+            except Exception:
+                pass
+
+        self.mark_db_dirty()
+        self.session.bus.publish("job", {"event": "moved", "project_id": dest_pid, "queue": self.active_queue_summary()})
+        return {"moved": len(jobs_to_move), "target_project_id": dest_pid}
 
     # ── Serial 1-in-flight Dispatcher Loop ────────────────────────────────────
     def stop(self) -> None:
@@ -1432,6 +2212,14 @@ class JobManager:
         self._wake_event.set()
         if self._backup_task and not self._backup_task.done():
             self._backup_task.cancel()
+
+    async def wait_stopped(self) -> None:
+        self.stop()
+        if self._backup_task is not None:
+            try:
+                await self._backup_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
     async def run(self) -> None:
         try:
@@ -1441,7 +2229,9 @@ class JobManager:
                         pid = self.session.machine.profile
                         if pid:
                             job = self.db.next_dispatchable_job(
-                                pid, include_interrupted_retry=self.settings.queue_auto_retry
+                                pid,
+                                include_interrupted_retry=self.settings.queue_auto_retry,
+                                exclude_project_ids=self._locked_vault_project_ids(),
                             )
                             if job:
                                 await self._execute_job(job)
@@ -1520,10 +2310,23 @@ class JobManager:
         return True, False, ""
 
     async def _archive_outputs(
-        self, job: dict[str, Any], history_item: dict[str, Any], start_time: float
+        self,
+        job: dict[str, Any],
+        history_item: dict[str, Any],
+        start_time: float,
+        *,
+        dek: bytes | None = None,
     ) -> None:
         job_id = job["id"]
         profile_id = job["profile_id"]
+        project_id = str(job.get("project_id") or DEFAULT_PROJECT_ID)
+        proj = self.db.get_project(project_id, include_secrets=False)
+        is_vault = bool(proj and proj.get("mode") == "vault")
+        eff_dek = dek or (self.vault.get_archive_write_dek(project_id) if is_vault else None)
+        if is_vault and not eff_dek:
+            raise VaultLockedError("离线加密项目密钥未载入，无法归档")
+
+        bucket = self._storage_bucket(project_id, profile_id)
         yyyy_mm = datetime.fromtimestamp(start_time, tz=timezone.utc).strftime("%Y-%m")
         outputs = history_item.get("outputs") or {}
 
@@ -1575,62 +2378,151 @@ class JobManager:
                                 thumb_buf.clear()
                         yield chunk
 
-                blob = await self.store.put_output_stream(
-                    profile_id, yyyy_mm, job_id, fn, _chunks(), total_size, mime
-                )
-                thumb_rel = ""
-                if not thumb_overflow and thumb_buf:
-                    thumb_rel = await asyncio.to_thread(
-                        save_thumbnail, self.thumbs_dir, profile_id, job_id, idx, bytes(thumb_buf), mime
+                if is_vault and eff_dek:
+                    enc_stream, enc_stats = encrypt_async_stream(eff_dek, _chunks())
+                    blob = await self.store.put_output_stream(
+                        bucket, yyyy_mm, job_id, f"{fn}.ckitenc", enc_stream, None, "application/octet-stream"
                     )
-                asset = self.db.add_output_asset(
-                    sha256=blob.sha256,
-                    filename=fn,
-                    mime=blob.mime or mime,
-                    size_bytes=blob.size_bytes,
-                    storage_backend=blob.storage_backend,
-                    storage_key=blob.storage_key,
-                    remote_id=blob.remote_id,
-                    thumb_relpath=thumb_rel,
-                )
+                    thumb_rel = ""
+                    if not thumb_overflow and thumb_buf:
+                        thumb_rel = await asyncio.to_thread(
+                            save_thumbnail,
+                            self.thumbs_dir,
+                            bucket,
+                            job_id,
+                            idx,
+                            bytes(thumb_buf),
+                            mime,
+                            encrypt_fn=lambda b: encrypt_bytes(eff_dek, b),
+                        )
+                    thumb_buf.clear()
+                    asset = self.db.add_output_asset(
+                        sha256=enc_stats["plain_sha256"] or blob.sha256,
+                        filename=fn,
+                        mime=mime,
+                        size_bytes=int(enc_stats["plain_size"]),
+                        storage_backend=blob.storage_backend,
+                        storage_key=blob.storage_key,
+                        remote_id=blob.remote_id,
+                        thumb_relpath=thumb_rel,
+                        project_id=project_id,
+                        encrypted=True,
+                    )
+                else:
+                    blob = await self.store.put_output_stream(
+                        bucket, yyyy_mm, job_id, fn, _chunks(), total_size, mime
+                    )
+                    thumb_rel = ""
+                    if not thumb_overflow and thumb_buf:
+                        thumb_rel = await asyncio.to_thread(
+                            save_thumbnail, self.thumbs_dir, bucket, job_id, idx, bytes(thumb_buf), mime
+                        )
+                    asset = self.db.add_output_asset(
+                        sha256=blob.sha256,
+                        filename=fn,
+                        mime=blob.mime or mime,
+                        size_bytes=blob.size_bytes,
+                        storage_backend=blob.storage_backend,
+                        storage_key=blob.storage_key,
+                        remote_id=blob.remote_id,
+                        thumb_relpath=thumb_rel,
+                        project_id=project_id,
+                        encrypted=False,
+                    )
                 self.db.link_job_asset(job_id, asset["id"], "output", node_id=nid, field_name=field_key, idx=idx)
 
         refreshed = self.db.get_job(job_id, include_prompt=True) or job
-        manifest = {
-            "id": refreshed["id"],
-            "client_prompt_id": refreshed["client_prompt_id"],
-            "comfy_prompt_id": refreshed["comfy_prompt_id"],
-            "profile_id": profile_id,
-            "workflow_id": refreshed.get("workflow_id", ""),
-            "submitted_by": refreshed.get("submitted_by", ""),
-            "accelerator": refreshed.get("accelerator", ""),
-            "prompt_text": refreshed.get("prompt_text", ""),
-            "enhanced_prompt": refreshed.get("enhanced_prompt", ""),
-            "seed": refreshed.get("seed"),
-            "created_at": refreshed.get("created_at"),
-            "started_at": refreshed.get("started_at"),
-            "outputs": [
-                {
-                    "id": o["id"],
-                    "filename": o["filename"],
-                    "mime": o["mime"],
-                    "size_bytes": o["size_bytes"],
-                    "sha256": o["sha256"],
-                    "storage_key": o["storage_key"],
-                    "remote_id": o["remote_id"],
-                }
-                for o in refreshed.get("outputs") or []
-            ],
-        }
-        await self.store.put_job_manifest(profile_id, yyyy_mm, job_id, manifest)
+        if is_vault and eff_dek:
+            dec_ref = self.decrypt_job_for_view(refreshed, eff_dek)
+            plain_manifest = {
+                "id": dec_ref["id"],
+                "project_id": project_id,
+                "client_prompt_id": dec_ref["client_prompt_id"],
+                "comfy_prompt_id": dec_ref["comfy_prompt_id"],
+                "profile_id": profile_id,
+                "workflow_id": dec_ref.get("workflow_id", ""),
+                "submitted_by": dec_ref.get("submitted_by", ""),
+                "accelerator": dec_ref.get("accelerator", ""),
+                "prompt_text": dec_ref.get("prompt_text", ""),
+                "enhanced_prompt": dec_ref.get("enhanced_prompt", ""),
+                "seed": dec_ref.get("seed"),
+                "created_at": dec_ref.get("created_at"),
+                "started_at": dec_ref.get("started_at"),
+                "outputs": [
+                    {
+                        "id": o["id"],
+                        "filename": o["filename"],
+                        "mime": o["mime"],
+                        "size_bytes": o["size_bytes"],
+                        "sha256": o["sha256"],
+                        "storage_key": o["storage_key"],
+                        "remote_id": o["remote_id"],
+                    }
+                    for o in refreshed.get("outputs") or []
+                ],
+            }
+            manifest: dict[str, Any] = {
+                "id": refreshed["id"],
+                "project_id": project_id,
+                "encrypted": True,
+                "ciphertext": encrypt_text_field(
+                    eff_dek, json.dumps(plain_manifest, ensure_ascii=False), aad=str(refreshed["client_prompt_id"])
+                ),
+            }
+        else:
+            manifest = {
+                "id": refreshed["id"],
+                "project_id": project_id,
+                "client_prompt_id": refreshed["client_prompt_id"],
+                "comfy_prompt_id": refreshed["comfy_prompt_id"],
+                "profile_id": profile_id,
+                "workflow_id": refreshed.get("workflow_id", ""),
+                "submitted_by": refreshed.get("submitted_by", ""),
+                "accelerator": refreshed.get("accelerator", ""),
+                "prompt_text": refreshed.get("prompt_text", ""),
+                "enhanced_prompt": refreshed.get("enhanced_prompt", ""),
+                "seed": refreshed.get("seed"),
+                "created_at": refreshed.get("created_at"),
+                "started_at": refreshed.get("started_at"),
+                "outputs": [
+                    {
+                        "id": o["id"],
+                        "filename": o["filename"],
+                        "mime": o["mime"],
+                        "size_bytes": o["size_bytes"],
+                        "sha256": o["sha256"],
+                        "storage_key": o["storage_key"],
+                        "remote_id": o["remote_id"],
+                    }
+                    for o in refreshed.get("outputs") or []
+                ],
+            }
+        await self.store.put_job_manifest(bucket, yyyy_mm, job_id, manifest)
 
     async def _execute_job(self, job: dict[str, Any]) -> None:
         job_id = job["id"]
+        project_id = str(job.get("project_id") or DEFAULT_PROJECT_ID)
         if job_id in self._canceled_jobs:
             updated = self.db.update_job_status(job_id, "canceled", finished_at=self.session.clock())
             self._publish_job_event(updated, "canceled")
             return
 
+        proj = self.db.get_project(project_id, include_secrets=False)
+        is_vault = bool(proj and proj.get("mode") == "vault")
+        eff_dek = self.vault.get_archive_write_dek(project_id) if is_vault else None
+        if is_vault and not eff_dek:
+            updated = self.db.update_job_status(
+                job_id,
+                "interrupted",
+                error_message="离线加密项目已锁定，请解锁后重试",
+            )
+            self.mark_db_dirty()
+            self._publish_job_event(updated, "interrupted")
+            return
+
+        if is_vault:
+            self.vault.register_inflight_job(project_id, job_id)
+        dec_job = self.decrypt_job_for_view(job, eff_dek) if is_vault else job
         self._active_job_id = job_id
         start_epoch = self._vm_epoch
         start_time = self.session.clock()
@@ -1651,7 +2543,7 @@ class JobManager:
             )
             self._publish_job_event(updated, "running")
 
-            prompt_to_send = copy.deepcopy(job.get("prompt") or {})
+            prompt_to_send = copy.deepcopy(dec_job.get("prompt") or {})
             stripped = _strip_orphaned_null_class_nodes(prompt_to_send)
             if stripped:
                 log.info("Stripped %d orphaned null-class note node(s) before dispatching job %s", stripped, job_id)
@@ -1680,7 +2572,7 @@ class JobManager:
                 "prompt": prompt_to_send,
                 "prompt_id": dispatch_pid,
             }
-            ed = job.get("extra_data") or {}
+            ed = dec_job.get("extra_data") or {}
             if ed:
                 payload["extra_data"] = ed
                 if ed.get("client_id"):
@@ -1814,7 +2706,7 @@ class JobManager:
                                     return
 
                                 if st.get("completed") or status_str == "success" or item.get("outputs"):
-                                    raw_pt_cur = str(job.get("prompt_text") or "")
+                                    raw_pt_cur = str(dec_job.get("prompt_text") or "")
                                     enh_txt = extract_enhanced_prompt(
                                         prompt_to_send,
                                         item,
@@ -1825,14 +2717,19 @@ class JobManager:
                                         item,
                                         raw_prompt=raw_pt_cur,
                                     )
+                                    stored_enh = (
+                                        encrypt_text_field(eff_dek, enh_txt, aad=str(job.get("client_prompt_id") or ""))
+                                        if (is_vault and eff_dek and enh_txt)
+                                        else (enh_txt or "")
+                                    )
                                     arch_kwargs: dict[str, Any] = {
-                                        "enhanced_prompt": enh_txt or "",
+                                        "enhanced_prompt": stored_enh,
                                         "warning_message": ENHANCER_EMPTY_WARNING if enh_empty else "",
                                     }
                                     updated = self.db.update_job_status(job_id, "archiving", **arch_kwargs)
                                     self._publish_job_event(updated, "archiving")
                                     try:
-                                        await self._archive_outputs(updated or job, item, start_time)
+                                        await self._archive_outputs(updated or job, item, start_time, dek=eff_dek)
                                     except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
                                         updated = self.db.update_job_status(
                                             job_id,
@@ -1918,6 +2815,13 @@ class JobManager:
                         pass
         finally:
             self._active_job_id = None
+            if is_vault:
+                if self.session.machine.state in (State.SLEEPING, State.STOPPING, State.FAILED):
+                    self.vault.release_non_executing_jobs(keep_job_ids=set())
+                else:
+                    cur_j = self.db.get_job(job_id, include_prompt=False)
+                    if not cur_j or self._is_terminal_job_state(cur_j):
+                        self.vault.release_inflight_job(project_id, job_id)
 
     async def sync_backend_history(self) -> int:
         """Ingest untracked completed jobs directly from ComfyUI /history into the archive."""

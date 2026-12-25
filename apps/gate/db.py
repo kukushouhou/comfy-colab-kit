@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import secrets
 import sqlite3
 import time
@@ -98,8 +99,22 @@ class GateDB:
                         created_at REAL NOT NULL
                     );
 
+                    CREATE TABLE IF NOT EXISTS projects (
+                        id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        color TEXT NOT NULL DEFAULT '#10B981',
+                        mode TEXT NOT NULL DEFAULT 'open',
+                        password_hash TEXT NOT NULL DEFAULT '',
+                        vault_envelope TEXT NOT NULL DEFAULT '',
+                        is_system INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+
                     CREATE TABLE IF NOT EXISTS assets (
                         id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL DEFAULT 'default',
+                        encrypted INTEGER NOT NULL DEFAULT 0,
                         sha256 TEXT NOT NULL,
                         kind TEXT NOT NULL,
                         filename TEXT NOT NULL,
@@ -117,6 +132,7 @@ class GateDB:
 
                     CREATE TABLE IF NOT EXISTS jobs (
                         id TEXT PRIMARY KEY,
+                        project_id TEXT NOT NULL DEFAULT 'default',
                         client_prompt_id TEXT NOT NULL UNIQUE,
                         comfy_prompt_id TEXT NOT NULL DEFAULT '',
                         profile_id TEXT NOT NULL,
@@ -204,6 +220,27 @@ class GateDB:
                     conn.execute("ALTER TABLE jobs ADD COLUMN warning_message TEXT NOT NULL DEFAULT '';")
                 except Exception:
                     pass
+                try:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';")
+                except Exception:
+                    pass
+                try:
+                    conn.execute("ALTER TABLE assets ADD COLUMN project_id TEXT NOT NULL DEFAULT 'default';")
+                except Exception:
+                    pass
+                try:
+                    conn.execute("ALTER TABLE assets ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;")
+                except Exception:
+                    pass
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_project_created ON jobs(project_id, created_at DESC);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_project_created ON assets(project_id, created_at DESC);")
+                now_ts = time.time()
+                conn.execute(
+                    """INSERT OR IGNORE INTO projects
+                       (id, name, color, mode, password_hash, vault_envelope, is_system, created_at, updated_at)
+                       VALUES ('default', '默认项目', '#10B981', 'open', '', '', 1, ?, ?)""",
+                    (now_ts, now_ts),
+                )
         finally:
             conn.close()
 
@@ -449,6 +486,211 @@ class GateDB:
             cur = conn.execute("DELETE FROM dynamic_owners WHERE email = ?", (email.strip().lower(),))
             return cur.rowcount > 0
 
+    # ── Projects Management ───────────────────────────────────────────────────
+    @staticmethod
+    def _project_row_to_dict(row: sqlite3.Row, *, include_secrets: bool = False) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "color": str(row["color"] or "#10B981"),
+            "mode": str(row["mode"] or "open"),
+            "is_system": bool(row["is_system"]),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+        if include_secrets:
+            d["password_hash"] = str(row["password_hash"] or "")
+            d["vault_envelope"] = str(row["vault_envelope"] or "")
+        return d
+
+    def get_project(self, project_id: str, *, include_secrets: bool = True) -> dict[str, Any] | None:
+        pid = (project_id or "").strip() or "default"
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+            return self._project_row_to_dict(row, include_secrets=include_secrets) if row else None
+
+    def list_projects(self, *, include_secrets: bool = False) -> list[dict[str, Any]]:
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM projects ORDER BY is_system DESC, created_at DESC"
+            ).fetchall()
+            stat_rows = conn.execute(
+                """SELECT
+                       project_id,
+                       COUNT(*) AS total_jobs,
+                       SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_jobs,
+                       SUM(CASE WHEN status IN ('queued', 'running', 'archiving', 'interrupted') THEN 1 ELSE 0 END) AS active_jobs,
+                       SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END) AS pinned_jobs
+                   FROM jobs
+                   GROUP BY project_id"""
+            ).fetchall()
+            stats = {
+                str(r["project_id"]): {
+                    "total_jobs": int(r["total_jobs"] or 0),
+                    "completed_jobs": int(r["completed_jobs"] or 0),
+                    "active_jobs": int(r["active_jobs"] or 0),
+                    "pinned_jobs": int(r["pinned_jobs"] or 0),
+                }
+                for r in stat_rows
+            }
+            result: list[dict[str, Any]] = []
+            for r in rows:
+                d = self._project_row_to_dict(r, include_secrets=include_secrets)
+                st = stats.get(d["id"]) or {
+                    "total_jobs": 0,
+                    "completed_jobs": 0,
+                    "active_jobs": 0,
+                    "pinned_jobs": 0,
+                }
+                d.update(st)
+                result.append(d)
+            return result
+
+    def create_project(
+        self,
+        name: str,
+        *,
+        mode: str = "open",
+        color: str = "#10B981",
+        password_hash: str = "",
+        vault_envelope: str = "",
+        project_id: str = "",
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("请输入项目名称")
+        if len(clean_name) > 80:
+            raise ValueError("项目名称不能超过 80 个字符")
+        if mode not in ("open", "passcode", "vault"):
+            raise ValueError("无效的项目存储模式")
+        clean_color = (color or "").strip()
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", clean_color):
+            clean_color = "#0284C7" if mode == "vault" else ("#D97706" if mode == "passcode" else "#10B981")
+        pid = project_id or f"prj_{secrets.token_hex(6)}"
+        now = time.time()
+        with self._get_conn() as conn:
+            dup = conn.execute(
+                "SELECT 1 FROM projects WHERE LOWER(name) = LOWER(?) LIMIT 1",
+                (clean_name,),
+            ).fetchone()
+            if dup:
+                raise ValueError("已存在同名项目")
+            conn.execute(
+                """INSERT INTO projects
+                   (id, name, color, mode, password_hash, vault_envelope, is_system, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                (pid, clean_name, clean_color, mode, password_hash, vault_envelope, now, now),
+            )
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+            assert row is not None
+            d = self._project_row_to_dict(row, include_secrets=False)
+            d.update({"total_jobs": 0, "completed_jobs": 0, "active_jobs": 0, "pinned_jobs": 0})
+            return d
+
+    def rename_project(
+        self, project_id: str, *, name: str | None = None, color: str | None = None
+    ) -> dict[str, Any] | None:
+        pid = (project_id or "").strip()
+        if not pid:
+            return None
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+            if not row:
+                return None
+            new_name = str(row["name"])
+            if name is not None:
+                clean_name = name.strip()
+                if not clean_name:
+                    raise ValueError("请输入项目名称")
+                if len(clean_name) > 80:
+                    raise ValueError("项目名称不能超过 80 个字符")
+                if row["is_system"] and clean_name != row["name"]:
+                    raise ValueError("默认项目不可重命名")
+                dup = conn.execute(
+                    "SELECT 1 FROM projects WHERE LOWER(name) = LOWER(?) AND id != ? LIMIT 1",
+                    (clean_name, pid),
+                ).fetchone()
+                if dup:
+                    raise ValueError("已存在同名项目")
+                new_name = clean_name
+            cand_color = (color or "").strip()
+            new_color = cand_color if re.fullmatch(r"#[0-9A-Fa-f]{6}", cand_color) else str(row["color"] or "#10B981")
+            now = time.time()
+            conn.execute(
+                "UPDATE projects SET name = ?, color = ?, updated_at = ? WHERE id = ?",
+                (new_name, new_color, now, pid),
+            )
+        projects = self.list_projects(include_secrets=False)
+        return next((p for p in projects if p["id"] == pid), None)
+
+    def delete_project(self, project_id: str) -> dict[str, Any] | None:
+        """Delete a non-system project and its jobs/assets safely without touching other projects' assets."""
+        pid = (project_id or "").strip()
+        if not pid or pid == "default":
+            raise ValueError("默认项目不可删除")
+        with self._get_conn() as conn:
+            proj = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
+            if not proj:
+                return None
+            if proj["is_system"]:
+                raise ValueError("默认项目不可删除")
+            active = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM jobs WHERE project_id = ? AND status IN ('queued', 'running', 'archiving')",
+                (pid,),
+            ).fetchone()
+            if active and int(active["cnt"] or 0) > 0:
+                raise RuntimeError("project_has_active_jobs")
+
+            job_rows = conn.execute(
+                "SELECT id, profile_id, created_at, started_at FROM jobs WHERE project_id = ?",
+                (pid,),
+            ).fetchall()
+            deleted_manifests = [
+                {
+                    "job_id": str(r["id"]),
+                    "profile_id": str(r["profile_id"]),
+                    "ts": float(r["started_at"] or r["created_at"] or time.time()),
+                }
+                for r in job_rows
+            ]
+            owned_assets = conn.execute("SELECT * FROM assets WHERE project_id = ?", (pid,)).fetchall()
+
+            # Remove job_assets links belonging to deleted jobs OR referencing this project's own assets
+            conn.execute("DELETE FROM job_assets WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?)", (pid,))
+            conn.execute("DELETE FROM job_assets WHERE asset_id IN (SELECT id FROM assets WHERE project_id = ?)", (pid,))
+            conn.execute("DELETE FROM jobs WHERE project_id = ?", (pid,))
+            conn.execute("DELETE FROM assets WHERE project_id = ?", (pid,))
+            conn.execute("DELETE FROM projects WHERE id = ?", (pid,))
+
+            unshared: list[dict[str, Any]] = []
+            for a_row in owned_assets:
+                ad = self._asset_dict(a_row)
+                if ad["storage_key"]:
+                    still_key = conn.execute(
+                        "SELECT 1 FROM assets WHERE storage_key = ? LIMIT 1",
+                        (ad["storage_key"],),
+                    ).fetchone()
+                    if still_key:
+                        ad["storage_key"] = ""
+                        ad["remote_id"] = ""
+                if ad["thumb_relpath"]:
+                    still_thumb = conn.execute(
+                        "SELECT 1 FROM assets WHERE thumb_relpath = ? LIMIT 1",
+                        (ad["thumb_relpath"],),
+                    ).fetchone()
+                    if still_thumb:
+                        ad["thumb_relpath"] = ""
+                if ad["storage_key"] or ad["thumb_relpath"]:
+                    unshared.append(ad)
+
+            return {
+                "deleted": True,
+                "id": pid,
+                "deleted_jobs": len(job_rows),
+                "unshared_assets": unshared,
+                "deleted_manifests": deleted_manifests,
+            }
+
     # ── Assets & Durable Job Queue ────────────────────────────────────────────
     @staticmethod
     def _asset_dict(row: sqlite3.Row, extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -456,9 +698,12 @@ class GateDB:
         thumb_rel = row["thumb_relpath"] or ""
         mime_low = str(row["mime"] or "").lower()
         is_raster_img = mime_low.startswith("image/") and "svg" not in mime_low
+        keys = row.keys()
         d = {
             "id": aid,
             "asset_id": aid,
+            "project_id": str(row["project_id"] or "default") if "project_id" in keys else "default",
+            "encrypted": bool(row["encrypted"]) if "encrypted" in keys else False,
             "sha256": row["sha256"],
             "kind": row["kind"],
             "filename": row["filename"],
@@ -510,12 +755,21 @@ class GateDB:
 
     @staticmethod
     def _job_row_to_dict(row: sqlite3.Row, include_prompt: bool = True) -> dict[str, Any]:
-        try:
-            extra_data = json.loads(row["extra_data_json"] or "{}")
-        except ValueError:
-            extra_data = {}
+        keys = row.keys()
+        raw_extra = row["extra_data_json"] or "{}"
+        extra_encrypted = isinstance(raw_extra, str) and raw_extra.startswith("ckit_enc_v1:")
+        if extra_encrypted:
+            extra_data: dict[str, Any] = {}
+        else:
+            try:
+                extra_data = json.loads(raw_extra)
+            except ValueError:
+                extra_data = {}
+        raw_pjson = row["prompt_json"] or "{}"
+        prompt_encrypted = isinstance(raw_pjson, str) and raw_pjson.startswith("ckit_enc_v1:")
         d: dict[str, Any] = {
             "id": row["id"],
+            "project_id": str(row["project_id"] or "default") if "project_id" in keys else "default",
             "client_prompt_id": row["client_prompt_id"],
             "comfy_prompt_id": row["comfy_prompt_id"] or "",
             "profile_id": row["profile_id"],
@@ -524,8 +778,8 @@ class GateDB:
             "submitted_by": row["submitted_by"] or "",
             "accelerator": row["accelerator"] or "",
             "prompt_text": row["prompt_text"] or "",
-            "enhanced_prompt": (row["enhanced_prompt"] or "") if "enhanced_prompt" in row.keys() else "",
-            "warning_message": (row["warning_message"] or "") if "warning_message" in row.keys() else "",
+            "enhanced_prompt": (row["enhanced_prompt"] or "") if "enhanced_prompt" in keys else "",
+            "warning_message": (row["warning_message"] or "") if "warning_message" in keys else "",
             "seed": row["seed"],
             "error_message": row["error_message"] or "",
             "error_node": row["error_node"] or "",
@@ -538,12 +792,19 @@ class GateDB:
             "elapsed_s": row["elapsed_s"],
             "est_cu": row["est_cu"],
             "extra_data": extra_data,
+            "prompt_encrypted": prompt_encrypted,
         }
+        if extra_encrypted:
+            d["_raw_extra_data_json"] = raw_extra
         if include_prompt:
-            try:
-                d["prompt"] = json.loads(row["prompt_json"] or "{}")
-            except ValueError:
+            if prompt_encrypted:
                 d["prompt"] = {}
+                d["_raw_prompt_json"] = raw_pjson
+            else:
+                try:
+                    d["prompt"] = json.loads(raw_pjson)
+                except ValueError:
+                    d["prompt"] = {}
         return d
 
     def upsert_input_asset(
@@ -556,12 +817,19 @@ class GateDB:
         storage_key: str,
         remote_id: str = "",
         thumb_relpath: str = "",
+        *,
+        project_id: str = "default",
+        encrypted: bool = False,
     ) -> dict[str, Any]:
         now = time.time()
+        pid = (project_id or "").strip() or "default"
+        enc_int = 1 if encrypted else 0
         with self._get_conn() as conn:
             row = conn.execute(
-                "SELECT * FROM assets WHERE sha256 = ? AND kind = 'input' AND filename = ? LIMIT 1",
-                (sha256, filename),
+                """SELECT * FROM assets
+                   WHERE project_id = ? AND encrypted = ? AND sha256 = ? AND kind = 'input' AND filename = ?
+                   LIMIT 1""",
+                (pid, enc_int, sha256, filename),
             ).fetchone()
             if row:
                 new_remote = remote_id or row["remote_id"] or ""
@@ -579,66 +847,120 @@ class GateDB:
             aid = f"ast_{secrets.token_hex(8)}"
             conn.execute(
                 """INSERT INTO assets
-                   (id, sha256, kind, filename, mime, size_bytes, storage_backend, storage_key, remote_id, thumb_relpath, created_at)
-                   VALUES (?, ?, 'input', ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (aid, sha256, filename, mime, int(size_bytes), storage_backend, storage_key, remote_id or "", thumb_relpath or "", now),
+                   (id, project_id, encrypted, sha256, kind, filename, mime, size_bytes, storage_backend, storage_key, remote_id, thumb_relpath, created_at)
+                   VALUES (?, ?, ?, ?, 'input', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (aid, pid, enc_int, sha256, filename, mime, int(size_bytes), storage_backend, storage_key, remote_id or "", thumb_relpath or "", now),
             )
             inserted = conn.execute("SELECT * FROM assets WHERE id = ?", (aid,)).fetchone()
             return self._asset_dict(inserted)
 
-    def find_input_asset_by_filename_or_sha(self, filename: str = "", sha256: str = "") -> dict[str, Any] | None:
+    def find_input_asset_by_filename_or_sha(
+        self,
+        filename: str = "",
+        sha256: str = "",
+        *,
+        allowed_project_ids: set[str] | None = None,
+        prefer_project_id: str = "",
+    ) -> dict[str, Any] | None:
+        if allowed_project_ids is not None and not allowed_project_ids:
+            return None
+        proj_clause = ""
+        proj_args: tuple[Any, ...] = ()
+        if allowed_project_ids is not None:
+            ph = ",".join("?" for _ in allowed_project_ids)
+            proj_clause = f" AND project_id IN ({ph})"
+            proj_args = tuple(allowed_project_ids)
+        order_sql = (
+            "ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
+            if prefer_project_id
+            else "ORDER BY created_at DESC LIMIT 1"
+        )
+        order_args: tuple[Any, ...] = (prefer_project_id,) if prefer_project_id else ()
+
         with self._get_conn() as conn:
             if filename:
                 row = conn.execute(
-                    "SELECT * FROM assets WHERE kind = 'input' AND filename = ? ORDER BY created_at DESC LIMIT 1",
-                    (filename,),
+                    f"SELECT * FROM assets WHERE kind = 'input' AND filename = ?{proj_clause} {order_sql}",
+                    (filename, *proj_args, *order_args),
                 ).fetchone()
                 if not row and "/" in filename:
                     base = Path(filename).name
                     row = conn.execute(
-                        "SELECT * FROM assets WHERE kind = 'input' AND filename = ? ORDER BY created_at DESC LIMIT 1",
-                        (base,),
+                        f"SELECT * FROM assets WHERE kind = 'input' AND filename = ?{proj_clause} {order_sql}",
+                        (base, *proj_args, *order_args),
                     ).fetchone()
                 if row:
                     return self._asset_dict(row)
             if sha256:
                 row = conn.execute(
-                    "SELECT * FROM assets WHERE kind = 'input' AND sha256 = ? ORDER BY created_at DESC LIMIT 1",
-                    (sha256,),
+                    f"SELECT * FROM assets WHERE kind = 'input' AND sha256 = ?{proj_clause} {order_sql}",
+                    (sha256, *proj_args, *order_args),
                 ).fetchone()
                 if row:
                     return self._asset_dict(row)
             return None
 
-    def find_asset_by_sha_prefix(self, sha_prefix: str) -> dict[str, Any] | None:
+    def find_asset_by_sha_prefix(
+        self, sha_prefix: str, *, allowed_project_ids: set[str] | None = None
+    ) -> dict[str, Any] | None:
         pref = (sha_prefix or "").strip().lower()
         if len(pref) < 6:
             return None
+        if allowed_project_ids is not None and not allowed_project_ids:
+            return None
+        proj_clause = ""
+        proj_args: tuple[Any, ...] = ()
+        if allowed_project_ids is not None:
+            ph = ",".join("?" for _ in allowed_project_ids)
+            proj_clause = f" AND project_id IN ({ph})"
+            proj_args = tuple(allowed_project_ids)
         with self._get_conn() as conn:
             row = conn.execute(
-                "SELECT * FROM assets WHERE sha256 LIKE ? ORDER BY created_at DESC LIMIT 1",
-                (f"{pref}%",),
+                f"SELECT * FROM assets WHERE sha256 LIKE ?{proj_clause} ORDER BY created_at DESC LIMIT 1",
+                (f"{pref}%", *proj_args),
             ).fetchone()
             return self._asset_dict(row) if row else None
 
-    def list_library_assets(self, limit: int = 80) -> list[dict[str, Any]]:
-        """List recent unique image/video assets (inputs & outputs, deduplicated by sha256)."""
+    def list_library_assets(
+        self,
+        limit: int = 80,
+        *,
+        project_id: str | None = None,
+        allowed_project_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List recent unique image/video assets scoped to unlocked/allowed projects."""
+        if allowed_project_ids is not None and not allowed_project_ids:
+            return []
         cap = max(1, min(200, int(limit)))
+        clauses = ["(mime LIKE 'image/%' OR mime LIKE 'video/%')"]
+        args: list[Any] = []
+        if project_id:
+            if allowed_project_ids is not None and project_id not in allowed_project_ids:
+                return []
+            clauses.append("project_id = ?")
+            args.append(project_id)
+        elif allowed_project_ids is not None:
+            ph = ",".join("?" for _ in allowed_project_ids)
+            clauses.append(f"project_id IN ({ph})")
+            args.extend(allowed_project_ids)
+
+        where = " AND ".join(clauses)
         with self._get_conn() as conn:
             rows = conn.execute(
-                """SELECT * FROM assets
-                   WHERE mime LIKE 'image/%' OR mime LIKE 'video/%'
+                f"""SELECT * FROM assets
+                   WHERE {where}
                    ORDER BY created_at DESC
                    LIMIT ?""",
-                (cap * 3,),
+                (*args, cap * 3),
             ).fetchall()
         seen_sha: set[str] = set()
         items: list[dict[str, Any]] = []
         for r in rows:
             sha = str(r["sha256"] or "")
-            if sha in seen_sha:
+            dedup_key = f"{r['project_id']}:{sha}"
+            if dedup_key in seen_sha:
                 continue
-            seen_sha.add(sha)
+            seen_sha.add(dedup_key)
             items.append(self._asset_dict(r))
             if len(items) >= cap:
                 break
@@ -654,15 +976,20 @@ class GateDB:
         storage_key: str,
         remote_id: str = "",
         thumb_relpath: str = "",
+        *,
+        project_id: str = "default",
+        encrypted: bool = False,
     ) -> dict[str, Any]:
         aid = f"ast_{secrets.token_hex(8)}"
+        pid = (project_id or "").strip() or "default"
+        enc_int = 1 if encrypted else 0
         now = time.time()
         with self._get_conn() as conn:
             conn.execute(
                 """INSERT INTO assets
-                   (id, sha256, kind, filename, mime, size_bytes, storage_backend, storage_key, remote_id, thumb_relpath, created_at)
-                   VALUES (?, ?, 'output', ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (aid, sha256, filename, mime, int(size_bytes), storage_backend, storage_key, remote_id or "", thumb_relpath or "", now),
+                   (id, project_id, encrypted, sha256, kind, filename, mime, size_bytes, storage_backend, storage_key, remote_id, thumb_relpath, created_at)
+                   VALUES (?, ?, ?, ?, 'output', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (aid, pid, enc_int, sha256, filename, mime, int(size_bytes), storage_backend, storage_key, remote_id or "", thumb_relpath or "", now),
             )
             row = conn.execute("SELECT * FROM assets WHERE id = ?", (aid,)).fetchone()
             return self._asset_dict(row)
@@ -678,12 +1005,235 @@ class GateDB:
         with self._get_conn() as conn:
             conn.execute("UPDATE assets SET thumb_relpath = ? WHERE id = ?", (thumb_relpath, asset_id))
 
+    def update_asset_storage(
+        self,
+        asset_id: str,
+        *,
+        project_id: str,
+        encrypted: bool,
+        storage_backend: str,
+        storage_key: str,
+        remote_id: str = "",
+        thumb_relpath: str = "",
+    ) -> None:
+        with self._get_conn() as conn:
+            conn.execute(
+                """UPDATE assets
+                   SET project_id = ?, encrypted = ?, storage_backend = ?, storage_key = ?,
+                       remote_id = ?, thumb_relpath = ?
+                   WHERE id = ?""",
+                (
+                    project_id,
+                    1 if encrypted else 0,
+                    storage_backend,
+                    storage_key,
+                    remote_id or "",
+                    thumb_relpath or "",
+                    asset_id,
+                ),
+            )
+
+    def find_asset_projects_by_filename(self, filename: str) -> set[str]:
+        clean = (filename or "").strip()
+        if not clean:
+            return set()
+        base = Path(clean).name
+        cand_names = {clean, base}
+        # Also match `ref_{sha10}_{orig}` staged names back to original filename or sha prefix
+        m = re.match(r"^ref_([0-9a-fA-F]{10})_(.+)$", base)
+        sha_prefix = ""
+        if m:
+            sha_prefix = m.group(1).lower()
+            cand_names.add(m.group(2))
+        ph = ",".join("?" for _ in cand_names)
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                f"SELECT DISTINCT project_id FROM assets WHERE filename IN ({ph})",
+                tuple(cand_names),
+            ).fetchall()
+            pids = {str(r["project_id"] or "default") for r in rows}
+            if sha_prefix:
+                s_rows = conn.execute(
+                    "SELECT DISTINCT project_id FROM assets WHERE LOWER(sha256) LIKE ?",
+                    (f"{sha_prefix}%",),
+                ).fetchall()
+                pids.update(str(r["project_id"] or "default") for r in s_rows)
+            return pids
+
+    def count_asset_references(self, asset_id: str, *, exclude_job_ids: set[str] | None = None) -> int:
+        with self._get_conn() as conn:
+            if exclude_job_ids:
+                ph = ",".join("?" for _ in exclude_job_ids)
+                row = conn.execute(
+                    f"SELECT COUNT(DISTINCT job_id) AS cnt FROM job_assets WHERE asset_id = ? AND job_id NOT IN ({ph})",
+                    (asset_id, *exclude_job_ids),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(DISTINCT job_id) AS cnt FROM job_assets WHERE asset_id = ?",
+                    (asset_id,),
+                ).fetchone()
+            return int(row["cnt"] or 0) if row else 0
+
+    def has_asset_storage_key(self, storage_key: str) -> bool:
+        if not storage_key:
+            return False
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM assets WHERE storage_key = ? LIMIT 1",
+                (storage_key,),
+            ).fetchone()
+            return row is not None
+
+    def has_asset_thumb_relpath(self, thumb_relpath: str) -> bool:
+        if not thumb_relpath:
+            return False
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM assets WHERE thumb_relpath = ? LIMIT 1",
+                (thumb_relpath,),
+            ).fetchone()
+            return row is not None
+
+    def commit_jobs_move_transaction(
+        self,
+        *,
+        dest_pid: str,
+        dest_is_vault: bool,
+        job_migrations: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Atomically commit all asset storage updates/clones and job project/prompt updates in one SQLite transaction."""
+        old_files_to_delete: list[dict[str, Any]] = []
+        migrated_asset_ids: set[str] = set()
+        enc_int = 1 if dest_is_vault else 0
+        now = time.time()
+        with self._get_conn() as conn:
+            for mig in job_migrations:
+                job = mig["job"]
+                for au in mig["asset_updates"]:
+                    old_a = au["old_asset"]
+                    nb = au["new_blob"]
+                    akind = str(au.get("kind") or old_a.get("kind") or "output")
+                    if au["shared_outside"]:
+                        aid = f"ast_{secrets.token_hex(8)}"
+                        conn.execute(
+                            """INSERT INTO assets
+                               (id, project_id, encrypted, sha256, kind, filename, mime, size_bytes, storage_backend, storage_key, remote_id, thumb_relpath, created_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                aid,
+                                dest_pid,
+                                enc_int,
+                                au["plain_sha"],
+                                akind,
+                                au["orig_fn"],
+                                au["orig_mime"],
+                                int(au["plain_size"]),
+                                nb.storage_backend,
+                                nb.storage_key,
+                                nb.remote_id or "",
+                                au["new_thumb"] or "",
+                                now,
+                            ),
+                        )
+                        conn.execute(
+                            "UPDATE job_assets SET asset_id = ? WHERE job_id = ? AND asset_id = ?",
+                            (aid, job["id"], old_a["id"]),
+                        )
+                    elif old_a["id"] not in migrated_asset_ids:
+                        migrated_asset_ids.add(old_a["id"])
+                        old_skey = str(old_a.get("storage_key") or "")
+                        old_trel = str(old_a.get("thumb_relpath") or "")
+                        del_skey = ""
+                        del_rid = ""
+                        del_trel = ""
+                        if old_skey and old_skey != nb.storage_key:
+                            shared_key = conn.execute(
+                                "SELECT 1 FROM assets WHERE storage_key = ? AND id != ? LIMIT 1",
+                                (old_skey, old_a["id"]),
+                            ).fetchone()
+                            if not shared_key:
+                                del_skey = old_skey
+                                del_rid = str(old_a.get("remote_id") or "")
+                        if old_trel and old_trel != (au["new_thumb"] or ""):
+                            shared_thumb = conn.execute(
+                                "SELECT 1 FROM assets WHERE thumb_relpath = ? AND id != ? LIMIT 1",
+                                (old_trel, old_a["id"]),
+                            ).fetchone()
+                            if not shared_thumb:
+                                del_trel = old_trel
+                        if del_skey or del_trel:
+                            old_files_to_delete.append({
+                                "storage_key": del_skey,
+                                "remote_id": del_rid,
+                                "thumb_relpath": del_trel,
+                            })
+                        conn.execute(
+                            """UPDATE assets
+                               SET project_id = ?, encrypted = ?, storage_backend = ?, storage_key = ?,
+                                   remote_id = ?, thumb_relpath = ?
+                               WHERE id = ?""",
+                            (
+                                dest_pid,
+                                enc_int,
+                                nb.storage_backend,
+                                nb.storage_key,
+                                nb.remote_id or "",
+                                au["new_thumb"] or "",
+                                old_a["id"],
+                            ),
+                        )
+
+                p_raw = mig["new_pjson"]
+                p_str = json.dumps(p_raw) if not isinstance(p_raw, str) else p_raw
+                e_raw = mig.get("new_extra", job.get("extra_data") or {})
+                e_str = json.dumps(e_raw) if not isinstance(e_raw, str) else e_raw
+                conn.execute(
+                    """UPDATE jobs
+                       SET project_id = ?, prompt_json = ?, extra_data_json = ?, prompt_text = ?, enhanced_prompt = ?
+                       WHERE id = ?""",
+                    (dest_pid, p_str, e_str, mig["new_pt"], mig["new_enh"], job["id"]),
+                )
+        return old_files_to_delete
+
+    def update_job_project_and_prompts(
+        self,
+        job_id: str,
+        *,
+        project_id: str,
+        prompt_json: str | dict,
+        prompt_text: str,
+        enhanced_prompt: str,
+        extra_data_json: str | dict | None = None,
+    ) -> dict[str, Any] | None:
+        p_str = json.dumps(prompt_json) if not isinstance(prompt_json, str) else prompt_json
+        with self._get_conn() as conn:
+            if extra_data_json is not None:
+                e_str = json.dumps(extra_data_json) if not isinstance(extra_data_json, str) else extra_data_json
+                cur = conn.execute(
+                    """UPDATE jobs
+                       SET project_id = ?, prompt_json = ?, extra_data_json = ?, prompt_text = ?, enhanced_prompt = ?
+                       WHERE id = ?""",
+                    (project_id, p_str, e_str, prompt_text, enhanced_prompt, job_id),
+                )
+            else:
+                cur = conn.execute(
+                    """UPDATE jobs
+                       SET project_id = ?, prompt_json = ?, prompt_text = ?, enhanced_prompt = ?
+                       WHERE id = ?""",
+                    (project_id, p_str, prompt_text, enhanced_prompt, job_id),
+                )
+            if cur.rowcount == 0:
+                return None
+        return self.get_job(job_id, include_prompt=True)
+
     def create_job(
         self,
         client_prompt_id: str,
         profile_id: str,
         prompt_json: dict | str,
         *,
+        project_id: str = "default",
         job_id: str = "",
         workflow_id: str = "",
         status: str = "queued",
@@ -699,16 +1249,17 @@ class GateDB:
         created_at: float | None = None,
     ) -> dict[str, Any]:
         jid = job_id or f"job_{secrets.token_hex(8)}"
+        pid = (project_id or "").strip() or "default"
         now = created_at if created_at is not None else time.time()
         p_str = json.dumps(prompt_json) if not isinstance(prompt_json, str) else prompt_json
         e_str = json.dumps(extra_data_json) if not isinstance(extra_data_json, str) else extra_data_json
         with self._get_conn() as conn:
             conn.execute(
                 """INSERT INTO jobs
-                   (id, client_prompt_id, comfy_prompt_id, profile_id, workflow_id, status, submitted_by,
+                   (id, project_id, client_prompt_id, comfy_prompt_id, profile_id, workflow_id, status, submitted_by,
                     accelerator, prompt_json, extra_data_json, prompt_text, enhanced_prompt, warning_message, seed, retries, max_retries, pinned, created_at)
-                   VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
-                (jid, client_prompt_id, profile_id, workflow_id, status, submitted_by,
+                   VALUES (?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
+                (jid, pid, client_prompt_id, profile_id, workflow_id, status, submitted_by,
                  accelerator, p_str, e_str, prompt_text, enhanced_prompt, warning_message, seed, int(max_retries), 1 if pinned else 0, now),
             )
         job = self.get_job(jid, include_prompt=True)
@@ -757,9 +1308,21 @@ class GateDB:
         status: str | None = None,
         q: str | None = None,
         pinned: bool | None = None,
+        project_id: str | None = None,
+        allowed_project_ids: set[str] | None = None,
     ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         args: list[Any] = []
+        if allowed_project_ids is not None:
+            if not allowed_project_ids:
+                clauses.append("1 = 0")
+            else:
+                ph = ",".join("?" for _ in allowed_project_ids)
+                clauses.append(f"project_id IN ({ph})")
+                args.extend(allowed_project_ids)
+        if project_id and project_id.lower() != "all":
+            clauses.append("project_id = ?")
+            args.append(project_id)
         if profile and profile.lower() != "all":
             clauses.append("profile_id = ?")
             args.append(profile)
@@ -778,8 +1341,12 @@ class GateDB:
             clauses.append("pinned = 0")
         if q and q.strip():
             like = f"%{q.strip().lower()}%"
-            clauses.append("(LOWER(prompt_text) LIKE ? OR LOWER(enhanced_prompt) LIKE ? OR LOWER(id) LIKE ? OR LOWER(profile_id) LIKE ? OR LOWER(error_message) LIKE ?)")
-            args.extend([like, like, like, like, like])
+            clauses.append(
+                "(LOWER(prompt_text) LIKE ? OR LOWER(enhanced_prompt) LIKE ? OR LOWER(id) LIKE ? "
+                "OR LOWER(profile_id) LIKE ? OR LOWER(error_message) LIKE ? "
+                "OR CAST(COALESCE(seed, '') AS TEXT) LIKE ?)"
+            )
+            args.extend([like, like, like, like, like, like])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, args
 
@@ -792,8 +1359,18 @@ class GateDB:
         limit: int = 50,
         offset: int = 0,
         include_prompt: bool = False,
+        *,
+        project_id: str | None = None,
+        allowed_project_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        where, args = self._build_job_filters(profile=profile, status=status, q=q, pinned=pinned)
+        where, args = self._build_job_filters(
+            profile=profile,
+            status=status,
+            q=q,
+            pinned=pinned,
+            project_id=project_id,
+            allowed_project_ids=allowed_project_ids,
+        )
         lim = max(1, min(200, int(limit)))
         off = max(0, int(offset))
         with self._get_conn() as conn:
@@ -811,8 +1388,18 @@ class GateDB:
         status: str | None = None,
         q: str | None = None,
         pinned: bool | None = None,
+        *,
+        project_id: str | None = None,
+        allowed_project_ids: set[str] | None = None,
     ) -> int:
-        where, args = self._build_job_filters(profile=profile, status=status, q=q, pinned=pinned)
+        where, args = self._build_job_filters(
+            profile=profile,
+            status=status,
+            q=q,
+            pinned=pinned,
+            project_id=project_id,
+            allowed_project_ids=allowed_project_ids,
+        )
         with self._get_conn() as conn:
             row = conn.execute(f"SELECT COUNT(*) AS cnt FROM jobs {where}", tuple(args)).fetchone()
             return int(row["cnt"]) if row else 0
@@ -883,9 +1470,12 @@ class GateDB:
         with self._get_conn() as conn:
             rows = conn.execute("SELECT id, prompt_text, prompt_json, extra_data_json FROM jobs").fetchall()
             for r in rows:
+                raw_p = r["prompt_json"] or ""
+                if isinstance(raw_p, str) and raw_p.startswith("ckit_enc_v1:"):
+                    continue
                 old_txt = (r["prompt_text"] or "").strip()
                 try:
-                    p_dict = json.loads(r["prompt_json"] or "{}")
+                    p_dict = json.loads(raw_p or "{}")
                 except ValueError:
                     continue
                 if not isinstance(p_dict, dict) or not p_dict:
@@ -912,22 +1502,34 @@ class GateDB:
             )
             return cur.rowcount
 
-    def next_dispatchable_job(self, profile_id: str, include_interrupted_retry: bool = True) -> dict[str, Any] | None:
+    def next_dispatchable_job(
+        self,
+        profile_id: str,
+        include_interrupted_retry: bool = True,
+        *,
+        exclude_project_ids: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        excl_clause = ""
+        excl_args: tuple[Any, ...] = ()
+        if exclude_project_ids:
+            ph = ",".join("?" for _ in exclude_project_ids)
+            excl_clause = f" AND project_id NOT IN ({ph})"
+            excl_args = tuple(exclude_project_ids)
         with self._get_conn() as conn:
             if include_interrupted_retry:
                 row = conn.execute(
-                    """SELECT * FROM jobs
-                       WHERE profile_id = ?
+                    f"""SELECT * FROM jobs
+                       WHERE profile_id = ?{excl_clause}
                          AND (status = 'queued' OR (status = 'interrupted' AND retries < max_retries))
                        ORDER BY created_at ASC LIMIT 1""",
-                    (profile_id,),
+                    (profile_id, *excl_args),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    """SELECT * FROM jobs
-                       WHERE profile_id = ? AND status = 'queued'
+                    f"""SELECT * FROM jobs
+                       WHERE profile_id = ?{excl_clause} AND status = 'queued'
                        ORDER BY created_at ASC LIMIT 1""",
-                    (profile_id,),
+                    (profile_id, *excl_args),
                 ).fetchone()
             if not row:
                 return None
@@ -935,17 +1537,36 @@ class GateDB:
             self._attach_job_assets(conn, [job])
             return job
 
-    def count_jobs_by_status(self, profile_id: str | None = None) -> dict[str, int]:
+    def count_jobs_by_status(
+        self,
+        profile_id: str | None = None,
+        *,
+        project_id: str | None = None,
+        allowed_project_ids: set[str] | None = None,
+    ) -> dict[str, int]:
         counts = {s: 0 for s in ALL_JOB_STATUSES}
         total = 0
+        clauses: list[str] = []
+        args: list[Any] = []
+        if allowed_project_ids is not None:
+            if not allowed_project_ids:
+                counts["total"] = 0
+                return counts
+            ph = ",".join("?" for _ in allowed_project_ids)
+            clauses.append(f"project_id IN ({ph})")
+            args.extend(allowed_project_ids)
+        if project_id and project_id.lower() != "all":
+            clauses.append("project_id = ?")
+            args.append(project_id)
+        if profile_id and profile_id.lower() != "all":
+            clauses.append("profile_id = ?")
+            args.append(profile_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._get_conn() as conn:
-            if profile_id and profile_id.lower() != "all":
-                rows = conn.execute(
-                    "SELECT status, COUNT(*) AS cnt FROM jobs WHERE profile_id = ? GROUP BY status",
-                    (profile_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT status, COUNT(*) AS cnt FROM jobs GROUP BY status").fetchall()
+            rows = conn.execute(
+                f"SELECT status, COUNT(*) AS cnt FROM jobs {where} GROUP BY status",
+                tuple(args),
+            ).fetchall()
             for r in rows:
                 st = r["status"]
                 cnt = int(r["cnt"])
@@ -954,10 +1575,27 @@ class GateDB:
         counts["total"] = total
         return counts
 
-    def profile_archive_stats(self) -> list[dict[str, Any]]:
+    def profile_archive_stats(
+        self,
+        *,
+        project_id: str | None = None,
+        allowed_project_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        args: list[Any] = []
+        if allowed_project_ids is not None:
+            if not allowed_project_ids:
+                return []
+            ph = ",".join("?" for _ in allowed_project_ids)
+            clauses.append(f"j.project_id IN ({ph})")
+            args.extend(allowed_project_ids)
+        if project_id and project_id.lower() != "all":
+            clauses.append("j.project_id = ?")
+            args.append(project_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._get_conn() as conn:
             rows = conn.execute(
-                """SELECT
+                f"""SELECT
                        j.profile_id AS profile_id,
                        COUNT(DISTINCT j.id) AS total_jobs,
                        SUM(CASE WHEN j.status = 'completed' THEN 1 ELSE 0 END) AS completed,
@@ -968,15 +1606,19 @@ class GateDB:
                        SUM(CASE WHEN j.pinned = 1 THEN 1 ELSE 0 END) AS pinned,
                        MAX(j.created_at) AS latest_at
                    FROM jobs j
+                   {where}
                    GROUP BY j.profile_id
-                   ORDER BY latest_at DESC"""
+                   ORDER BY latest_at DESC""",
+                tuple(args),
             ).fetchall()
             out_rows = conn.execute(
-                """SELECT j.profile_id AS profile_id, COUNT(a.id) AS output_count, COALESCE(SUM(a.size_bytes), 0) AS output_bytes
+                f"""SELECT j.profile_id AS profile_id, COUNT(a.id) AS output_count, COALESCE(SUM(a.size_bytes), 0) AS output_bytes
                    FROM jobs j
                    JOIN job_assets ja ON ja.job_id = j.id AND ja.role = 'output'
                    JOIN assets a ON a.id = ja.asset_id
-                   GROUP BY j.profile_id"""
+                   {where}
+                   GROUP BY j.profile_id""",
+                tuple(args),
             ).fetchall()
             out_map = {r["profile_id"]: (int(r["output_count"]), int(r["output_bytes"])) for r in out_rows}
             result: list[dict[str, Any]] = []
@@ -1009,9 +1651,18 @@ class GateDB:
 
     def delete_job(self, job_id: str, delete_unshared_outputs: bool = False) -> dict[str, Any] | None:
         with self._get_conn() as conn:
-            exists = conn.execute("SELECT id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            exists = conn.execute(
+                "SELECT id, project_id, profile_id, created_at, started_at FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
             if not exists:
                 return None
+            job_meta = {
+                "job_id": str(exists["id"]),
+                "project_id": str(exists["project_id"] or "default"),
+                "profile_id": str(exists["profile_id"]),
+                "ts": float(exists["started_at"] or exists["created_at"] or time.time()),
+            }
             unshared: list[dict[str, Any]] = []
             if delete_unshared_outputs:
                 linked = conn.execute(
@@ -1027,12 +1678,29 @@ class GateDB:
                         (a["id"],),
                     ).fetchone()
                     if not ref:
-                        unshared.append(self._asset_dict(a))
                         conn.execute("DELETE FROM assets WHERE id = ?", (a["id"],))
+                        ad = self._asset_dict(a)
+                        if ad["storage_key"]:
+                            still_k = conn.execute(
+                                "SELECT 1 FROM assets WHERE storage_key = ? LIMIT 1",
+                                (ad["storage_key"],),
+                            ).fetchone()
+                            if still_k:
+                                ad["storage_key"] = ""
+                                ad["remote_id"] = ""
+                        if ad["thumb_relpath"]:
+                            still_t = conn.execute(
+                                "SELECT 1 FROM assets WHERE thumb_relpath = ? LIMIT 1",
+                                (ad["thumb_relpath"],),
+                            ).fetchone()
+                            if still_t:
+                                ad["thumb_relpath"] = ""
+                        if ad["storage_key"] or ad["thumb_relpath"]:
+                            unshared.append(ad)
             else:
                 conn.execute("DELETE FROM job_assets WHERE job_id = ?", (job_id,))
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
-            return {"deleted": True, "id": job_id, "unshared_assets": unshared}
+            return {"deleted": True, "id": job_id, "unshared_assets": unshared, "job_meta": job_meta}
 
     def list_pinned_storage_keys(self) -> set[str]:
         with self._get_conn() as conn:

@@ -1,0 +1,723 @@
+"""Integration & unit tests for multi-project asset vaults, streaming AES-256-GCM encryption,
+session-isolated unlock, 60-min idle expiry, mid-generation lock with RAM DEK zero-wipe,
+and atomic cross-project moves with failure rollback.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import sqlite3
+import uuid
+from pathlib import Path
+
+import aiohttp
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
+
+from gate.app import DB_KEY, JOBS, SESSION, STORE, VAULT, build_app
+from gate.config import Settings
+from gate.profiles import load_profile
+from gate.state import State
+from tests.fakes import FakeColab
+from tests.test_durable_queue import FakeComfyBackend, _sample_prompt, _wait_for
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _make_real_png(width: int = 32, height: int = 24, color: tuple[int, int, int] = (40, 160, 220)) -> bytes:
+    buf = io.BytesIO()
+    img = Image.new("RGB", (width, height), color=color)
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+REAL_PNG = _make_real_png()
+
+
+def _build_ready_gate(tmp_path: Path, backend_url: str, **env_overrides: str):
+    state_dir = tmp_path / "state"
+    env = {
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(state_dir),
+        "ARCHIVE_DIR": str(tmp_path / "archive"),
+        "THUMBS_DIR": str(tmp_path / "thumbs"),
+        "DEFAULT_PROFILE": "tiny",
+        "COLAB_TUNNEL_HOST": backend_url,
+        "DB_BACKUP_DEBOUNCE_S": "0.05",
+        "QUEUE_MAX_RETRIES": "1",
+        "AGENT_TOKEN_FILE": "",
+        **env_overrides,
+    }
+    settings = Settings.from_env(env)
+    profiles = {
+        "tiny": load_profile(ROOT / "tests/fixtures/profiles/tiny"),
+    }
+    app = build_app(settings, FakeColab(new_delay=0.01), profiles, run_background=False, run_dispatcher=True)
+    app[JOBS].poll_interval_s = 0.03
+    return app
+
+
+async def _force_ready(app, backend_url: str, profile: str = "tiny") -> None:
+    sess = app[SESSION]
+    if sess.machine.state != State.READY:
+        await sess.wake(profile, by="dev@localhost")
+        await _wait_for(lambda: sess.machine.state == State.READY)
+
+
+@pytest.mark.asyncio
+async def test_project_crud_and_default_system_invariants(tmp_path: Path) -> None:
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        async with TestClient(TestServer(app)) as client:
+            # 1. Default project is seeded as open & undeletable
+            r = await client.get("/_gate/projects")
+            assert r.status == 200
+            data = await r.json()
+            assert data["active_project_id"] == "default"
+            projs = data["projects"]
+            assert len(projs) == 1
+            assert projs[0]["id"] == "default"
+            assert projs[0]["name"] == "默认项目"
+            assert projs[0]["mode"] == "open"
+            assert projs[0]["is_system"] is True
+            assert projs[0]["unlocked"] is True
+
+            del_def = await client.delete("/_gate/projects/default")
+            assert del_def.status == 400
+            assert (await del_def.json())["error"] == "system_project"
+
+            # 2. Validation on passcode / vault secret lengths (4+ for passcode, 6+ for vault)
+            short_pc = await client.post("/_gate/projects", json={"name": "PC1", "mode": "passcode", "secret": "123"})
+            assert short_pc.status == 400
+
+            min_pc = await client.post("/_gate/projects", json={"name": "PC4", "mode": "passcode", "secret": "1234", "set_active": False})
+            assert min_pc.status == 201
+
+            short_vt = await client.post("/_gate/projects", json={"name": "VT1", "mode": "vault", "secret": "12345"})
+            assert short_vt.status == 400
+
+            # 3. Create open, passcode, and vault projects; duplicate name rejected
+            c_open = await client.post("/_gate/projects", json={"name": "电商主图", "mode": "open"})
+            assert c_open.status == 201
+            p_open = (await c_open.json())["project"]
+            assert p_open["mode"] == "open"
+            assert p_open["unlocked"] is True
+
+            dup = await client.post("/_gate/projects", json={"name": "电商主图", "mode": "open"})
+            assert dup.status == 400
+
+            c_pc = await client.post(
+                "/_gate/projects",
+                json={"name": "客户选片", "mode": "passcode", "secret": "pass8888"},
+            )
+            assert c_pc.status == 201
+            p_pc = (await c_pc.json())["project"]
+            assert p_pc["mode"] == "passcode"
+            assert p_pc["unlocked"] is True
+
+            c_vt = await client.post(
+                "/_gate/projects",
+                json={"name": "私密离线库", "mode": "vault", "secret": "vault-key-999"},
+            )
+            assert c_vt.status == 201
+            p_vt = (await c_vt.json())["project"]
+            assert p_vt["mode"] == "vault"
+            assert p_vt["unlocked"] is True
+
+
+@pytest.mark.asyncio
+async def test_vault_zero_plaintext_at_rest_vs_passcode_plaintext_files(tmp_path: Path) -> None:
+    secret_prompt = "SECRET_VAULT_UNICORN_9942_DO_NOT_STORE_PLAINTEXT"
+    vault_key = "offline-master-key-2026"
+    passcode_key = "entry-4321"
+
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        async with TestClient(TestServer(app)) as client:
+            await _force_ready(app, backend.base_url)
+
+            # Create and activate offline vault project
+            res_vt = await client.post(
+                "/_gate/projects",
+                json={"name": "离线高密项目", "mode": "vault", "secret": vault_key, "set_active": True},
+            )
+            assert res_vt.status == 201
+            vt_id = (await res_vt.json())["project"]["id"]
+
+            # Upload reference input image into active vault project
+            form = aiohttp.FormData()
+            form.add_field("image", REAL_PNG, filename="ref_face.png", content_type="image/png")
+            form.add_field("overwrite", "true")
+            up_r = await client.post("/upload/image", data=form)
+            assert up_r.status == 200
+            up_name = (await up_r.json())["name"]
+
+            # Submit prompt referencing input image AND carrying extra_data workflow graph
+            extra_secret = "EXTRA_WORKFLOW_GRAPH_SECRET_7711"
+            pr = await client.post(
+                "/prompt",
+                json={
+                    "prompt": _sample_prompt(text=secret_prompt, image_name=up_name),
+                    "extra_data": {"extra_pnginfo": {"workflow": {"notes": extra_secret}}},
+                },
+            )
+            assert pr.status == 200
+            job_id = (await pr.json())["job_id"]
+
+            await _wait_for(lambda: (app[DB_KEY].get_job(job_id) or {}).get("status") == "completed")
+
+            # 1. Inspect raw SQLite database bytes & columns: ZERO plaintext prompt/workflow, ZERO plaintext key
+            db_path = tmp_path / "state" / "gate.db"
+            with sqlite3.connect(db_path) as conn:
+                row = conn.execute(
+                    "SELECT project_id, prompt_json, prompt_text, enhanced_prompt, extra_data_json FROM jobs WHERE id = ?",
+                    (job_id,),
+                ).fetchone()
+                assert row is not None
+                assert row[0] == vt_id
+                assert row[1].startswith("ckit_enc_v1:")
+                assert row[2].startswith("ckit_enc_v1:")
+                assert row[4].startswith("ckit_enc_v1:")
+                assert secret_prompt not in row[1]
+                assert secret_prompt not in row[2]
+                assert extra_secret not in row[4]
+
+                proj_row = conn.execute(
+                    "SELECT password_hash, vault_envelope FROM projects WHERE id = ?",
+                    (vt_id,),
+                ).fetchone()
+                assert proj_row is not None
+                assert proj_row[0] == ""
+                assert vault_key not in proj_row[1]
+
+            for db_file in (tmp_path / "state").glob("gate.db*"):
+                raw_db_bytes = db_file.read_bytes()
+                assert secret_prompt.encode("utf-8") not in raw_db_bytes
+                assert extra_secret.encode("utf-8") not in raw_db_bytes
+                assert vault_key.encode("utf-8") not in raw_db_bytes
+
+            # 2. Inspect ALL media/manifest files on disk under archive/ and thumbs/: every file is CKITENC1 ciphertext
+            # (archive/db/* holds the SQLite backup snapshot & metadata; verify it also contains zero plaintext prompt/key!)
+            db_backup_dir = tmp_path / "archive" / "db"
+            all_disk_files = [
+                p for p in list((tmp_path / "archive").rglob("*")) + list((tmp_path / "thumbs").rglob("*"))
+                if p.is_file()
+            ]
+            media_disk_files = [p for p in all_disk_files if db_backup_dir not in p.parents]
+            assert len(media_disk_files) >= 4  # encrypted input + encrypted output + encrypted job.json + encrypted thumb
+            for fpath in all_disk_files:
+                data = fpath.read_bytes()
+                assert secret_prompt.encode("utf-8") not in data
+                assert vault_key.encode("utf-8") not in data
+                if db_backup_dir in fpath.parents:
+                    continue
+                if fpath.name == "job.json":
+                    import json as _json
+                    mj = _json.loads(data.decode("utf-8"))
+                    assert mj.get("encrypted") is True
+                    assert str(mj.get("ciphertext", "")).startswith("ckit_enc_v1:")
+                    assert "prompt_text" not in mj
+                    assert "outputs" not in mj
+                    continue
+                assert fpath.name.endswith((".enc", ".ckitenc")), f"Expected .enc/.ckitenc suffix for {fpath}"
+                assert data.startswith(b"CKITENC1"), f"Expected CKITENC1 magic header in {fpath}"
+                assert b"\x89PNG" not in data
+                assert b"WEBP" not in data
+
+            # 3. Unlocked session reads decrypted prompt, PNG output, and WebP thumbnail from RAM
+            jobs_r = await client.get(f"/_gate/jobs?project_id={vt_id}")
+            assert jobs_r.status == 200
+            jobs_list = (await jobs_r.json())["jobs"]
+            assert len(jobs_list) == 1
+            assert jobs_list[0]["prompt_text"] == secret_prompt
+            out_asset = jobs_list[0]["outputs"][0]
+
+            asset_r = await client.get(f"/_gate/archive/assets/{out_asset['id']}")
+            assert asset_r.status == 200
+            assert "no-store" in asset_r.headers.get("Cache-Control", "")
+            assert await asset_r.read() == REAL_PNG
+
+            thumb_r = await client.get(f"/_gate/archive/thumbs/{out_asset['id']}")
+            assert thumb_r.status == 200
+            assert "no-store" in thumb_r.headers.get("Cache-Control", "")
+            thumb_bytes = await thumb_r.read()
+            assert thumb_bytes[:4] == b"RIFF" and thumb_bytes[8:12] == b"WEBP"
+
+            # 4. Compare with regular `passcode` project: files on disk stay unencrypted plaintext PNG/WebP
+            res_pc = await client.post(
+                "/_gate/projects",
+                json={"name": "常规密码项目", "mode": "passcode", "secret": passcode_key, "set_active": True},
+            )
+            assert res_pc.status == 201
+            pc_id = (await res_pc.json())["project"]["id"]
+
+            pr_pc = await client.post("/prompt", json={"prompt": _sample_prompt(text="passcode plain cat")})
+            assert pr_pc.status == 200
+            pc_job_id = (await pr_pc.json())["job_id"]
+            await _wait_for(lambda: (app[DB_KEY].get_job(pc_job_id) or {}).get("status") == "completed")
+
+            pc_files = [p for p in (tmp_path / "archive" / "archive" / f"{pc_id}__tiny").rglob("*.png") if p.is_file()]
+            assert len(pc_files) == 1
+            assert pc_files[0].read_bytes() == REAL_PNG
+
+
+@pytest.mark.asyncio
+async def test_multichunk_range_streaming_and_tamper_detection(tmp_path: Path) -> None:
+    # 2.35 MiB deterministic payload spanning 3 x 1 MiB encryption chunks
+    large_payload = REAL_PNG + bytes((i * 31 + 7) % 251 for i in range(2_450_000))
+
+    async with FakeComfyBackend(output_bytes=large_payload) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        async with TestClient(TestServer(app)) as client:
+            await _force_ready(app, backend.base_url)
+
+            res_vt = await client.post(
+                "/_gate/projects",
+                json={"name": "大视频离线库", "mode": "vault", "secret": "stream-secret-88", "set_active": True},
+            )
+            vt_id = (await res_vt.json())["project"]["id"]
+
+            pr = await client.post("/prompt", json={"prompt": _sample_prompt(text="large video test")})
+            job_id = (await pr.json())["prompt_id"]
+            await _wait_for(lambda: (app[DB_KEY].get_job(job_id) or {}).get("status") == "completed")
+
+            j_detail = await (await client.get(f"/_gate/jobs/{job_id}")).json()
+            aid = j_detail["outputs"][0]["id"]
+
+            # Full GET
+            r_full = await client.get(f"/_gate/archive/assets/{aid}")
+            assert r_full.status == 200
+            assert await r_full.read() == large_payload
+
+            # Prefix Range
+            r_head = await client.get(f"/_gate/archive/assets/{aid}", headers={"Range": "bytes=0-1023"})
+            assert r_head.status == 206
+            assert await r_head.read() == large_payload[:1024]
+
+            # Cross-chunk boundary Range (chunk 0 -> chunk 1 across 1,048,576 offset)
+            r_cross = await client.get(
+                f"/_gate/archive/assets/{aid}",
+                headers={"Range": "bytes=1048500-1049100"},
+            )
+            assert r_cross.status == 206
+            assert await r_cross.read() == large_payload[1048500:1049101]
+
+            # Suffix Range (inside final chunk 2)
+            r_tail = await client.get(f"/_gate/archive/assets/{aid}", headers={"Range": "bytes=-777"})
+            assert r_tail.status == 206
+            assert await r_tail.read() == large_payload[-777:]
+
+            # Invalid out-of-bounds Range -> 416
+            r_oob = await client.get(
+                f"/_gate/archive/assets/{aid}",
+                headers={"Range": f"bytes={len(large_payload) + 10}-{len(large_payload) + 50}"},
+            )
+            assert r_oob.status == 416
+
+            # Tamper with ciphertext on disk -> GCM tag check rejects!
+            enc_files = list((tmp_path / "archive" / "archive").rglob("*.png.ckitenc"))
+            assert len(enc_files) == 1
+            orig_ct = enc_files[0].read_bytes()
+            raw_ct = bytearray(orig_ct)
+            raw_ct[-5] ^= 0xFF
+            enc_files[0].write_bytes(bytes(raw_ct))
+
+            r_corrupt = await client.get(f"/_gate/archive/assets/{aid}", headers={"Range": "bytes=-128"})
+            assert r_corrupt.status == 500
+
+            # Truncate trailing chunk(s) while chunk 0 remains valid -> Range spanning chunk 1 must also reject 500!
+            from gate.vault import DEFAULT_CHUNK_SIZE, GCM_TAG_SIZE, HEADER_SIZE
+            truncated_ct = orig_ct[: HEADER_SIZE + DEFAULT_CHUNK_SIZE + GCM_TAG_SIZE]
+            enc_files[0].write_bytes(truncated_ct)
+            r_trunc = await client.get(
+                f"/_gate/archive/assets/{aid}",
+                headers={"Range": "bytes=1048500-1049100"},
+            )
+            assert r_trunc.status == 500
+
+
+@pytest.mark.asyncio
+async def test_session_isolation_and_60min_idle_expiry_blocks_plaintext_fallback(tmp_path: Path) -> None:
+    fake_clock = [10_000.0]
+
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        app[VAULT]._now = lambda now=None: fake_clock[0] if now is None else float(now)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            await _force_ready(app, backend.base_url)
+            async with (
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_a,
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_b,
+            ):
+                base = f"http://127.0.0.1:{server.port}"
+
+                # Browser A creates vault project & generates 1 image
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "A的私密库", "mode": "vault", "secret": "browser-a-key", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    vt_id = (await r.json())["project"]["id"]
+
+                async with sess_a.post(
+                    f"{base}/prompt",
+                    json={"prompt": _sample_prompt(text="private to session A")},
+                ) as r:
+                    assert r.status == 200
+                    job_id = (await r.json())["prompt_id"]
+
+                await _wait_for(lambda: (app[DB_KEY].get_job(job_id) or {}).get("status") == "completed")
+                async with sess_a.get(f"{base}/_gate/jobs/{job_id}") as r:
+                    aid = (await r.json())["outputs"][0]["id"]
+
+                # Browser B cannot see unlocked state, jobs, library assets, profile stats, or raw asset bytes
+                async with sess_b.get(f"{base}/_gate/projects") as r:
+                    b_projs = (await r.json())["projects"]
+                    vt_b = next(p for p in b_projs if p["id"] == vt_id)
+                    assert vt_b["unlocked"] is False
+                    assert vt_b["total_jobs"] == 0
+
+                for locked_url in (
+                    f"{base}/_gate/jobs?project_id={vt_id}",
+                    f"{base}/_gate/jobs/{job_id}",
+                    f"{base}/_gate/archive/assets/{aid}",
+                    f"{base}/_gate/archive/thumbs/{aid}",
+                    f"{base}/_gate/archive/profiles?project_id={vt_id}",
+                    f"{base}/_gate/storage/status?project_id={vt_id}",
+                ):
+                    async with sess_b.get(locked_url) as r:
+                        assert r.status == 423, f"Expected 423 for {locked_url}, got {r.status}"
+
+                # Unscoped list_jobs & archive/library for Browser B must exclude locked project items
+                async with sess_b.get(f"{base}/_gate/jobs") as r:
+                    assert (await r.json())["jobs"] == []
+                async with sess_b.get(f"{base}/_gate/archive/library") as r:
+                    assert (await r.json())["assets"] == []
+
+                # Advance clock by 61 minutes (idle > 3600s) with zero active jobs -> Browser A auto-locks!
+                fake_clock[0] += 3660.0
+
+                # Browser A still holds kit_active_project=vt_id cookie: POST /prompt and POST /upload/image
+                # MUST refuse with 423 instead of silently saving into plaintext default project!
+                async with sess_a.post(
+                    f"{base}/prompt",
+                    json={"prompt": _sample_prompt(text="must not leak to default")},
+                ) as r:
+                    assert r.status == 423
+
+                form = aiohttp.FormData()
+                form.add_field("image", REAL_PNG, filename="late.png", content_type="image/png")
+                async with sess_a.post(f"{base}/upload/image", data=form) as r:
+                    assert r.status == 423
+
+                assert app[DB_KEY].count_jobs(project_id="default") == 0
+        finally:
+            await server.close()
+
+
+@pytest.mark.asyncio
+async def test_mid_generation_lock_keeps_write_only_dek_then_zeros_ram(tmp_path: Path) -> None:
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        backend.hold_event = asyncio.Event()
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        async with TestClient(TestServer(app)) as client:
+            await _force_ready(app, backend.base_url)
+
+            res_vt = await client.post(
+                "/_gate/projects",
+                json={"name": "中途锁定测试", "mode": "vault", "secret": "mid-gen-secret", "set_active": True},
+            )
+            vt_id = (await res_vt.json())["project"]["id"]
+
+            # Submit job while backend is held in-flight
+            pr = await client.post(
+                "/prompt",
+                json={"prompt": _sample_prompt(text="in-flight secret generation")},
+            )
+            assert pr.status == 200
+            job_id = (await pr.json())["prompt_id"]
+            await _wait_for(lambda: (app[DB_KEY].get_job(job_id) or {}).get("status") == "running")
+
+            # Capture reference to live in-memory DEK bytearray before locking
+            vault_mgr = app[VAULT]
+            dek_buf = vault_mgr._vault_deks[vt_id]
+            assert any(b != 0 for b in dek_buf)
+            assert len(vault_mgr._inflight_jobs[vt_id]) == 1
+
+            # User clicks Lock mid-generation!
+            lock_r = await client.post(f"/_gate/projects/{vt_id}/lock", json={})
+            assert lock_r.status == 200
+            lock_data = await lock_r.json()
+            assert lock_data["locked"] is True
+            assert lock_data["active_project_id"] == "default"
+            assert lock_data["key_wiped"] is False
+            assert lock_data["inflight_archiving_jobs"] == 1
+
+            # Read access is revoked immediately (423), while write-only DEK buffer stays alive for archival
+            read_r = await client.get(f"/_gate/jobs?project_id={vt_id}")
+            assert read_r.status == 423
+            assert any(b != 0 for b in dek_buf)
+
+            # Release ComfyUI generation so job finishes archiving into encrypted vault
+            backend.hold_event.set()
+            await _wait_for(lambda: (app[DB_KEY].get_job(job_id) or {}).get("status") == "completed")
+
+            # Immediately upon completion, the DEK bytearray MUST be zero-filled in RAM!
+            assert bytes(dek_buf) == b"\x00" * 32
+            assert vt_id not in vault_mgr._vault_deks
+
+            # Unlocking again decrypts the finished job and its encrypted output cleanly
+            un_r = await client.post(
+                f"/_gate/projects/{vt_id}/unlock",
+                json={"secret": "mid-gen-secret", "set_active": True},
+            )
+            assert un_r.status == 200
+            j_after = await (await client.get(f"/_gate/jobs/{job_id}")).json()
+            assert j_after["prompt_text"] == "in-flight secret generation"
+            out_id = j_after["outputs"][0]["id"]
+            out_r = await client.get(f"/_gate/archive/assets/{out_id}")
+            assert out_r.status == 200
+            assert await out_r.read() == REAL_PNG
+
+
+@pytest.mark.asyncio
+async def test_cross_project_move_reencrypts_and_rolls_back_on_failure(tmp_path: Path, monkeypatch) -> None:
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        async with TestClient(TestServer(app)) as client:
+            await _force_ready(app, backend.base_url)
+
+            # 1. Generate plaintext job in `default`
+            pr = await client.post("/prompt", json={"prompt": _sample_prompt(text="movable cat artwork")})
+            job_id = (await pr.json())["job_id"]
+            await _wait_for(lambda: (app[DB_KEY].get_job(job_id) or {}).get("status") == "completed")
+
+            orig_plain_files = list((tmp_path / "archive" / "archive" / "tiny").rglob("*.png"))
+            assert len(orig_plain_files) == 1
+            orig_plain_path = orig_plain_files[0]
+            assert orig_plain_path.read_bytes() == REAL_PNG
+
+            # 2. Create target `vault` project (keep default active or both unlocked)
+            res_vt = await client.post(
+                "/_gate/projects",
+                json={"name": "归档保险箱", "mode": "vault", "secret": "move-vault-777", "set_active": False},
+            )
+            vt_id = (await res_vt.json())["project"]["id"]
+
+            # 3. Failure rollback test: simulate DB failure halfway through single-transaction Phase 3
+            orig_commit_fn = app[DB_KEY].commit_jobs_move_transaction
+
+            def _boom(*args, **kwargs):
+                raise sqlite3.OperationalError("simulated disk I/O error during commit")
+
+            monkeypatch.setattr(app[DB_KEY], "commit_jobs_move_transaction", _boom)
+            skey_for_move = next(iter(app[VAULT]._session_unlocks.keys()))[0]
+            with pytest.raises(sqlite3.OperationalError):
+                await app[JOBS].move_jobs_to_project(
+                    [job_id],
+                    vt_id,
+                    session_key=skey_for_move,
+                )
+            monkeypatch.setattr(app[DB_KEY], "commit_jobs_move_transaction", orig_commit_fn)
+
+            # Verify rollback cleaned up partial target ciphertext and left source plaintext 100% intact
+            assert orig_plain_path.exists()
+            assert orig_plain_path.read_bytes() == REAL_PNG
+            assert [p for p in (tmp_path / "archive" / "archive" / f"{vt_id}__tiny").rglob("*") if p.is_file()] == []
+            still_default = app[DB_KEY].get_job(job_id)
+            assert still_default is not None and still_default["project_id"] == "default"
+            assert still_default["prompt_text"] == "movable cat artwork"
+
+            # 4. Now perform real HTTP move `default (open) -> vault`
+            mv1 = await client.post(
+                "/_gate/jobs/move",
+                json={"job_ids": [job_id], "target_project_id": vt_id},
+            )
+            assert mv1.status == 200
+            assert (await mv1.json())["moved"] == 1
+
+            # Old plaintext PNG is gone; new ciphertext .png.ckitenc exists and has zero PNG header
+            assert not orig_plain_path.exists()
+            vt_enc_files = list((tmp_path / "archive" / "archive" / f"{vt_id}__tiny").rglob("*.png.ckitenc"))
+            assert len(vt_enc_files) == 1
+            assert vt_enc_files[0].read_bytes().startswith(b"CKITENC1")
+            assert b"\x89PNG" not in vt_enc_files[0].read_bytes()
+            raw_moved = app[DB_KEY].get_job(job_id)
+            assert raw_moved is not None and raw_moved["project_id"] == vt_id
+            assert raw_moved["prompt_text"].startswith("ckit_enc_v1:")
+
+            # Unlocked read from vault succeeds
+            j_vt = await (await client.get(f"/_gate/jobs/{job_id}")).json()
+            assert j_vt["prompt_text"] == "movable cat artwork"
+            aid = j_vt["outputs"][0]["id"]
+            assert await (await client.get(f"/_gate/archive/assets/{aid}")).read() == REAL_PNG
+
+            # 5. Move back `vault -> default (open)`: decrypts back to plaintext & deletes .enc!
+            mv2 = await client.post(
+                "/_gate/jobs/move",
+                json={"job_ids": [job_id], "target_project_id": "default"},
+            )
+            assert mv2.status == 200
+            assert not vt_enc_files[0].exists()
+            restored_plain = list((tmp_path / "archive" / "archive" / "tiny").rglob("*.png"))
+            assert len(restored_plain) == 1
+            assert restored_plain[0].read_bytes() == REAL_PNG
+            raw_back = app[DB_KEY].get_job(job_id)
+            assert raw_back is not None and raw_back["project_id"] == "default"
+            assert raw_back["prompt_text"] == "movable cat artwork"
+
+
+@pytest.mark.asyncio
+async def test_proxy_view_history_isolation_shared_input_delete_and_sleeping_dek_wipe(tmp_path: Path) -> None:
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            await _force_ready(app, backend.base_url)
+            base = f"http://127.0.0.1:{server.port}"
+            async with (
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_a,
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_b,
+            ):
+                # 1. Upload a shared input image into `default`
+                form = aiohttp.FormData()
+                form.add_field("image", REAL_PNG, filename="shared_default_ref.png", content_type="image/png")
+                async with sess_a.post(f"{base}/upload/image", data=form) as r:
+                    assert r.status == 200
+                    shared_up = await r.json()
+                    shared_name = shared_up["name"]
+
+                # 2. Create `vault` project in sess_a and run a job referencing `default`'s input
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "代理隔离与删除测试", "mode": "vault", "secret": "iso-del-999", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    vt_id = (await r.json())["project"]["id"]
+
+                async with sess_a.post(
+                    f"{base}/prompt",
+                    json={"prompt": _sample_prompt(text="vault job using default input", image_name=shared_name)},
+                ) as r:
+                    assert r.status == 200
+                    job_data = await r.json()
+                    job_id = job_data["job_id"]
+                    prompt_id = job_data["prompt_id"]
+
+                await _wait_for(lambda: (app[DB_KEY].get_job(job_id) or {}).get("status") == "completed")
+                async with sess_a.get(f"{base}/_gate/jobs/{job_id}") as r:
+                    j_full = await r.json()
+                    out_fn = j_full["outputs"][0]["filename"]
+                    shared_inp_id = j_full["inputs"][0]["id"]
+
+                # 3. Unauthorized sess_b cannot read locked job via ComfyUI `/history` or `/view?filename=...`
+                async with sess_b.get(f"{base}/history") as r:
+                    assert r.status == 200
+                    h_all = await r.json()
+                    assert prompt_id not in h_all
+
+                async with sess_b.get(f"{base}/view?filename={out_fn}") as r:
+                    assert r.status == 423
+
+                # 4. Delete `vt_id` project -> `default`'s shared input asset & bytes remain 100% intact!
+                async with sess_a.delete(f"{base}/_gate/projects/{vt_id}") as r:
+                    assert r.status == 200
+                assert app[DB_KEY].get_asset(shared_inp_id) is not None
+                async with sess_a.get(f"{base}/_gate/archive/assets/{shared_inp_id}") as r:
+                    assert r.status == 200
+                    assert await r.read() == REAL_PNG
+
+                # 5. Stop GPU (`SLEEPING`), create another `vault` project, enqueue offline job, then lock:
+                # Since GPU is sleeping (no in-flight archiving job), locking MUST wipe DEK in RAM immediately!
+                async with sess_a.post(f"{base}/_gate/stop", json={}) as r:
+                    assert r.status == 200
+                await _wait_for(lambda: app[SESSION].machine.state == State.SLEEPING)
+
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "休眠排队锁定库", "mode": "vault", "secret": "sleep-lock-888", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    vt2_id = (await r.json())["project"]["id"]
+
+                dek_buf2 = app[VAULT]._vault_deks[vt2_id]
+                async with sess_a.post(
+                    f"{base}/_gate/jobs",
+                    json={"prompt": _sample_prompt(text="queued while sleeping"), "profile": "tiny"},
+                ) as r:
+                    assert r.status == 202
+
+                async with sess_a.post(f"{base}/_gate/projects/{vt2_id}/lock", json={}) as r:
+                    assert r.status == 200
+                    lk2 = await r.json()
+                    assert lk2["key_wiped"] is True
+                assert bytes(dek_buf2) == b"\x00" * 32
+                assert vt2_id not in app[VAULT]._vault_deks
+
+                # 6. Mid-generation lock + immediate GPU stop race: DEK MUST be zero-wiped when _execute_job exits!
+                await _force_ready(app, backend.base_url)
+                backend.hold_event = asyncio.Event()
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "中途关机擦除库", "mode": "vault", "secret": "stop-race-999", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    vt3_id = (await r.json())["project"]["id"]
+
+                async with sess_a.post(
+                    f"{base}/prompt",
+                    json={"prompt": _sample_prompt(text="running when GPU stops")},
+                ) as r:
+                    assert r.status == 200
+                    race_jid = (await r.json())["job_id"]
+                await _wait_for(lambda: (app[DB_KEY].get_job(race_jid) or {}).get("status") == "running")
+
+                dek_buf3 = app[VAULT]._vault_deks[vt3_id]
+                async with sess_a.post(f"{base}/_gate/projects/{vt3_id}/lock", json={}) as r:
+                    assert r.status == 200
+                    assert (await r.json())["key_wiped"] is False
+
+                async with sess_a.post(f"{base}/_gate/stop", json={}) as r:
+                    assert r.status == 200
+                backend.hold_event.set()
+                await _wait_for(lambda: app[JOBS]._active_job_id is None)
+                assert bytes(dek_buf3) == b"\x00" * 32
+                assert vt3_id not in app[VAULT]._vault_deks
+
+                # 7. Move rollback between non-vault projects MUST preserve pre-existing content-addressed input blob!
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "开放项目二", "mode": "open", "set_active": False},
+                ) as r:
+                    assert r.status == 201
+                    open2_id = (await r.json())["project"]["id"]
+                j_with_shared_inp = await app[JOBS].enqueue_prompt(
+                    _sample_prompt(text="uses shared default input", image_name=shared_name),
+                    profile_id="tiny",
+                    project_id="default",
+                    input_asset_ids=[shared_inp_id],
+                )
+                app[DB_KEY].update_job_status(j_with_shared_inp["id"], "completed")
+                orig_commit = app[DB_KEY].commit_jobs_move_transaction
+
+                def _fail_commit(**_kw):
+                    raise sqlite3.OperationalError("simulated move commit failure")
+
+                app[DB_KEY].commit_jobs_move_transaction = _fail_commit  # type: ignore[method-assign]
+                try:
+                    with pytest.raises(sqlite3.OperationalError):
+                        await app[JOBS].move_jobs_to_project(
+                            [j_with_shared_inp["id"]], open2_id, session_key="test-skey"
+                        )
+                finally:
+                    app[DB_KEY].commit_jobs_move_transaction = orig_commit  # type: ignore[method-assign]
+
+                async with sess_a.get(f"{base}/_gate/archive/assets/{shared_inp_id}") as r:
+                    assert r.status == 200
+                    assert await r.read() == REAL_PNG
+        finally:
+            await server.close()

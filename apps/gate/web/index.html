@@ -168,7 +168,7 @@ body.app-ready{height:100vh;height:100dvh;overflow:hidden}
 .token-prompt-btn{background:rgba(249,171,0,0.08);color:var(--y);border:1px solid rgba(249,171,0,0.25);border-radius:6px;padding:3px 9px;font-size:11px;font-weight:600;cursor:pointer;flex-shrink:0;transition:all .15s}
 .token-prompt-btn:hover{background:var(--y);color:#000}
 :root[data-theme=light] .token-prompt-btn:hover{background:var(--y);color:#fff}
-.ai-toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--card);border:1px solid var(--y);color:var(--fg);padding:10px 18px;border-radius:10px;font-size:12.5px;font-weight:500;box-shadow:0 10px 30px rgba(0,0,0,0.5);z-index:300;opacity:0;pointer-events:none;transition:all .25s ease}
+.ai-toast{position:fixed;inset:auto auto 24px 50%;margin:0;transform:translateX(-50%) translateY(20px);background:var(--card);border:1px solid var(--y);color:var(--fg);padding:10px 18px;border-radius:10px;font-size:12.5px;font-weight:500;box-shadow:0 10px 30px rgba(0,0,0,0.5);z-index:300;opacity:0;pointer-events:none;transition:all .25s ease}
 .ai-toast.show{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
 .copy-cmd-btn:hover{background:var(--y);color:#000}
 .cli-help-tip{font-size:10px;color:var(--muted);line-height:1.4;margin:0}
@@ -577,7 +577,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.8.3">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.1">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -589,50 +589,56 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
         <img src="/_gate/static/logo.svg" alt="" width="32" height="32">
         <span class="brand-text">Comfy Colab Kit</span>
       </a>
-      <span class="badge" id="h-badge" style="display:none"><span class="dot"></span><span id="h-btext">…</span></span>
-      <button type="button" class="gpu-stat gpu-stat-btn" id="h-gpu" aria-haspopup="dialog" aria-expanded="false" style="display:none"></button>
-      <button type="button" class="hdr-ext-btn" id="hdr-ext-btn" hidden>+1h</button>
-      <div class="upg-dropdown" id="upg-dropdown" hidden>
-        <button type="button" class="upg-trigger-btn" id="upg-trigger-btn" aria-haspopup="dialog" aria-expanded="false"></button>
+      <span class="hdr-sep" aria-hidden="true">/</span>
+      <div class="proj-dropdown" id="proj-dropdown">
+        <button type="button" class="proj-trigger-btn" id="proj-trigger" aria-haspopup="dialog" aria-expanded="false" title="切换当前项目">
+          <span class="proj-dot" id="proj-trigger-dot"></span>
+          <span class="proj-trigger-name" id="proj-trigger-name">默认项目</span>
+          <span class="proj-mode-tag" id="proj-trigger-tag" hidden></span>
+          <svg class="chevron-sm" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div class="menu-popover proj-popover" id="proj-popover" role="dialog" aria-label="项目列表">
+          <div class="proj-pop-head">
+            <input type="search" class="proj-pop-search" id="proj-search-inp" placeholder="搜索项目…" autocomplete="off">
+            <button type="button" class="proj-new-btn" id="proj-new-btn">+ 新建</button>
+          </div>
+          <div class="proj-pop-list" id="proj-popover-list"></div>
+        </div>
       </div>
     </div>
 
-    <div class="header-right">
+    <div class="header-center">
       <div class="mode-seg" id="mode-seg" hidden role="tablist" aria-label="View Mode">
         <button type="button" class="mode-seg-btn active" id="mode-easy-btn">常规</button>
         <button type="button" class="mode-seg-btn" id="mode-pro-btn">高级</button>
       </div>
+    </div>
 
-      <button type="button" class="icon-btn archive-trigger" id="notify-btn" title="通知设置">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
-        </svg>
-        <span class="archive-btn-label" id="notify-btn-lbl">通知</span>
-      </button>
+    <div class="header-right">
+      <div class="compute-capsule" id="compute-capsule" hidden>
+        <button type="button" class="gpu-stat gpu-stat-btn" id="h-gpu" aria-haspopup="dialog" aria-expanded="false" style="display:none"></button>
+        <div class="upg-dropdown" id="upg-dropdown" hidden>
+          <button type="button" class="upg-trigger-btn" id="upg-trigger-btn" aria-haspopup="dialog" aria-expanded="false"></button>
+        </div>
+      </div>
 
-      <button type="button" class="icon-btn archive-trigger" id="archive-btn" title="Archive &amp; Queue">
+      <button type="button" class="icon-btn archive-trigger" id="archive-btn" title="媒体中心">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
           <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
         </svg>
-        <span class="archive-btn-label" id="archive-btn-lbl">Archive &amp; Queue</span>
+        <span class="archive-btn-label" id="archive-btn-lbl">媒体中心</span>
         <span class="archive-badge" id="archive-queue-badge" hidden>0</span>
       </button>
 
-      <button type="button" class="icon-btn icon-sq hdr-stop-btn" id="hdr-stop-btn" title="关机并释放 GPU" aria-label="关机并释放 GPU" hidden>
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
-        </svg>
-      </button>
-
-      <!-- User Account & Agent Card (Immediately left of Language Selector) -->
-      <div class="user-dropdown" id="user-dropdown" style="display:none">
-        <button type="button" class="icon-btn user-btn" id="user-btn" aria-haspopup="dialog" aria-expanded="false" title="账户与 Agent 授权">
-          <svg class="user-btn-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Unified Account & System Menu -->
+      <div class="user-dropdown" id="user-dropdown" style="display:inline-flex">
+        <button type="button" class="icon-btn user-btn" id="user-btn" aria-haspopup="dialog" aria-expanded="false" title="账户与系统菜单">
+          <svg class="user-btn-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
           </svg>
           <span id="user-email-text" class="user-email-text"></span>
-          <span id="user-role-badge" class="badge-role"></span>
+          <span id="user-role-badge" class="badge-role" hidden></span>
           <svg class="chevron-sm" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
         </button>
 
@@ -644,12 +650,44 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
               </svg>
             </div>
             <div class="user-details">
-              <div class="user-full-email" id="user-full-email"></div>
-              <div class="user-role-tag" id="user-role-tag"></div>
+              <div class="user-full-email" id="user-full-email">本地控制台</div>
+              <div class="user-role-tag" id="user-role-tag">系统管理员</div>
             </div>
             <div class="user-panel-online" id="panel-vcount-badge" title="当前在线人数">
               <span class="dot-online"></span>
               <span id="panel-vcount">1 online</span>
+            </div>
+          </div>
+
+          <!-- System Appearance, Language & Quick Actions -->
+          <div class="sys-prefs-section">
+            <div class="sys-pref-row">
+              <span class="sys-pref-lbl" id="menu-theme-lbl">外观主题</span>
+              <div class="sys-seg">
+                <button type="button" id="menu-theme-light">浅色</button>
+                <button type="button" id="menu-theme-dark">深色</button>
+              </div>
+            </div>
+            <div class="sys-pref-row">
+              <span class="sys-pref-lbl" id="menu-lang-lbl">界面语言</span>
+              <div class="sys-seg">
+                <button type="button" id="menu-lang-zh">简体中文</button>
+                <button type="button" id="menu-lang-en">English</button>
+              </div>
+            </div>
+            <div class="sys-quick-grid">
+              <button type="button" class="sys-quick-btn" id="menu-notify-btn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>
+                </svg>
+                <span id="menu-notify-txt">通知与推送设置</span>
+              </button>
+              <a class="sys-quick-btn" id="github-link" href="https://github.com/kukushouhou/comfy-colab-kit" target="_blank" rel="noopener noreferrer">
+                <svg class="github-icon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                  <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
+                </svg>
+                <span>GitHub</span>
+              </a>
             </div>
           </div>
 
@@ -681,13 +719,13 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
               </svg>
-              <span id="panel-stop-txt">关机 · 释放 GPU</span>
+              <span id="panel-stop-txt">关机</span>
             </button>
           </div>
 
           <div class="user-popover-section">
             <div class="section-title-row">
-              <span class="section-title">已绑定的 AI Agent</span>
+              <span class="section-title" id="menu-agents-title">已绑定的 AI Agent</span>
               <div style="display:flex;align-items:center;gap:6px">
                 <button type="button" class="btn-create-token" id="create-token-btn" title="生成新的 Agent Token">+ 新建</button>
                 <button type="button" class="refresh-tokens-btn" id="refresh-tokens-btn" title="刷新列表">
@@ -715,41 +753,6 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
           </div>
         </div>
       </div>
-
-      <div class="lang-dropdown" id="lang-dropdown">
-        <button type="button" class="icon-btn lang-btn" id="lang-btn" aria-haspopup="menu" aria-expanded="false" title="Language">
-          <svg class="globe-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>
-          </svg>
-          <span id="ltext">简体中文</span>
-          <svg class="chevron-sm" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-        </button>
-        <div class="menu-popover" id="lang-popover" role="menu">
-          <button type="button" class="menu-item" role="menuitem" id="opt-lang-zh">
-            <span>简体中文</span>
-            <svg class="menu-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-          </button>
-          <button type="button" class="menu-item" role="menuitem" id="opt-lang-en">
-            <span>English</span>
-            <svg class="menu-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
-          </button>
-        </div>
-      </div>
-
-      <button class="icon-btn icon-sq" id="theme" aria-label="Toggle theme" title="Toggle theme">
-        <svg class="theme-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-        </svg>
-        <svg class="theme-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
-        </svg>
-      </button>
-
-      <a class="icon-btn icon-sq" id="github-link" href="https://github.com/kukushouhou/comfy-colab-kit" target="_blank" rel="noopener noreferrer" title="GitHub Repository" aria-label="GitHub Repository">
-        <svg class="github-icon" width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
-          <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
-        </svg>
-      </a>
     </div>
   </div>
 </header>
@@ -977,66 +980,106 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
       <button type="button" class="arch-close-btn" id="arch-close-btn" aria-label="Close">&times;</button>
     </div>
   </div>
-  <div class="arch-toolbar">
-    <div class="hub-bar-left">
-      <input type="search" class="arch-input arch-search" id="arch-search" placeholder="Search prompts or job IDs…" autocomplete="off">
-      <select class="arch-select arch-desk-only" id="arch-media-type" aria-label="Filter by media type">
-        <option value="all" id="arch-mt-all">全部类型</option>
-        <option value="image" id="arch-mt-img">仅图片</option>
-        <option value="video" id="arch-mt-vid">仅视频</option>
-      </select>
-      <select class="arch-select arch-desk-only" id="arch-profile-select" aria-label="Filter by profile">
-        <option value="">全部预设</option>
-      </select>
-      <button type="button" class="arch-btn arch-mob-only" id="arch-mob-filter-btn">筛选</button>
-      <button type="button" class="arch-btn arch-mob-only" id="arch-mob-select-btn">选择</button>
-    </div>
-    <div class="hub-bar-right">
-      <div class="hub-seg" id="arch-layout-seg">
-        <button type="button" data-arch-layout="masonry" class="active" id="arch-ly-masonry">瀑布流</button>
-        <button type="button" data-arch-layout="grid" id="arch-ly-grid">网格</button>
+  <div class="arch-mob-proj-bar" id="arch-mob-proj-list"></div>
+  <div class="arch-workspace">
+    <aside class="arch-proj-sidebar">
+      <div class="arch-proj-side-head">
+        <span class="arch-proj-side-title" id="arch-proj-side-title">项目</span>
+        <button type="button" class="proj-new-btn" id="arch-proj-new-btn">+ 新建</button>
       </div>
-      <div class="hub-seg" id="arch-density-seg">
-        <button type="button" data-arch-density="sm" id="arch-dn-sm">小</button>
-        <button type="button" data-arch-density="md" class="active" id="arch-dn-md">中</button>
-        <button type="button" data-arch-density="lg" id="arch-dn-lg">大</button>
+      <input type="search" class="proj-pop-search" id="arch-proj-search" placeholder="筛选项目…" autocomplete="off">
+      <div class="arch-proj-list" id="arch-proj-list"></div>
+    </aside>
+    <div class="arch-main-col">
+      <div class="arch-toolbar" id="arch-toolbar">
+        <div class="hub-bar-left">
+          <div class="arch-cur-proj-chip" id="arch-cur-proj-chip">
+            <span class="proj-dot" id="arch-cur-proj-dot"></span>
+            <span class="arch-cur-proj-name" id="arch-cur-proj-name">默认项目</span>
+            <span class="proj-mode-tag" id="arch-cur-proj-mode">开放存储</span>
+          </div>
+          <input type="search" class="arch-input arch-search" id="arch-search" placeholder="Search prompts or job IDs…" autocomplete="off">
+          <select class="arch-select arch-desk-only" id="arch-media-type" aria-label="Filter by media type">
+            <option value="all" id="arch-mt-all">全部类型</option>
+            <option value="image" id="arch-mt-img">仅图片</option>
+            <option value="video" id="arch-mt-vid">仅视频</option>
+          </select>
+          <select class="arch-select arch-desk-only" id="arch-profile-select" aria-label="Filter by profile">
+            <option value="">全部预设</option>
+          </select>
+          <button type="button" class="arch-btn arch-mob-only" id="arch-mob-lock-btn" hidden>锁定</button>
+          <button type="button" class="arch-btn arch-mob-only" id="arch-mob-filter-btn">筛选</button>
+          <button type="button" class="arch-btn arch-mob-only" id="arch-mob-select-btn">选择</button>
+        </div>
+        <div class="hub-bar-right">
+          <button type="button" class="arch-btn" id="arch-proj-lock-btn" hidden>锁定</button>
+          <button type="button" class="arch-btn" id="arch-proj-del-btn" style="color:var(--bad)" hidden>删除项目</button>
+          <div class="hub-seg" id="arch-layout-seg">
+            <button type="button" data-arch-layout="masonry" class="active" id="arch-ly-masonry">瀑布流</button>
+            <button type="button" data-arch-layout="grid" id="arch-ly-grid">网格</button>
+          </div>
+          <div class="hub-seg" id="arch-density-seg">
+            <button type="button" data-arch-density="sm" id="arch-dn-sm">小</button>
+            <button type="button" data-arch-density="md" class="active" id="arch-dn-md">中</button>
+            <button type="button" data-arch-density="lg" id="arch-dn-lg">大</button>
+          </div>
+          <button type="button" class="arch-btn" id="arch-select-btn">选择</button>
+        </div>
       </div>
-      <button type="button" class="arch-btn" id="arch-select-btn">批量选择</button>
-    </div>
-  </div>
-  <div class="arch-mob-drawer" id="arch-mob-drawer">
-    <div class="arch-mob-drawer-row">
-      <select class="arch-select" id="arch-mob-media-type" aria-label="Filter by media type">
-        <option value="all">全部类型</option>
-        <option value="image">仅图片</option>
-        <option value="video">仅视频</option>
-      </select>
-      <select class="arch-select" id="arch-mob-profile-select" aria-label="Filter by profile">
-        <option value="">全部预设</option>
-      </select>
-    </div>
-    <div class="arch-mob-drawer-flex">
-      <div class="hub-seg" id="arch-mob-layout-seg">
-        <button type="button" data-arch-layout="masonry" class="active">瀑布流</button>
-        <button type="button" data-arch-layout="grid">网格</button>
+      <div class="arch-mob-drawer" id="arch-mob-drawer">
+        <div class="arch-mob-drawer-row">
+          <select class="arch-select" id="arch-mob-media-type" aria-label="Filter by media type">
+            <option value="all">全部类型</option>
+            <option value="image">仅图片</option>
+            <option value="video">仅视频</option>
+          </select>
+          <select class="arch-select" id="arch-mob-profile-select" aria-label="Filter by profile">
+            <option value="">全部预设</option>
+          </select>
+        </div>
+        <div class="arch-mob-drawer-flex">
+          <div class="hub-seg" id="arch-mob-layout-seg">
+            <button type="button" data-arch-layout="masonry" class="active">瀑布流</button>
+            <button type="button" data-arch-layout="grid">网格</button>
+          </div>
+          <div class="hub-seg" id="arch-mob-density-seg">
+            <button type="button" data-arch-density="sm">3列</button>
+            <button type="button" data-arch-density="md" class="active">2列</button>
+            <button type="button" data-arch-density="lg">单列</button>
+          </div>
+          <button type="button" class="arch-btn" id="arch-mob-backup-btn">同步云端</button>
+          <button type="button" class="arch-btn" id="arch-mob-del-proj-btn" style="color:var(--bad)" hidden>删除项目</button>
+        </div>
       </div>
-      <div class="hub-seg" id="arch-mob-density-seg">
-        <button type="button" data-arch-density="sm">3列</button>
-        <button type="button" data-arch-density="md" class="active">2列</button>
-        <button type="button" data-arch-density="lg">单列</button>
+      <div class="arch-body" id="arch-body">
+        <div class="arch-lock-gate" id="arch-lock-gate" hidden>
+          <div class="arch-lock-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+            </svg>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:center">
+            <b style="font-size:15px" id="arch-gate-title">已锁定项目</b>
+            <span class="proj-mode-tag" id="arch-gate-mode">离线加密</span>
+          </div>
+          <div style="font-size:12.5px;color:var(--muted)" id="arch-gate-desc">输入密钥解锁查看</div>
+          <form class="arch-lock-form" id="arch-gate-form" autocomplete="off">
+            <input type="password" class="token-text-input" id="arch-gate-pwd" placeholder="输入密码或密钥…" autocomplete="current-password">
+            <div class="token-alert-warn" id="arch-gate-err" style="display:none;border-color:rgba(255,107,74,.45);color:var(--bad);text-align:left"></div>
+            <button type="submit" class="token-btn-primary" id="arch-gate-submit" style="height:36px">解锁</button>
+          </form>
+        </div>
+        <div class="arch-grid layout-masonry d-md" id="arch-grid"></div>
       </div>
-      <button type="button" class="arch-btn" id="arch-mob-backup-btn">同步云端</button>
+      <div class="arch-batch-bar" id="arch-batch-bar">
+        <span id="arch-batch-txt">已选 0 项</span>
+        <button type="button" class="arch-b-btn" id="arch-b-all">全选</button>
+        <button type="button" class="arch-b-btn" id="arch-b-pin">收藏</button>
+        <button type="button" class="arch-b-btn" id="arch-b-move">移动</button>
+        <button type="button" class="arch-b-btn danger" id="arch-b-del">删除</button>
+        <button type="button" class="arch-b-btn" id="arch-b-exit">退出</button>
+      </div>
     </div>
-  </div>
-  <div class="arch-body" id="arch-body">
-    <div class="arch-grid layout-masonry d-md" id="arch-grid"></div>
-  </div>
-  <div class="arch-batch-bar" id="arch-batch-bar">
-    <span id="arch-batch-txt">已选 0 项</span>
-    <button type="button" class="arch-b-btn" id="arch-b-all">全选</button>
-    <button type="button" class="arch-b-btn" id="arch-b-pin">收藏</button>
-    <button type="button" class="arch-b-btn danger" id="arch-b-del">删除</button>
-    <button type="button" class="arch-b-btn" id="arch-b-exit">退出</button>
   </div>
 </dialog>
 
@@ -1116,6 +1159,82 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
   <div class="ntf-body" id="notify-modal-body"></div>
 </dialog>
 
+<!-- Create Project Modal -->
+<dialog id="proj-create-modal" class="proj-dialog" closedby="any" aria-labelledby="proj-create-title">
+  <div class="token-modal-head">
+    <span class="token-modal-title" id="proj-create-title">新建项目</span>
+    <button type="button" class="token-modal-close" id="proj-create-close" aria-label="关闭">&times;</button>
+  </div>
+  <form id="proj-create-form" autocomplete="off" style="display:flex;flex-direction:column;gap:11px">
+    <div>
+      <label class="token-input-lbl" for="proj-create-name" id="proj-create-name-lbl">项目名称</label>
+      <input type="text" id="proj-create-name" class="token-text-input" maxlength="48" placeholder="例如：电商主图、私密人像…" required>
+    </div>
+    <div>
+      <span class="token-input-lbl" id="proj-create-color-lbl">标签颜色</span>
+      <div class="proj-color-dots" id="proj-create-colors"></div>
+    </div>
+    <div>
+      <span class="token-input-lbl" id="proj-create-mode-lbl">存储方式</span>
+      <div class="proj-mode-cards" id="proj-create-modes"></div>
+    </div>
+    <div id="proj-create-secret-wrap" hidden style="display:flex;flex-direction:column;gap:9px">
+      <div>
+        <label class="token-input-lbl" for="proj-create-pw1" id="proj-create-pw1-lbl">访问密码</label>
+        <input type="password" id="proj-create-pw1" class="token-text-input" maxlength="128" autocomplete="new-password">
+      </div>
+      <div>
+        <label class="token-input-lbl" for="proj-create-pw2" id="proj-create-pw2-lbl">确认密码</label>
+        <input type="password" id="proj-create-pw2" class="token-text-input" maxlength="128" autocomplete="new-password">
+      </div>
+    </div>
+    <div class="token-alert-warn" id="proj-create-err" style="display:none;border-color:rgba(255,107,74,.45);color:var(--bad)"></div>
+    <div class="token-modal-actions">
+      <button type="button" class="token-btn-secondary" id="proj-create-cancel">取消</button>
+      <button type="submit" class="token-btn-primary" id="proj-create-submit">创建</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Unlock Project Modal -->
+<dialog id="proj-unlock-modal" class="proj-dialog" closedby="any" aria-labelledby="proj-unlock-title">
+  <div class="token-modal-head">
+    <span class="token-modal-title" id="proj-unlock-title">解锁项目</span>
+    <button type="button" class="token-modal-close" id="proj-unlock-close" aria-label="关闭">&times;</button>
+  </div>
+  <form id="proj-unlock-form" autocomplete="off" style="display:flex;flex-direction:column;gap:11px">
+    <div style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:10px;border:1px solid var(--line2);background:rgba(127,127,127,.06)">
+      <span class="proj-dot" id="proj-unlock-dot"></span>
+      <b style="font-size:13.5px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" id="proj-unlock-name"></b>
+      <span class="proj-mode-tag" id="proj-unlock-mode"></span>
+    </div>
+    <div>
+      <label class="token-input-lbl" for="proj-unlock-pw" id="proj-unlock-pw-lbl">输入密码</label>
+      <input type="password" id="proj-unlock-pw" class="token-text-input" maxlength="128" placeholder="输入密码或密钥…" required autocomplete="current-password">
+    </div>
+    <div class="token-alert-warn" id="proj-unlock-err" style="display:none;border-color:rgba(255,107,74,.45);color:var(--bad)"></div>
+    <div class="token-modal-actions">
+      <button type="button" class="token-btn-secondary" id="proj-unlock-cancel">取消</button>
+      <button type="submit" class="token-btn-primary" id="proj-unlock-submit">解锁</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Move Jobs to Project Modal -->
+<dialog id="proj-move-modal" class="proj-dialog" closedby="any" aria-labelledby="proj-move-title">
+  <div class="token-modal-head">
+    <span class="token-modal-title" id="proj-move-title">移动到项目</span>
+    <button type="button" class="token-modal-close" id="proj-move-close" aria-label="关闭">&times;</button>
+  </div>
+  <div class="token-modal-desc" id="proj-move-desc">选择目标项目：</div>
+  <div class="proj-move-list" id="proj-move-list"></div>
+  <div class="token-alert-warn" id="proj-move-err" style="display:none;border-color:rgba(255,107,74,.45);color:var(--bad)"></div>
+  <div class="token-modal-actions">
+    <button type="button" class="token-btn-secondary" id="proj-move-cancel">取消</button>
+    <button type="button" class="token-btn-primary" id="proj-move-submit">移动</button>
+  </div>
+</dialog>
+
 <iframe id="comfy-frame" title="ComfyUI" allow="clipboard-read; clipboard-write" style="display:none"></iframe>
 <script src="/_gate/static/bg.js" defer></script>
 <script>
@@ -1153,7 +1272,7 @@ const I18N={
   cu_today:"CU TODAY",cu_month:"MONTH",cu_balance:"BALANCE",
   footer:"shared session · GPU sleeps when idle",
   workflows_count:"{count} workflows",reconnecting:"Reconnecting…",
-  archive_btn:"Archive & Queue",archive_title:"Archive & Queue",
+  archive_btn:"Media Center",archive_title:"Media Center",
   archive_storage_gdrive:"Google Drive",archive_storage_local:"Local Disk",
   archive_backup:"Backup DB",archive_backing_up:"Backing up…",archive_backup_ok:"Database snapshot backed up.",archive_backup_err:"Backup failed: {err}",
   archive_refresh:"Refresh",archive_all_profiles:"All",
@@ -1201,7 +1320,7 @@ const I18N={
   cu_today:"今日 CU",cu_month:"本月 CU",cu_balance:"CU 余额",
   footer:"全局共享会话 · 空闲自动休眠释放算力",
   workflows_count:"{count} 个工作流",reconnecting:"正在重新连接…",
-  archive_btn:"归档与队列",archive_title:"归档与任务队列",
+  archive_btn:"媒体中心",archive_title:"媒体中心",
   archive_storage_gdrive:"Google Drive",archive_storage_local:"本地磁盘",
   archive_backup:"备份数据库",archive_backing_up:"正在备份…",archive_backup_ok:"数据库热快照备份成功。",archive_backup_err:"备份失败：{err}",
   archive_refresh:"刷新",archive_all_profiles:"全部",
@@ -1230,12 +1349,32 @@ if(!cid){cid=Math.random().toString(36).slice(2)+Date.now().toString(36);session
 
 let S=null,profiles=[],lines=0,stageT={},lastSt=null,selectedProfileId="";
 
+const projectState={
+ list:[{id:"default",name:"默认项目",color:"#10B981",mode:"open",is_system:true,unlocked:true,total_jobs:0,completed_jobs:0,active_jobs:0,pinned_jobs:0}],
+ activeId:"default",
+ searchQuery:"",
+ sideSearchQuery:"",
+ createColor:"#10B981",
+ createMode:"open",
+ unlockTargetId:"",
+ unlockSetActive:false,
+ moveTargetId:""
+};
+
 // Initial SSR-like data injection if present
 if(window.__INIT__){
  S=window.__INIT__.status;
  if(window.__INIT__.profiles&&window.__INIT__.profiles.profiles){
   profiles=window.__INIT__.profiles.profiles;
   selectedProfileId=S.profile||window.__INIT__.profiles.default||(profiles[0]&&profiles[0].id)||"";
+ }
+ if(window.__INIT__.projects){
+  if(Array.isArray(window.__INIT__.projects.projects)&&window.__INIT__.projects.projects.length){
+   projectState.list=window.__INIT__.projects.projects;
+  }
+  if(window.__INIT__.projects.active_project_id){
+   projectState.activeId=window.__INIT__.projects.active_project_id;
+  }
  }
  if(window.__INIT__.logs&&Array.isArray(window.__INIT__.logs)&&window.__INIT__.logs.length){
   const p=$("log");
@@ -1247,56 +1386,75 @@ if(window.__INIT__){
 }
 
 const root=document.documentElement;
+function syncThemeMenuUI(){
+ const isDark=root.dataset.theme!=="light";
+ if($("menu-theme-light"))$("menu-theme-light").classList.toggle("active",!isDark);
+ if($("menu-theme-dark"))$("menu-theme-dark").classList.toggle("active",isDark);
+}
+function setTheme(nextTheme){
+ const n=nextTheme==="light"?"light":"dark";
+ root.dataset.theme=n;
+ localStorage.setItem("kit.theme",n);
+ syncThemeMenuUI();
+ window.kitBg&&kitBg.set({});
+}
 window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener("change",(e)=>{
  if(!localStorage.getItem("kit.theme")){
   root.dataset.theme=e.matches?"dark":"light";
+  syncThemeMenuUI();
   window.kitBg&&kitBg.set({});
  }
 });
-$("theme").onclick=()=>{const n=root.dataset.theme==="dark"?"light":"dark";root.dataset.theme=n;localStorage.setItem("kit.theme",n);window.kitBg&&kitBg.set({})};
+if($("menu-theme-light"))$("menu-theme-light").onclick=(e)=>{e.stopPropagation();setTheme("light");};
+if($("menu-theme-dark"))$("menu-theme-dark").onclick=(e)=>{e.stopPropagation();setTheme("dark");};
+syncThemeMenuUI();
 
 // Archive & Queue + Lightbox state (must be initialized before updateLanguageUI() runs)
 const archiveModal=$("archive-modal");
 const lightboxModal=$("lightbox-modal");
-const archiveState={tab:"all",profile:"",mediaType:"all",q:"",layout:localStorage.getItem("kit.hub_layout")||"masonry",density:localStorage.getItem("kit.hub_density")||"md",mobFilterOpen:false,selectMode:false,selected:new Set(),jobs:[],profiles:[],storage:null,loading:false,lbJob:null,lbIndex:0,lbSlides:[],lbSlideIdx:-1,lbInfoOpen:window.innerWidth>760};
+const archiveState={projectId:projectState.activeId||"default",tab:"all",profile:"",mediaType:"all",q:"",layout:localStorage.getItem("kit.hub_layout")||"masonry",density:localStorage.getItem("kit.hub_density")||"md",mobFilterOpen:false,selectMode:false,selected:new Set(),jobs:[],counts:null,profiles:[],storage:null,loading:false,lbJob:null,lbIndex:0,lbSlides:[],lbSlideIdx:-1,lbInfoOpen:window.innerWidth>760};
 const reducedMotionQuery=window.matchMedia?window.matchMedia("(prefers-reduced-motion: reduce)"):null;
 
 // Unified Menu State & Backdrop Management
-let langOpen=false,userOpen=false,selectOpen=false;
+let projOpen=false,userOpen=false,selectOpen=false;
 const dropdownBackdrop=$("dropdown-backdrop");
+const projDropdown=$("proj-dropdown"),projTrigger=$("proj-trigger"),projPopover=$("proj-popover");
 
 function updateMenuBackdrop(){
- const anyHeaderOpen=langOpen||userOpen;
+ const anyHeaderOpen=projOpen||userOpen;
  if(dropdownBackdrop)dropdownBackdrop.style.display=anyHeaderOpen?"block":"none";
  const f=$("comfy-frame");
  if(f)f.style.pointerEvents=anyHeaderOpen?"none":"";
 }
+function toggleProjMenu(force){
+ projOpen=force!==undefined?force:!projOpen;
+ if(projOpen){
+  if(selectOpen)toggleSelect(false);
+  if(userOpen)toggleUserMenu(false);
+  renderProjectSwitcherUI();
+  if(typeof refreshProjects==="function")refreshProjects();
+ }
+ if(projPopover)projPopover.classList.toggle("open",projOpen);
+ if(projDropdown)projDropdown.classList.toggle("proj-open",projOpen);
+ if(projTrigger)projTrigger.setAttribute("aria-expanded",projOpen);
+ updateMenuBackdrop();
+}
 function closeAllMenus(){
  if(selectOpen)toggleSelect(false);
- if(langOpen)toggleLangMenu(false);
+ if(projOpen)toggleProjMenu(false);
  if(userOpen)toggleUserMenu(false);
 }
 if(dropdownBackdrop){
  dropdownBackdrop.addEventListener("pointerdown",e=>{
   e.preventDefault();
-  toggleLangMenu(false);
+  toggleProjMenu(false);
   toggleUserMenu(false);
  });
 }
-
-// Language Dropdown Menu Implementation
-const langBtn=$("lang-btn"),langPopover=$("lang-popover"),langDropdown=$("lang-dropdown");
-function toggleLangMenu(force){
- langOpen=force!==undefined?force:!langOpen;
- if(langOpen){
-  if(selectOpen)toggleSelect(false);
-  if(userOpen)toggleUserMenu(false);
- }
- langPopover.classList.toggle("open",langOpen);
- langDropdown.classList.toggle("lang-open",langOpen);
- langBtn.setAttribute("aria-expanded",langOpen);
- updateMenuBackdrop();
+if(projTrigger){
+ projTrigger.onclick=(e)=>{e.stopPropagation();toggleProjMenu();};
 }
+
 function setLanguage(l){
  lang=l;
  localStorage.setItem("kit.lang",lang);
@@ -1305,19 +1463,33 @@ function setLanguage(l){
  renderCustomSelect();
 }
 function updateLanguageUI(){
- $("ltext").textContent=lang==="zh"?"简体中文":"English";
- $("opt-lang-zh").classList.toggle("active",lang==="zh");
- $("opt-lang-en").classList.toggle("active",lang==="en");
- if($("copy-ai-prompt-txt"))$("copy-ai-prompt-txt").textContent=lang==="zh"?"复制 AI Agent 接入指令":"Copy Prompt for AI Agent";
- if($("copy-modal-prompt-txt"))$("copy-modal-prompt-txt").textContent=lang==="zh"?"复制完整 AI Agent 提示词":"Copy Complete AI Prompt";
- if($("copy-cmd-btn"))$("copy-cmd-btn").textContent=lang==="zh"?"复制命令":"Copy";
- if($("cli-help-tip"))$("cli-help-tip").textContent=lang==="zh"?"复制指令给 Cursor / Claude Code，或终端运行命令一键配对":"Copy prompt to Cursor / Claude, or run CLI command to pair in 1 click";
+ const zh=lang==="zh";
+ if($("menu-lang-zh"))$("menu-lang-zh").classList.toggle("active",zh);
+ if($("menu-lang-en"))$("menu-lang-en").classList.toggle("active",!zh);
+ if($("menu-theme-lbl"))$("menu-theme-lbl").textContent=zh?"外观主题":"Appearance";
+ if($("menu-theme-light"))$("menu-theme-light").textContent=zh?"浅色":"Light";
+ if($("menu-theme-dark"))$("menu-theme-dark").textContent=zh?"深色":"Dark";
+ if($("menu-lang-lbl"))$("menu-lang-lbl").textContent=zh?"界面语言":"Language";
+ if($("menu-notify-txt"))$("menu-notify-txt").textContent=zh?"通知与推送设置":"Notifications";
+ if($("menu-agents-title"))$("menu-agents-title").textContent=zh?"已绑定的 AI Agent":"Connected AI Agents";
+ if($("copy-ai-prompt-txt"))$("copy-ai-prompt-txt").textContent=zh?"复制 AI Agent 接入指令":"Copy Prompt for AI Agent";
+ if($("copy-modal-prompt-txt"))$("copy-modal-prompt-txt").textContent=zh?"复制完整 AI Agent 提示词":"Copy Complete AI Prompt";
+ if($("copy-cmd-btn"))$("copy-cmd-btn").textContent=zh?"复制命令":"Copy";
+ if($("cli-help-tip"))$("cli-help-tip").textContent=zh?"复制指令给 Cursor / Claude Code，或终端运行命令一键配对":"Copy prompt to Cursor / Claude, or run CLI command to pair in 1 click";
+ if(typeof renderProjectSwitcherUI==="function")renderProjectSwitcherUI();
  if(typeof updateArchiveLanguageUI==="function")updateArchiveLanguageUI();
 }
-langBtn.onclick=(e)=>{e.stopPropagation();toggleLangMenu()};
-$("opt-lang-zh").onclick=(e)=>{e.stopPropagation();setLanguage("zh");toggleLangMenu(false)};
-$("opt-lang-en").onclick=(e)=>{e.stopPropagation();setLanguage("en");toggleLangMenu(false)};
-updateLanguageUI();
+if($("menu-lang-zh"))$("menu-lang-zh").onclick=(e)=>{e.stopPropagation();setLanguage("zh");};
+if($("menu-lang-en"))$("menu-lang-en").onclick=(e)=>{e.stopPropagation();setLanguage("en");};
+if($("menu-notify-btn"))$("menu-notify-btn").onclick=(e)=>{
+ e.stopPropagation();
+ toggleUserMenu(false);
+ if(window.kitStudio&&typeof window.kitStudio.openNotifyModal==="function"){
+  window.kitStudio.openNotifyModal();
+ }else if($("notify-modal")){
+  $("notify-modal").showModal();
+ }
+};
 
 // User Account & Connected Agents Popover Implementation
 const userBtn=$("user-btn"),userPopover=$("user-popover"),userDropdown=$("user-dropdown");
@@ -1325,8 +1497,9 @@ let currentUser=null;
 function toggleUserMenu(force){
  userOpen=force!==undefined?force:!userOpen;
  if(userOpen){
-  if(langOpen)toggleLangMenu(false);
+  if(projOpen)toggleProjMenu(false);
   if(selectOpen)toggleSelect(false);
+  syncThemeMenuUI();
   loadAgentTokens();
  }
  userPopover.classList.toggle("open",userOpen);
@@ -1335,20 +1508,24 @@ function toggleUserMenu(force){
  updateMenuBackdrop();
 }
 function updateUserUI(you){
- if(!you||!you.email)return;
- currentUser=you;
  userDropdown.style.display="inline-flex";
- $("user-email-text").textContent=you.email;
- $("user-full-email").textContent=you.email;
- const isOwner=!!you.owner;
+ const hasNamedUser=Boolean(you&&you.email&&you.auth_mode!=="none");
+ currentUser=you||null;
+ const dispEmail=(you&&you.email)?(you.auth_mode==="none"?(lang==="zh"?"本地控制台":"Local Console"):you.email):(lang==="zh"?"本地控制台":"Local Console");
+ $("user-email-text").textContent=hasNamedUser?you.email:"";
+ $("user-full-email").textContent=dispEmail;
+ const isOwner=you?!!you.owner:true;
  const roleBadge=$("user-role-badge");
- roleBadge.textContent=isOwner?"Owner":"Member";
- roleBadge.className="badge-role "+(isOwner?"badge-owner":"badge-member");
+ if(roleBadge){
+  roleBadge.hidden=!hasNamedUser;
+  roleBadge.textContent=isOwner?"Owner":"Member";
+  roleBadge.className="badge-role "+(isOwner?"badge-owner":"badge-member");
+ }
  $("user-role-tag").textContent=isOwner?(lang==="zh"?"系统管理员 (具备全部权限)":"Admin (Full Access)"):(lang==="zh"?"协作者 (查询与绘图)":"Member (Query & Generate)");
  if($("cli-auth-cmd"))$("cli-auth-cmd").textContent=`ckit auth ${window.location.origin}`;
  const localActs=$("local-auth-actions");
  if(localActs){
-  localActs.style.display=(you.auth_mode==="local")?"flex":"none";
+  localActs.style.display=(you&&you.auth_mode==="local")?"flex":"none";
   if($("open-passwd-btn"))$("open-passwd-btn").textContent=lang==="zh"?"修改密码":"Change Password";
   if($("logout-btn"))$("logout-btn").textContent=lang==="zh"?"退出登录":"Sign Out";
  }
@@ -1454,12 +1631,17 @@ function showToast(msg){
   toast=document.createElement("div");
   toast.id="ai-toast";
   toast.className="ai-toast";
+  toast.setAttribute("popover","manual");
   document.body.appendChild(toast);
  }
  toast.textContent=msg;
+ try{if(typeof toast.showPopover==="function"){toast.hidePopover?.();toast.showPopover();}}catch(_){}
  toast.classList.add("show");
  clearTimeout(window.__toastTimer);
- window.__toastTimer=setTimeout(()=>{toast.classList.remove("show")},3500);
+ window.__toastTimer=setTimeout(()=>{
+  toast.classList.remove("show");
+  setTimeout(()=>{if(!toast.classList.contains("show")){try{toast.hidePopover?.();}catch(_){}}},260);
+ },3500);
 }
 
 function generateAIPrompt(token,clientName){
@@ -1878,7 +2060,13 @@ async function api(p,o){
   window.location.replace("/login?next="+encodeURIComponent(window.location.pathname+window.location.search));
   throw new Error(j.message||"请先登录");
  }
- if(!r.ok)throw new Error(j.message||r.status);
+ if(!r.ok){
+  const err=new Error(j.message||j.error||String(r.status));
+  err.status=r.status;
+  err.code=j.error||"";
+  err.projectId=j.project_id||"";
+  throw err;
+ }
  return j;
 }
 function fmt(s){s=Math.max(0,Math.round(s));return s>=3600?`${Math.floor(s/3600)}h ${Math.floor(s%3600/60)}m`:s>=60?`${Math.floor(s/60)}m ${s%60}s`:`${s}s`}
@@ -1901,7 +2089,7 @@ const profTrigger=$("prof-trigger"),profPopover=$("prof-popover"),profItems=$("p
 function toggleSelect(force){
  selectOpen=force!==undefined?force:!selectOpen;
  if(selectOpen){
-  if(langOpen)toggleLangMenu(false);
+  if(projOpen)toggleProjMenu(false);
   if(userOpen)toggleUserMenu(false);
  }
  profPopover.classList.toggle("open",selectOpen);
@@ -1940,7 +2128,7 @@ if(selBackdrop){
 document.addEventListener("pointerdown",e=>{
  const inWidget=(t)=>t instanceof Node&&(customSelect&&(customSelect.contains(t)||(profLabel&&profLabel.contains(t))));
  if(selectOpen&&(!e.target||!inWidget(e.target)))toggleSelect(false);
- if(langOpen&&(!e.target||(e.target instanceof Node&&!langDropdown.contains(e.target))))toggleLangMenu(false);
+ if(projOpen&&(!e.target||(e.target instanceof Node&&projDropdown&&!projDropdown.contains(e.target))))toggleProjMenu(false);
  if(userOpen&&(!e.target||(e.target instanceof Node&&!userDropdown.contains(e.target))))toggleUserMenu(false);
 });
 window.addEventListener("blur",()=>{
@@ -2024,7 +2212,7 @@ function formatReason(r){
 
 function render(){
  if(!S)return;
- if(S.you&&S.you.email)updateUserUI(S.you);
+ updateUserUI(S.you||null);
  const serverNow = S.server_time ? S.server_time + ((Date.now() - (render.lastSyncTime || Date.now())) / 1000) : (Date.now() / 1000);
  const st=S.state,waking=BOOT.includes(st)||st==="switching",now=serverNow;
  if(st!==lastSt){if(st==="switching"||st==="allocating"){render.maxPct=0;}stageT[st]=now;lastSt=st;window.kitBg&&kitBg.set({amp:waking?1.6:1})}
@@ -2328,7 +2516,7 @@ function render(){
      const canStop=S.can_stop!==false;
      pStopBtn.disabled=!canStop;
      if(!pStopBtn.classList.contains("confirming")){
-      $("panel-stop-txt").textContent=lang==="zh"?"关机 · 释放 GPU":"Stop · Release GPU";
+      $("panel-stop-txt").textContent=lang==="zh"?"关机":"Stop";
      }
     }else{
      pStopBtn.style.display="none";
@@ -2380,7 +2568,7 @@ function resetPanelStop(){
  if(panelConfirmTimer){clearTimeout(panelConfirmTimer);panelConfirmTimer=null;}
  const btn=$("panel-stop-btn"),txt=$("panel-stop-txt");
  if(btn){btn.classList.remove("confirming");btn.disabled=(S&&S.can_stop===false);}
- if(txt){txt.textContent=lang==="zh"?"关机 · 释放 GPU":"Stop · Release GPU";}
+ if(txt){txt.textContent=lang==="zh"?"关机":"Stop";}
 }
 const pStopBtn=$("panel-stop-btn");
 if(pStopBtn){
@@ -2390,7 +2578,7 @@ if(pStopBtn){
   if(btn.disabled||(S&&S.can_stop===false))return;
   if(!btn.classList.contains("confirming")){
    btn.classList.add("confirming");
-   txt.textContent=lang==="zh"?"再次点击确认关机":"Confirm Stop?";
+   txt.textContent=lang==="zh"?"确认关机":"Confirm?";
    panelConfirmTimer=setTimeout(resetPanelStop,4000);
    return;
   }
@@ -2420,6 +2608,7 @@ function connect(){
  es.addEventListener("progress",e=>{if(S){S.progress=JSON.parse(e.data);render()}});
  es.addEventListener("job",()=>{
   api("/_gate/status?cid="+encodeURIComponent(cid)).then(fresh=>{S=Object.assign({},S||{},fresh);render()}).catch(()=>{});
+  if(typeof refreshProjects==="function")refreshProjects();
   if(typeof scheduleArchiveRefresh==="function")scheduleArchiveRefresh();
   if(window.kitStudio)window.kitStudio.onJobEvent();
  });
@@ -2440,8 +2629,582 @@ function enableDialogLightDismissFallback(dlg){
 enableDialogLightDismissFallback(archiveModal);
 enableDialogLightDismissFallback(lightboxModal);
 enableDialogLightDismissFallback($("notify-modal"));
+enableDialogLightDismissFallback($("proj-create-modal"));
+enableDialogLightDismissFallback($("proj-unlock-modal"));
+enableDialogLightDismissFallback($("proj-move-modal"));
 window.openArchiveModal=openArchiveModal;
 window.openLightbox=openLightbox;
+
+// ── Multi-Project Asset Vault Controller ──
+const PROJECT_COLORS=["#10B981","#F59E0B","#0EA5E9","#8B5CF6","#EC4899","#EF4444"];
+function projectModeLabel(mode){
+ const zh=lang==="zh";
+ if(mode==="vault")return zh?"离线加密":"Offline Vault";
+ if(mode==="passcode")return zh?"常规加密":"Passcode";
+ return zh?"开放存储":"Open";
+}
+function projectDisplayName(p){
+ if(!p)return lang==="zh"?"默认项目":"Default Project";
+ if(p.id==="default"&&p.name==="默认项目"&&lang!=="zh")return"Default Project";
+ return p.name||p.id;
+}
+function findProjectById(pid){
+ return (projectState.list||[]).find(p=>p.id===pid)||null;
+}
+function getActiveProjectObj(){
+ return findProjectById(projectState.activeId)||projectState.list[0]||{id:"default",name:"默认项目",color:"#10B981",mode:"open",is_system:true,unlocked:true};
+}
+function getSelectedArchiveProject(){
+ return findProjectById(archiveState.projectId)||getActiveProjectObj();
+}
+
+function renderProjectSwitcherUI(){
+ const zh=lang==="zh";
+ const act=getActiveProjectObj();
+ if($("proj-trigger-dot"))$("proj-trigger-dot").style.background=act.color||"#10B981";
+ if($("proj-trigger-name"))$("proj-trigger-name").textContent=projectDisplayName(act);
+ const tagEl=$("proj-trigger-tag");
+ if(tagEl){
+  if(act.mode==="open"){
+   tagEl.hidden=true;
+  }else{
+   tagEl.hidden=false;
+   tagEl.textContent=projectModeLabel(act.mode);
+   tagEl.className="proj-mode-tag mode-"+act.mode;
+  }
+ }
+ if($("proj-trigger"))$("proj-trigger").title=zh?`当前项目：${projectDisplayName(act)}（${projectModeLabel(act.mode)}）`:`Active project: ${projectDisplayName(act)}`;
+ if($("proj-search-inp"))$("proj-search-inp").placeholder=zh?"搜索项目…":"Search projects…";
+ if($("proj-new-btn"))$("proj-new-btn").textContent=zh?"+ 新建":"+ New";
+
+ const listEl=$("proj-popover-list");
+ if(listEl){
+  const q=(projectState.searchQuery||"").trim().toLowerCase();
+  const rows=(projectState.list||[]).filter(p=>!q||projectDisplayName(p).toLowerCase().includes(q));
+  if(!rows.length){
+   listEl.innerHTML=`<div class="empty-tokens">${zh?"无匹配项目":"No matching projects"}</div>`;
+  }else{
+   listEl.innerHTML=rows.map(p=>{
+    const isAct=p.id===act.id;
+    const rightHtml=!p.unlocked
+     ?`<span title="${zh?"已锁定":"Locked"}">🔒</span>`
+     :`<span>${Number(p.total_jobs||0)}</span>${isAct?`<span style="color:var(--y)">✓</span>`:""}`;
+    return `
+     <button type="button" class="proj-row-btn ${isAct?"active":""}" data-top-proj="${escapeHtml(p.id)}">
+       <span class="proj-row-left">
+         <span class="proj-dot" style="background:${escapeHtml(p.color||"#10B981")}"></span>
+         <span class="proj-row-texts">
+           <span class="proj-row-name">${escapeHtml(projectDisplayName(p))}</span>
+           <span class="proj-row-sub">${escapeHtml(projectModeLabel(p.mode))}</span>
+         </span>
+       </span>
+       <span class="proj-row-right">${rightHtml}</span>
+     </button>`;
+   }).join("");
+   listEl.querySelectorAll("[data-top-proj]").forEach(btn=>{
+    btn.onclick=(e)=>{
+     e.stopPropagation();
+     const pid=btn.dataset.topProj;
+     toggleProjMenu(false);
+     switchActiveProject(pid);
+    };
+   });
+  }
+ }
+ renderArchiveProjectListUI();
+}
+
+function renderArchiveProjectListUI(){
+ const zh=lang==="zh";
+ if($("arch-proj-side-title"))$("arch-proj-side-title").textContent=zh?"项目":"Projects";
+ if($("arch-proj-new-btn"))$("arch-proj-new-btn").textContent=zh?"+ 新建":"+ New";
+ if($("arch-proj-search"))$("arch-proj-search").placeholder=zh?"筛选项目…":"Filter projects…";
+
+ const cur=getSelectedArchiveProject();
+ archiveState.projectId=cur.id;
+ if($("arch-cur-proj-dot"))$("arch-cur-proj-dot").style.background=cur.color||"#10B981";
+ if($("arch-cur-proj-name"))$("arch-cur-proj-name").textContent=projectDisplayName(cur);
+ if($("arch-cur-proj-mode")){
+  $("arch-cur-proj-mode").textContent=projectModeLabel(cur.mode);
+  $("arch-cur-proj-mode").className="proj-mode-tag"+(cur.mode!=="open"?` mode-${cur.mode}`:"");
+ }
+ const canLock=Boolean(cur.mode!=="open"&&cur.unlocked);
+ const canDel=Boolean(!cur.is_system&&cur.unlocked);
+ ["arch-proj-lock-btn","arch-mob-lock-btn"].forEach(id=>{
+  const b=$(id);
+  if(b){b.hidden=!canLock;b.textContent=zh?"锁定":"Lock";}
+ });
+ ["arch-proj-del-btn","arch-mob-del-proj-btn"].forEach(id=>{
+  const b=$(id);
+  if(b){b.hidden=!canDel;b.textContent=zh?"删除项目":"Delete Project";}
+ });
+
+ const sideList=$("arch-proj-list");
+ if(sideList){
+  const q=(projectState.sideSearchQuery||"").trim().toLowerCase();
+  const rows=(projectState.list||[]).filter(p=>!q||projectDisplayName(p).toLowerCase().includes(q));
+  sideList.innerHTML=rows.map(p=>{
+   const isSel=p.id===cur.id;
+   const rightHtml=!p.unlocked?`<span>🔒</span>`:`<span>${Number(p.total_jobs||0)}</span>`;
+   return `
+    <button type="button" class="proj-row-btn ${isSel?"active":""}" data-arch-proj="${escapeHtml(p.id)}">
+      <span class="proj-row-left">
+        <span class="proj-dot" style="background:${escapeHtml(p.color||"#10B981")}"></span>
+        <span class="proj-row-texts">
+          <span class="proj-row-name">${escapeHtml(projectDisplayName(p))}</span>
+          <span class="proj-row-sub">${escapeHtml(projectModeLabel(p.mode))}</span>
+        </span>
+      </span>
+      <span class="proj-row-right">${rightHtml}</span>
+    </button>`;
+  }).join("");
+  sideList.querySelectorAll("[data-arch-proj]").forEach(btn=>{
+   btn.onclick=()=>selectArchiveProject(btn.dataset.archProj);
+  });
+ }
+
+ const mobStrip=$("arch-mob-proj-list");
+ if(mobStrip){
+  mobStrip.innerHTML=(projectState.list||[]).map(p=>{
+   const isSel=p.id===cur.id;
+   const lockMark=!p.unlocked?"🔒 ":"";
+   return `<button type="button" class="arch-mob-proj-pill ${isSel?"active":""}" data-arch-mob-proj="${escapeHtml(p.id)}"><span class="proj-dot" style="background:${escapeHtml(p.color||"#10B981")}"></span><span>${lockMark}${escapeHtml(projectDisplayName(p))}</span></button>`;
+  }).join("")+`<button type="button" class="arch-mob-proj-pill" id="arch-mob-new-proj-pill" style="color:var(--y);border-color:rgba(249,171,0,.45)">${zh?"+ 新建":"+ New"}</button>`;
+  mobStrip.querySelectorAll("[data-arch-mob-proj]").forEach(btn=>{
+   btn.onclick=()=>selectArchiveProject(btn.dataset.archMobProj);
+  });
+  const mobNew=$("arch-mob-new-proj-pill");
+  if(mobNew)mobNew.onclick=()=>openCreateProjectModal();
+ }
+}
+
+async function refreshProjects(){
+ try{
+  const prevActive=projectState.activeId;
+  const res=await api("/_gate/projects");
+  if(Array.isArray(res.projects)&&res.projects.length)projectState.list=res.projects;
+  if(res.active_project_id)projectState.activeId=res.active_project_id;
+  if(!findProjectById(archiveState.projectId))archiveState.projectId=projectState.activeId;
+  renderProjectSwitcherUI();
+  if(archiveModal&&archiveModal.open){
+   const curArch=getSelectedArchiveProject();
+   if(curArch&&!curArch.unlocked){
+    archiveState.jobs=[];
+    archiveState.counts=null;
+    archiveState.profiles=[];
+    clearArchiveSelectionUI();
+    renderArchiveSummary();
+    renderArchiveProfiles();
+    renderArchiveGrid();
+   }
+  }
+  if(prevActive!==projectState.activeId&&window.kitStudio?.onProjectChanged){
+   window.kitStudio.onProjectChanged();
+  }
+ }catch(e){console.warn("refreshProjects:",e)}
+}
+
+async function switchActiveProject(pid){
+ const p=findProjectById(pid);
+ if(!p)return;
+ if(!p.unlocked){
+  openUnlockProjectModal(pid,true);
+  return;
+ }
+ try{
+  const prevActive=projectState.activeId;
+  const res=await api("/_gate/projects/active",{method:"POST",body:JSON.stringify({project_id:pid})});
+  projectState.activeId=res.active_project_id||pid;
+  archiveState.projectId=projectState.activeId;
+  renderProjectSwitcherUI();
+  if(archiveModal&&archiveModal.open){
+   clearArchiveSelectionUI();
+   refreshArchiveAll();
+  }
+  if(prevActive!==projectState.activeId&&window.kitStudio?.onProjectChanged){
+   window.kitStudio.onProjectChanged();
+  }
+ }catch(err){
+  if(err&&err.status===423){
+   await refreshProjects();
+   openUnlockProjectModal(pid,true);
+  }else{
+   showToast(err.message);
+  }
+ }
+}
+
+function selectArchiveProject(pid){
+ const p=findProjectById(pid);
+ if(!p)return;
+ archiveState.projectId=p.id;
+ archiveState.profile="";
+ clearArchiveSelectionUI();
+ if($("arch-gate-err")){$("arch-gate-err").style.display="none";$("arch-gate-err").textContent="";}
+ if($("arch-gate-pwd"))$("arch-gate-pwd").value="";
+ renderArchiveProjectListUI();
+ if(!p.unlocked){
+  archiveState.jobs=[];
+  archiveState.counts=null;
+  archiveState.profiles=[];
+  renderArchiveSummary();
+  renderArchiveProfiles();
+  renderArchiveGrid();
+  setTimeout(()=>$("arch-gate-pwd")?.focus(),30);
+  return;
+ }
+ refreshArchiveAll();
+}
+
+async function lockProjectById(pid){
+ const p=findProjectById(pid);
+ if(!p||p.mode==="open")return;
+ const prevActive=projectState.activeId;
+ try{
+  const res=await api(`/_gate/projects/${encodeURIComponent(pid)}/lock`,{method:"POST",body:"{}"});
+  if(res.active_project_id)projectState.activeId=res.active_project_id;
+  await refreshProjects();
+  if(archiveState.projectId===pid){
+   archiveState.jobs=[];
+   archiveState.counts=null;
+   archiveState.profiles=[];
+   clearArchiveSelectionUI();
+   renderArchiveSummary();
+   renderArchiveProfiles();
+   renderArchiveGrid();
+  }
+  if(prevActive===pid&&window.kitStudio?.onProjectChanged){
+   window.kitStudio.onProjectChanged();
+  }
+  showToast(lang==="zh"?`已锁定「${projectDisplayName(p)}」`:`Locked "${projectDisplayName(p)}"`);
+ }catch(err){
+  showToast(err.message);
+ }
+}
+
+async function deleteProjectById(pid){
+ const p=findProjectById(pid);
+ if(!p||p.is_system)return;
+ const msg=lang==="zh"
+  ?`确定永久删除项目「${projectDisplayName(p)}」及其包含的全部作品文件吗？此操作不可恢复。`
+  :`Permanently delete project "${projectDisplayName(p)}" and all its media files?`;
+ if(!confirm(msg))return;
+ const prevActive=projectState.activeId;
+ try{
+  const res=await api(`/_gate/projects/${encodeURIComponent(pid)}`,{method:"DELETE"});
+  projectState.activeId=res.active_project_id||"default";
+  archiveState.projectId=projectState.activeId;
+  await refreshProjects();
+  if(archiveModal&&archiveModal.open)await refreshArchiveAll();
+  if(prevActive===pid&&window.kitStudio?.onProjectChanged){
+   window.kitStudio.onProjectChanged();
+  }
+  showToast(lang==="zh"?`已删除项目「${projectDisplayName(p)}」`:`Deleted "${projectDisplayName(p)}"`);
+ }catch(err){
+  showToast(err.message);
+ }
+}
+
+// Create Project Modal
+const projCreateModal=$("proj-create-modal");
+function renderCreateProjectForm(){
+ const zh=lang==="zh";
+ if($("proj-create-title"))$("proj-create-title").textContent=zh?"新建项目":"Create Project";
+ if($("proj-create-name-lbl"))$("proj-create-name-lbl").textContent=zh?"项目名称":"Project Name";
+ if($("proj-create-name"))$("proj-create-name").placeholder=zh?"例如：电商主图、私密人像…":"e.g. Product Shots, Private Vault…";
+ if($("proj-create-color-lbl"))$("proj-create-color-lbl").textContent=zh?"标签颜色":"Color";
+ if($("proj-create-mode-lbl"))$("proj-create-mode-lbl").textContent=zh?"存储方式":"Storage Mode";
+ if($("proj-create-cancel"))$("proj-create-cancel").textContent=zh?"取消":"Cancel";
+ if($("proj-create-submit"))$("proj-create-submit").textContent=zh?"创建":"Create";
+
+ const colorsEl=$("proj-create-colors");
+ if(colorsEl){
+  colorsEl.innerHTML=PROJECT_COLORS.map(c=>`<button type="button" class="proj-color-btn ${projectState.createColor===c?"active":""}" data-pcolor="${c}" style="background:${c}" aria-label="${c}"></button>`).join("");
+  colorsEl.querySelectorAll("[data-pcolor]").forEach(b=>{
+   b.onclick=()=>{projectState.createColor=b.dataset.pcolor;renderCreateProjectForm();};
+  });
+ }
+ const modes=[
+  ["open",zh?"开放存储":"Open",zh?"无需密码，直接读写":"No password, plaintext files"],
+  ["passcode",zh?"常规加密":"Passcode",zh?"需密码进入，源文件不加密":"Password gate, plaintext files on disk"],
+  ["vault",zh?"离线加密":"Offline Vault",zh?"源文件全加密，本地不存密钥":"Files encrypted at rest, zero key stored locally"]
+ ];
+ const modesEl=$("proj-create-modes");
+ if(modesEl){
+  modesEl.innerHTML=modes.map(([m,title,desc])=>`
+   <button type="button" class="proj-mode-card ${projectState.createMode===m?"active":""}" data-pmode="${m}">
+     <div>
+       <div class="proj-mode-card-title">${escapeHtml(title)}</div>
+       <div class="proj-mode-card-desc">${escapeHtml(desc)}</div>
+     </div>
+     ${projectState.createMode===m?`<span style="color:var(--y);font-weight:700">✓</span>`:""}
+   </button>`).join("");
+  modesEl.querySelectorAll("[data-pmode]").forEach(b=>{
+   b.onclick=()=>{projectState.createMode=b.dataset.pmode;renderCreateProjectForm();};
+  });
+ }
+ const secWrap=$("proj-create-secret-wrap");
+ if(secWrap){
+  const needSec=projectState.createMode!=="open";
+  secWrap.hidden=!needSec;
+  secWrap.style.display=needSec?"flex":"none";
+  if($("proj-create-pw1-lbl")){
+   $("proj-create-pw1-lbl").textContent=projectState.createMode==="vault"
+    ?(zh?"离线密钥（至少 6 位，丢失无法找回）":"Vault Key (min 6 chars, unrecoverable if lost)")
+    :(zh?"访问密码（至少 4 位）":"Passcode (min 4 chars)");
+  }
+  if($("proj-create-pw2-lbl")){
+   $("proj-create-pw2-lbl").textContent=projectState.createMode==="vault"?(zh?"确认密钥":"Confirm Key"):(zh?"确认密码":"Confirm Passcode");
+  }
+ }
+}
+function openCreateProjectModal(){
+ toggleProjMenu(false);
+ if(!projCreateModal)return;
+ projectState.createMode="open";
+ projectState.createColor=PROJECT_COLORS[projectState.list.length%PROJECT_COLORS.length]||"#10B981";
+ if($("proj-create-name"))$("proj-create-name").value="";
+ if($("proj-create-pw1"))$("proj-create-pw1").value="";
+ if($("proj-create-pw2"))$("proj-create-pw2").value="";
+ if($("proj-create-err")){$("proj-create-err").style.display="none";$("proj-create-err").textContent="";}
+ renderCreateProjectForm();
+ if(!projCreateModal.open)projCreateModal.showModal();
+ setTimeout(()=>$("proj-create-name")?.focus(),20);
+}
+if($("proj-new-btn"))$("proj-new-btn").onclick=(e)=>{e.stopPropagation();openCreateProjectModal();};
+if($("arch-proj-new-btn"))$("arch-proj-new-btn").onclick=()=>openCreateProjectModal();
+if($("proj-create-close"))$("proj-create-close").onclick=()=>projCreateModal?.close();
+if($("proj-create-cancel"))$("proj-create-cancel").onclick=()=>projCreateModal?.close();
+if($("proj-search-inp"))$("proj-search-inp").addEventListener("input",e=>{projectState.searchQuery=e.target.value;renderProjectSwitcherUI();});
+if($("arch-proj-search"))$("arch-proj-search").addEventListener("input",e=>{projectState.sideSearchQuery=e.target.value;renderArchiveProjectListUI();});
+if($("arch-proj-lock-btn"))$("arch-proj-lock-btn").onclick=()=>lockProjectById(archiveState.projectId);
+if($("arch-mob-lock-btn"))$("arch-mob-lock-btn").onclick=()=>lockProjectById(archiveState.projectId);
+if($("arch-proj-del-btn"))$("arch-proj-del-btn").onclick=()=>deleteProjectById(archiveState.projectId);
+if($("arch-mob-del-proj-btn"))$("arch-mob-del-proj-btn").onclick=()=>deleteProjectById(archiveState.projectId);
+
+if($("proj-create-form")){
+ $("proj-create-form").onsubmit=async(e)=>{
+  e.preventDefault();
+  const zh=lang==="zh";
+  const errBox=$("proj-create-err");
+  if(errBox){errBox.style.display="none";errBox.textContent="";}
+  const name=($("proj-create-name")?.value||"").trim();
+  const mode=projectState.createMode;
+  const pw1=$("proj-create-pw1")?.value||"";
+  const pw2=$("proj-create-pw2")?.value||"";
+  if(!name){
+   if(errBox){errBox.textContent=zh?"请输入项目名称":"Enter project name";errBox.style.display="block";}
+   return;
+  }
+  if(mode!=="open"){
+   const minLen=mode==="vault"?6:4;
+   if(pw1.length<minLen){
+    if(errBox){errBox.textContent=zh?`长度至少 ${minLen} 位`:`At least ${minLen} characters`;errBox.style.display="block";}
+    return;
+   }
+   if(pw1!==pw2){
+    if(errBox){errBox.textContent=zh?"两次输入不一致":"Entries do not match";errBox.style.display="block";}
+    return;
+   }
+  }
+  const subBtn=$("proj-create-submit");
+  if(subBtn)subBtn.disabled=true;
+  try{
+   const res=await api("/_gate/projects",{method:"POST",body:JSON.stringify({name,mode,color:projectState.createColor,secret:pw1,set_active:true})});
+   const created=res.project;
+   await refreshProjects();
+   if(created&&created.id){
+    projectState.activeId=created.id;
+    archiveState.projectId=created.id;
+   }
+   projCreateModal?.close();
+   renderProjectSwitcherUI();
+   if(archiveModal&&archiveModal.open){
+    clearArchiveSelectionUI();
+    await refreshArchiveAll();
+   }
+   if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+   showToast(zh?`已创建并切换至「${name}」`:`Created "${name}"`);
+  }catch(err){
+   if(errBox){errBox.textContent=err.message;errBox.style.display="block";}
+  }finally{
+   if(subBtn)subBtn.disabled=false;
+  }
+ };
+}
+
+// Unlock Project Modal + Inline Lock Gate
+const projUnlockModal=$("proj-unlock-modal");
+function openUnlockProjectModal(pid,setActive=false){
+ const p=findProjectById(pid);
+ if(!p||!projUnlockModal)return;
+ const zh=lang==="zh";
+ projectState.unlockTargetId=p.id;
+ projectState.unlockSetActive=Boolean(setActive);
+ if($("proj-unlock-title"))$("proj-unlock-title").textContent=zh?"解锁项目":"Unlock Project";
+ if($("proj-unlock-dot"))$("proj-unlock-dot").style.background=p.color||"#F59E0B";
+ if($("proj-unlock-name"))$("proj-unlock-name").textContent=projectDisplayName(p);
+ if($("proj-unlock-mode")){
+  $("proj-unlock-mode").textContent=projectModeLabel(p.mode);
+  $("proj-unlock-mode").className="proj-mode-tag mode-"+p.mode;
+ }
+ if($("proj-unlock-pw-lbl"))$("proj-unlock-pw-lbl").textContent=p.mode==="vault"?(zh?"离线密钥":"Vault Key"):(zh?"访问密码":"Passcode");
+ if($("proj-unlock-pw")){
+  $("proj-unlock-pw").value="";
+  $("proj-unlock-pw").placeholder=p.mode==="vault"?(zh?"输入离线密钥…":"Enter vault key…"):(zh?"输入访问密码…":"Enter passcode…");
+ }
+ if($("proj-unlock-err")){$("proj-unlock-err").style.display="none";$("proj-unlock-err").textContent="";}
+ if($("proj-unlock-cancel"))$("proj-unlock-cancel").textContent=zh?"取消":"Cancel";
+ if($("proj-unlock-submit"))$("proj-unlock-submit").textContent=zh?"解锁":"Unlock";
+ if(!projUnlockModal.open)projUnlockModal.showModal();
+ setTimeout(()=>$("proj-unlock-pw")?.focus(),20);
+}
+if($("proj-unlock-close"))$("proj-unlock-close").onclick=()=>projUnlockModal?.close();
+if($("proj-unlock-cancel"))$("proj-unlock-cancel").onclick=()=>projUnlockModal?.close();
+
+async function performProjectUnlock(pid,secret,setActive,errBox,submitBtn){
+ if(errBox){errBox.style.display="none";errBox.textContent="";}
+ if(submitBtn)submitBtn.disabled=true;
+ try{
+  const prevActive=projectState.activeId;
+  const res=await api(`/_gate/projects/${encodeURIComponent(pid)}/unlock`,{method:"POST",body:JSON.stringify({secret,set_active:Boolean(setActive)})});
+  await refreshProjects();
+  if(setActive&&res.active_project_id)projectState.activeId=res.active_project_id;
+  if(archiveModal&&archiveModal.open&&archiveState.projectId===pid){
+   await refreshArchiveAll();
+  }
+  renderProjectSwitcherUI();
+  if(prevActive!==projectState.activeId&&window.kitStudio?.onProjectChanged){
+   window.kitStudio.onProjectChanged();
+  }
+  return true;
+ }catch(err){
+  if(errBox){errBox.textContent=err.message;errBox.style.display="block";}
+  return false;
+ }finally{
+  if(submitBtn)submitBtn.disabled=false;
+ }
+}
+
+if($("proj-unlock-form")){
+ $("proj-unlock-form").onsubmit=async(e)=>{
+  e.preventDefault();
+  const pid=projectState.unlockTargetId;
+  const pw=$("proj-unlock-pw")?.value||"";
+  const ok=await performProjectUnlock(pid,pw,projectState.unlockSetActive,$("proj-unlock-err"),$("proj-unlock-submit"));
+  if(ok){
+   projUnlockModal?.close();
+   const p=findProjectById(pid);
+   showToast(lang==="zh"?`已解锁「${projectDisplayName(p)}」`:`Unlocked "${projectDisplayName(p)}"`);
+  }
+ };
+}
+if($("arch-gate-form")){
+ $("arch-gate-form").onsubmit=async(e)=>{
+  e.preventDefault();
+  const pid=archiveState.projectId;
+  const pw=$("arch-gate-pwd")?.value||"";
+  const ok=await performProjectUnlock(pid,pw,false,$("arch-gate-err"),$("arch-gate-submit"));
+  if(ok){
+   if($("arch-gate-pwd"))$("arch-gate-pwd").value="";
+   const p=findProjectById(pid);
+   showToast(lang==="zh"?`已解锁「${projectDisplayName(p)}」`:`Unlocked "${projectDisplayName(p)}"`);
+  }
+ };
+}
+
+// Move Jobs to Project Modal
+const projMoveModal=$("proj-move-modal");
+function renderMoveProjectsList(){
+ const zh=lang==="zh";
+ const listEl=$("proj-move-list");
+ if(!listEl)return;
+ const candidates=(projectState.list||[]).filter(p=>p.id!==archiveState.projectId);
+ if(!candidates.some(p=>p.id===projectState.moveTargetId&&p.unlocked)){
+  const firstUnlocked=candidates.find(p=>p.unlocked);
+  projectState.moveTargetId=firstUnlocked?firstUnlocked.id:"";
+ }
+ if(!candidates.length){
+  listEl.innerHTML=`<div class="empty-tokens">${zh?"暂无其他目标项目，请先新建项目":"No other projects yet; create one first."}</div>`;
+ }else{
+  listEl.innerHTML=candidates.map(p=>{
+   const isSel=p.unlocked&&p.id===projectState.moveTargetId;
+   return `
+    <button type="button" class="proj-move-item ${isSel?"active":""}" data-move-pid="${escapeHtml(p.id)}" ${p.unlocked?"":"disabled"}>
+      <span class="proj-row-left">
+        <span class="proj-dot" style="background:${escapeHtml(p.color||"#10B981")}"></span>
+        <span class="proj-row-texts">
+          <span class="proj-row-name">${escapeHtml(projectDisplayName(p))}</span>
+          <span class="proj-row-sub">${escapeHtml(projectModeLabel(p.mode))}</span>
+        </span>
+      </span>
+      <span class="proj-row-right">${!p.unlocked?(zh?"🔒 需先解锁":"🔒 Locked"):(isSel?`<span style="color:var(--y)">✓</span>`:"")}</span>
+    </button>`;
+  }).join("");
+  listEl.querySelectorAll("[data-move-pid]").forEach(btn=>{
+   btn.onclick=()=>{projectState.moveTargetId=btn.dataset.movePid;renderMoveProjectsList();};
+  });
+ }
+ if($("proj-move-submit"))$("proj-move-submit").disabled=!projectState.moveTargetId;
+}
+function openMoveJobsModal(){
+ const ids=pruneHiddenArchiveSelection();
+ syncArchiveControlsUI();
+ if(!ids.length||!projMoveModal)return;
+ const zh=lang==="zh";
+ if($("proj-move-title"))$("proj-move-title").textContent=zh?"移动到项目":"Move to Project";
+ if($("proj-move-desc"))$("proj-move-desc").textContent=zh?`将已选的 ${ids.length} 项作品移至目标项目：`:`Move ${ids.length} selected item(s) to:`;
+ if($("proj-move-cancel"))$("proj-move-cancel").textContent=zh?"取消":"Cancel";
+ if($("proj-move-submit"))$("proj-move-submit").textContent=zh?"移动":"Move";
+ if($("proj-move-err")){$("proj-move-err").style.display="none";$("proj-move-err").textContent="";}
+ renderMoveProjectsList();
+ if(!projMoveModal.open)projMoveModal.showModal();
+}
+if($("proj-move-close"))$("proj-move-close").onclick=()=>projMoveModal?.close();
+if($("proj-move-cancel"))$("proj-move-cancel").onclick=()=>projMoveModal?.close();
+if($("proj-move-submit")){
+ $("proj-move-submit").onclick=async()=>{
+  const ids=pruneHiddenArchiveSelection();
+  const targetId=projectState.moveTargetId;
+  if(!ids.length||!targetId)return;
+  const btn=$("proj-move-submit");
+  const errBox=$("proj-move-err");
+  if(errBox){errBox.style.display="none";errBox.textContent="";}
+  btn.disabled=true;
+  try{
+   const res=await api("/_gate/jobs/move",{method:"POST",body:JSON.stringify({job_ids:ids,target_project_id:targetId})});
+   archiveState.selected.clear();
+   archiveState.selectMode=false;
+   projMoveModal?.close();
+   await Promise.all([refreshProjects(),refreshArchiveAll()]);
+   if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+   const tgt=findProjectById(targetId);
+   showToast(lang==="zh"?`已移动 ${res.moved||ids.length} 项至「${projectDisplayName(tgt)}」`:`Moved ${res.moved||ids.length} item(s)`);
+  }catch(err){
+   if(errBox){errBox.textContent=err.message;errBox.style.display="block";}
+  }finally{
+   btn.disabled=false;
+  }
+ };
+}
+
+window.kitProjects={
+ getActiveProjectId:()=>projectState.activeId||"default",
+ getProjects:()=>projectState.list||[],
+ refreshProjects,
+ switchActiveProject,
+ openCreateModal:openCreateProjectModal,
+ openUnlockModal:openUnlockProjectModal,
+ async handleLockedError(pid){
+  await refreshProjects();
+  const target=findProjectById(pid);
+  if(target&&!target.unlocked){
+   openUnlockProjectModal(target.id,true);
+  }else{
+   showToast(lang==="zh"?"项目已自动锁定，请重新解锁":"Project auto-locked; please unlock again");
+  }
+ }
+};
 
 function updateArchiveLanguageUI(){
  const zh=lang==="zh";
@@ -2475,11 +3238,12 @@ function updateArchiveLanguageUI(){
   if(bs[1])bs[1].textContent=zh?"2列":"2-Col";
   if(bs[2])bs[2].textContent=zh?"单列":"1-Col";
  }
- if($("arch-select-btn"))$("arch-select-btn").textContent=zh?"批量选择":"Select";
+ if($("arch-select-btn"))$("arch-select-btn").textContent=zh?"选择":"Select";
  if($("arch-mob-filter-btn"))$("arch-mob-filter-btn").textContent=zh?"筛选":"Filter";
  if($("arch-mob-select-btn"))$("arch-mob-select-btn").textContent=zh?"选择":"Select";
  if($("arch-b-all"))$("arch-b-all").textContent=zh?"全选":"All";
  if($("arch-b-pin"))$("arch-b-pin").textContent=zh?"收藏":"Pin";
+ if($("arch-b-move"))$("arch-b-move").textContent=zh?"移动":"Move";
  if($("arch-b-del"))$("arch-b-del").textContent=zh?"删除":"Delete";
  if($("arch-b-exit"))$("arch-b-exit").textContent=zh?"退出":"Done";
  if($("lightbox-title"))$("lightbox-title").textContent=t("lb_title");
@@ -2595,9 +3359,16 @@ function renderArchiveSummary(){
    bInfo.style.color="";
   }
  }
- const q=st.counts||st.queue||(S&&S.queue)||{};
+ const curProj=getSelectedArchiveProject();
+ if(curProj&&!curProj.unlocked){
+  if($("arch-cnt-completed"))$("arch-cnt-completed").textContent="—";
+  if($("arch-cnt-active"))$("arch-cnt-active").textContent=String(curProj.active_jobs||0);
+  if($("arch-cnt-pinned"))$("arch-cnt-pinned").textContent="—";
+  return;
+ }
+ const q=archiveState.counts||st.counts||st.queue||(S&&S.queue)||{};
  const activeCnt=(Number(q.queued)||0)+(Number(q.running)||0)+(Number(q.archiving)||0)+(Number(q.interrupted)||0)+(Number(q.failed)||0)+(Number(q.canceled)||0);
- const pinCnt=(archiveState.jobs||[]).filter(j=>j.pinned).length;
+ const pinCnt=curProj&&curProj.pinned_jobs!=null?Number(curProj.pinned_jobs):(archiveState.jobs||[]).filter(j=>j.pinned).length;
  if($("arch-cnt-completed"))$("arch-cnt-completed").textContent=String(q.completed||0);
  if($("arch-cnt-active"))$("arch-cnt-active").textContent=String(activeCnt);
  if($("arch-cnt-pinned"))$("arch-cnt-pinned").textContent=String(pinCnt);
@@ -2683,7 +3454,37 @@ function pruneHiddenArchiveSelection(visibleJobs){
 
 function renderArchiveGrid(){
  const grid=$("arch-grid");
+ const gate=$("arch-lock-gate");
  if(!grid)return;
+ const curProj=getSelectedArchiveProject();
+ const zh=lang==="zh";
+ if(curProj&&!curProj.unlocked){
+  archiveState.selectMode=false;
+  archiveState.selected.clear();
+  syncArchiveControlsUI();
+  grid.hidden=true;
+  grid.innerHTML="";
+  if(gate){
+   gate.hidden=false;
+   if($("arch-gate-title"))$("arch-gate-title").textContent=projectDisplayName(curProj);
+   if($("arch-gate-mode")){
+    $("arch-gate-mode").textContent=projectModeLabel(curProj.mode);
+    $("arch-gate-mode").className="proj-mode-tag mode-"+curProj.mode;
+   }
+   if($("arch-gate-desc")){
+    $("arch-gate-desc").textContent=curProj.mode==="vault"
+     ?(zh?"输入离线密钥解锁查看":"Enter vault key to unlock")
+     :(zh?"输入访问密码解锁查看":"Enter passcode to unlock");
+   }
+   if($("arch-gate-pwd")){
+    $("arch-gate-pwd").placeholder=curProj.mode==="vault"?(zh?"输入离线密钥…":"Enter vault key…"):(zh?"输入访问密码…":"Enter passcode…");
+   }
+   if($("arch-gate-submit"))$("arch-gate-submit").textContent=zh?"解锁":"Unlock";
+  }
+  return;
+ }
+ if(gate)gate.hidden=true;
+ grid.hidden=false;
  const visibleJobs=getFilteredArchiveJobs();
  pruneHiddenArchiveSelection(visibleJobs);
  syncArchiveControlsUI();
@@ -2698,7 +3499,6 @@ function renderArchiveGrid(){
  }
  grid.innerHTML="";
  const supportsLazyMedia=Object.hasOwn(HTMLMediaElement.prototype,"loading");
- const zh=lang==="zh";
  const canRef=Boolean(S&&S.state==="ready"&&window.kitStudio&&typeof window.kitStudio.useAssetAsReference==="function");
  for(const job of visibleJobs){
   const cardEl=document.createElement("article");
@@ -2862,33 +3662,55 @@ function renderArchiveGrid(){
 }
 
 async function loadArchiveStorage(){
+ const curProj=getSelectedArchiveProject();
+ if(curProj&&!curProj.unlocked)return;
  try{
-  archiveState.storage=await api("/_gate/storage/status");
+  const q=curProj?`?project_id=${encodeURIComponent(curProj.id)}`:"";
+  archiveState.storage=await api(`/_gate/storage/status${q}`);
   renderArchiveSummary();
  }catch(e){console.warn("storage status:",e)}
 }
 
 async function loadArchiveProfiles(){
+ const curProj=getSelectedArchiveProject();
+ if(curProj&&!curProj.unlocked){archiveState.profiles=[];renderArchiveProfiles();return;}
  try{
-  const res=await api("/_gate/archive/profiles");
+  const q=curProj?`?project_id=${encodeURIComponent(curProj.id)}`:"";
+  const res=await api(`/_gate/archive/profiles${q}`);
   archiveState.profiles=Array.isArray(res)?res:(res.profiles||[]);
   renderArchiveProfiles();
  }catch(e){console.warn("archive profiles:",e)}
 }
 
 async function loadArchiveJobs(){
+ const curProj=getSelectedArchiveProject();
+ if(curProj&&!curProj.unlocked){
+  archiveState.jobs=[];
+  archiveState.counts=null;
+  renderArchiveSummary();
+  renderArchiveGrid();
+  return;
+ }
  archiveState.loading=true;
  if(!archiveState.jobs.length)renderArchiveGrid();
  try{
   const params=new URLSearchParams();
+  if(curProj&&curProj.id)params.set("project_id",curProj.id);
   if(archiveState.profile)params.set("profile",archiveState.profile);
   if(archiveState.q)params.set("q",archiveState.q);
   if(archiveState.tab==="pinned")params.set("pinned","1");
   params.set("limit","120");
   const res=await api(`/_gate/jobs?${params.toString()}`);
   archiveState.jobs=Array.isArray(res)?res:(res.jobs||[]);
+  archiveState.counts=res.counts||null;
  }catch(e){
-  showToast(e.message);
+  if(e&&e.status===423){
+   archiveState.jobs=[];
+   archiveState.counts=null;
+   await refreshProjects();
+  }else{
+   showToast(e.message);
+  }
  }finally{
   archiveState.loading=false;
   renderArchiveSummary();
@@ -2897,6 +3719,14 @@ async function loadArchiveJobs(){
 }
 
 async function refreshArchiveAll(){
+ await refreshProjects();
+ const curProj=getSelectedArchiveProject();
+ if(curProj&&!curProj.unlocked){
+  renderArchiveSummary();
+  renderArchiveProfiles();
+  renderArchiveGrid();
+  return;
+ }
  await Promise.all([loadArchiveStorage(),loadArchiveProfiles(),loadArchiveJobs()]);
 }
 
@@ -2950,8 +3780,10 @@ function openArchiveModal(){
  if(!archiveModal)return;
  closeAllMenus();
  archiveState.mobFilterOpen=false;
+ archiveState.projectId=projectState.activeId||"default";
  if(!archiveModal.open)archiveModal.showModal();
  updateArchiveLanguageUI();
+ renderArchiveProjectListUI();
  refreshArchiveAll();
 }
 
@@ -3404,6 +4236,7 @@ if($("arch-b-pin"))$("arch-b-pin").onclick=async()=>{
   await refreshArchiveAll();
  }finally{btn.disabled=false;}
 };
+if($("arch-b-move"))$("arch-b-move").onclick=()=>openMoveJobsModal();
 if($("arch-b-del"))$("arch-b-del").onclick=async()=>{
  const btn=$("arch-b-del");
  const ids=pruneHiddenArchiveSelection();
@@ -3466,15 +4299,16 @@ window.addEventListener("hashchange",checkArchiveHash);
 
 // Initial paint (SSR zero-flicker or fallback)
 render.lastSyncTime=Date.now();
+updateLanguageUI();
 renderCustomSelect();
 render();
-updateArchiveLanguageUI();
 loadProfiles();
+refreshProjects();
 connect();
 checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
 setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
 </script>
-<script src="/_gate/static/studio.js?v=0.8.3"></script>
+<script src="/_gate/static/studio.js?v=0.10.1"></script>
 </body>
 </html>

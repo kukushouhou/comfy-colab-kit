@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
 import math
 import re
+import secrets
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from aiohttp import web
 
@@ -55,7 +58,20 @@ from .proxy import Proxy
 from .queue import JobManager, extract_prompt_text, is_poisoned_prompt_text
 from .session import REPO_ROOT, Session
 from .state import State
-from .storage import ArchiveStore, build_store, parse_range_header
+from .storage import ArchiveStore, build_store, guess_mime, parse_range_header
+from .vault import (
+    ACTIVE_PROJECT_COOKIE,
+    DEFAULT_PROJECT_ID,
+    PROJECT_MODES,
+    VAULT_SID_COOKIE,
+    ProjectVaultManager,
+    VaultCorruptError,
+    VaultLockedError,
+    create_passcode_hash,
+    create_vault_envelope,
+    decrypt_bytes,
+    open_decrypted_output_stream,
+)
 
 log = logging.getLogger("gate")
 def _find_web_dir() -> Path:
@@ -99,6 +115,8 @@ JOBS = web.AppKey("jobs", JobManager)
 STORE = web.AppKey("store", object)
 DISPATCHER = web.AppKey("dispatcher", object)
 LOGIN_LIMITER = web.AppKey("login_limiter", LoginAttemptLimiter)
+VAULT = web.AppKey("vault", ProjectVaultManager)
+VAULT_SKEY = web.RequestKey("vault_session_key", str) if hasattr(web, "RequestKey") else "vault_session_key"
 
 
 def _fetch_json(url: str) -> dict:
@@ -215,7 +233,34 @@ p {{ font-size: 0.9rem; color: var(--muted); line-height: 1.5; margin-bottom: 1.
         return err(e.status, e.code, e.msg)
     request[IDENT] = ident
     request["identity"] = ident
+
+    # Bind stable per-browser-session vault key for isolated project unlocks
+    new_vsid = ""
+    auth_hdr = (request.headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        vault_skey = hashlib.sha256(f"bearer:{auth_hdr[7:].strip()}".encode("utf-8")).hexdigest()
+    elif app[SETTINGS].auth_mode == "local" and local_sess_cookie:
+        vault_skey = hashlib.sha256(f"local:{local_sess_cookie}".encode("utf-8")).hexdigest()
+    else:
+        vsid = (request.cookies.get(VAULT_SID_COOKIE) or "").strip()
+        if not vsid:
+            vsid = f"vsid_{secrets.token_urlsafe(24)}"
+            new_vsid = vsid
+        vault_skey = hashlib.sha256(f"vsid:{vsid}".encode("utf-8")).hexdigest()
+    request[VAULT_SKEY] = vault_skey
+
     resp = await handler(request)
+    if new_vsid:
+        proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "").split(",")[0].strip().lower()
+        resp.set_cookie(
+            VAULT_SID_COOKIE,
+            new_vsid,
+            max_age=30 * 86400,
+            path="/",
+            httponly=True,
+            samesite="Lax",
+            secure=(proto == "https"),
+        )
     if query_token and app[AGENT_TOKEN] and hmac.compare_digest(query_token, app[AGENT_TOKEN]):
         resp.set_cookie("agent_token", query_token, path="/", httponly=True, samesite="Lax")
     return resp
@@ -237,6 +282,113 @@ def get_client_ip(request: web.Request) -> str:
     if request.remote:
         return request.remote.strip()
     return ""
+
+
+def _vault_skey(request: web.Request) -> str:
+    return str(request.get(VAULT_SKEY) or "")
+
+
+def _set_active_project_cookie(request: web.Request, resp: web.StreamResponse, project_id: str) -> None:
+    proto = (request.headers.get("X-Forwarded-Proto") or request.scheme or "").split(",")[0].strip().lower()
+    resp.set_cookie(
+        ACTIVE_PROJECT_COOKIE,
+        project_id or DEFAULT_PROJECT_ID,
+        max_age=30 * 86400,
+        path="/",
+        httponly=False,
+        samesite="Lax",
+        secure=(proto == "https"),
+    )
+
+
+def _resolve_active_project_id(
+    request: web.Request,
+    explicit_pid: str | None = None,
+    *,
+    allow_locked_fallback: bool = True,
+) -> str:
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    cand = (
+        (explicit_pid or "").strip()
+        or (request.headers.get("X-Kit-Project") or "").strip()
+        or (request.cookies.get(ACTIVE_PROJECT_COOKIE) or "").strip()
+        or vault.get_active_project_id(skey)
+        or DEFAULT_PROJECT_ID
+    )
+    proj = db.get_project(cand, include_secrets=False)
+    if not proj:
+        return DEFAULT_PROJECT_ID
+    if explicit_pid or request.headers.get("X-Kit-Project") or not allow_locked_fallback:
+        return str(proj["id"])
+    # For implicit cookie/session fallback on read/UI bootstrap: if locked/expired, fall back to default
+    if not vault.is_unlocked(skey, proj, touch=False):
+        vault.set_active_project_id(skey, DEFAULT_PROJECT_ID)
+        return DEFAULT_PROJECT_ID
+    return str(proj["id"])
+
+
+def _projects_payload_for_request(request: web.Request) -> dict[str, Any]:
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    raw_projects = db.list_projects(include_secrets=False)
+    active_pid = _resolve_active_project_id(request)
+    vault.set_active_project_id(skey, active_pid)
+    items: list[dict[str, Any]] = []
+    for p in raw_projects:
+        unlocked = vault.is_unlocked(skey, p, touch=False)
+        item = {
+            "id": p["id"],
+            "name": p["name"],
+            "color": p["color"],
+            "mode": p["mode"],
+            "is_system": p["is_system"],
+            "unlocked": unlocked,
+            "created_at": p["created_at"],
+            "updated_at": p["updated_at"],
+            "total_jobs": p["total_jobs"] if unlocked else 0,
+            "completed_jobs": p["completed_jobs"] if unlocked else 0,
+            "active_jobs": p["active_jobs"],
+            "pinned_jobs": p["pinned_jobs"] if unlocked else 0,
+        }
+        items.append(item)
+    return {
+        "projects": items,
+        "active_project_id": active_pid,
+    }
+
+
+def _decrypt_jobs_for_session(request: web.Request, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    jm: JobManager = request.app[JOBS]
+    skey = _vault_skey(request)
+    allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+    proj_cache: dict[str, dict[str, Any] | None] = {}
+    dek_cache: dict[str, bytes | None] = {}
+    out: list[dict[str, Any]] = []
+    for j in jobs:
+        pid = str(j.get("project_id") or DEFAULT_PROJECT_ID)
+        if pid not in proj_cache:
+            proj_cache[pid] = db.get_project(pid, include_secrets=False)
+        proj = proj_cache[pid]
+        if proj and proj.get("mode") == "vault":
+            if pid not in dek_cache:
+                dek_cache[pid] = vault.get_read_dek(skey, proj, touch=True)
+            j_view = jm.decrypt_job_for_view(j, dek_cache[pid])
+        else:
+            j_view = dict(j)
+            j_view.pop("_raw_prompt_json", None)
+            j_view.pop("_raw_extra_data_json", None)
+        if isinstance(j_view.get("inputs"), list):
+            j_view["inputs"] = [
+                inp for inp in j_view["inputs"]
+                if str(inp.get("project_id") or DEFAULT_PROJECT_ID) in allowed_pids
+            ]
+        out.append(j_view)
+    return out
 
 
 async def _body(request: web.Request) -> dict:
@@ -263,11 +415,16 @@ def _build_user_status(request: web.Request, raw_st: dict | None = None) -> dict
         st["cu"] = None
         st["woken_by"] = None
     db = request.app.get(DB_KEY)
-    queue_summary = (
-        request.app[JOBS].active_queue_summary()
-        if (JOBS in request.app and getattr(db, "_initialized", False))
-        else {}
-    )
+    queue_summary: dict[str, int] = {}
+    if JOBS in request.app and getattr(db, "_initialized", False):
+        allowed_pids = (
+            request.app[VAULT].unlocked_project_ids(
+                _vault_skey(request), db.list_projects(include_secrets=False), touch=False
+            )
+            if VAULT in request.app
+            else None
+        )
+        queue_summary = request.app[JOBS].active_queue_summary(allowed_project_ids=allowed_pids)
     return {
         **st,
         "queue": queue_summary,
@@ -619,6 +776,7 @@ MCP_TOOLS = [
                 "seed": {"type": "integer", "description": "Random seed (optional)."},
                 "width": {"type": "integer", "description": "Output width (default 1024; 832 for wan-ltx-video)."},
                 "height": {"type": "integer", "description": "Output height (default 1024; 480 for wan-ltx-video)."},
+                "project_id": {"type": "string", "description": "Optional target project ID (must be unlocked if encrypted)."},
             },
             "required": ["prompt"],
         },
@@ -635,6 +793,7 @@ MCP_TOOLS = [
                 "negative_prompt": {"type": "string", "description": "Negative elements to avoid."},
                 "preset": {"type": "string", "description": "Preset: 'Fast alt' (default), 'Fast', 'Balanced', 'Quality'."},
                 "seed": {"type": "integer", "description": "Random seed (optional)."},
+                "project_id": {"type": "string", "description": "Optional target project ID (must be unlocked if encrypted)."},
             },
             "required": ["image", "prompt"],
         },
@@ -646,6 +805,7 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "object", "description": "The ComfyUI API prompt dictionary."},
+                "project_id": {"type": "string", "description": "Optional target project ID (must be unlocked if encrypted)."},
             },
             "required": ["prompt"],
         },
@@ -663,6 +823,7 @@ MCP_TOOLS = [
             "properties": {
                 "prompt": {"type": "object", "description": "The ComfyUI API prompt dictionary."},
                 "profile": {"type": "string", "description": "Target profile ID (optional; defaults to active or default profile)."},
+                "project_id": {"type": "string", "description": "Optional target project ID (must be unlocked if encrypted)."},
                 "workflow_id": {"type": "string", "description": "Optional workflow ID label."},
                 "image": {"type": "string", "description": "Optional reference image HTTP/HTTPS URL (downloaded offline to archive) or existing uploaded input filename."},
             },
@@ -676,6 +837,7 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "profile": {"type": "string", "description": "Filter by profile ID."},
+                "project_id": {"type": "string", "description": "Filter by project ID."},
                 "status": {"type": "string", "description": "Filter by status ('queued', 'running', 'archiving', 'interrupted', 'completed', 'failed', 'canceled')."},
                 "query": {"type": "string", "description": "Search text in prompt, job ID, profile, or error."},
                 "pinned": {"type": "boolean", "description": "Filter by pinned status."},
@@ -756,7 +918,14 @@ def _enrich_job_urls(job: dict[str, Any], public_base: str) -> dict[str, Any]:
     return out
 
 
-async def _download_and_store_input_url(client, job_manager: JobManager, image_ref: str) -> dict[str, Any]:
+async def _download_and_store_input_url(
+    client,
+    job_manager: JobManager,
+    image_ref: str,
+    *,
+    project_id: str = DEFAULT_PROJECT_ID,
+    dek: bytes | None = None,
+) -> dict[str, Any]:
     import aiohttp as _aiohttp
     async with client.get(image_ref, timeout=_aiohttp.ClientTimeout(total=30)) as ir:
         if ir.status >= 400:
@@ -764,7 +933,9 @@ async def _download_and_store_input_url(client, job_manager: JobManager, image_r
         img_bytes = await ir.read()
         img_mime = (ir.headers.get("Content-Type") or "image/png").split(";")[0].strip()
     fn = image_ref.rsplit("/", 1)[-1].split("?")[0] or "reference.png"
-    return await job_manager.store_input_bytes(fn, img_bytes, mime=img_mime)
+    return await job_manager.store_input_bytes(
+        fn, img_bytes, mime=img_mime, project_id=project_id, dek=dek
+    )
 
 
 def _set_job_pinned_helper(app: web.Application, job_id: str, pinned: bool | None = None) -> dict[str, Any] | None:
@@ -780,19 +951,104 @@ def _set_job_pinned_helper(app: web.Application, job_id: str, pinned: bool | Non
     return updated
 
 
-async def _storage_status_payload(app: web.Application, include_profiles: bool = False) -> dict[str, Any]:
+async def _storage_status_payload(
+    app: web.Application,
+    include_profiles: bool = False,
+    *,
+    project_id: str | None = None,
+    allowed_project_ids: set[str] | None = None,
+) -> dict[str, Any]:
     store: ArchiveStore = app[STORE]
     db: GateDB = app[DB_KEY]
     jm: JobManager = app[JOBS]
     info = await store.status_info()
     payload: dict[str, Any] = {
         **info,
-        "counts": db.count_jobs_by_status(),
+        "counts": db.count_jobs_by_status(project_id=project_id, allowed_project_ids=allowed_project_ids),
         "db_dirty": jm.db_dirty,
     }
     if include_profiles:
-        payload["profiles"] = db.profile_archive_stats()
+        payload["profiles"] = db.profile_archive_stats(
+            project_id=project_id, allowed_project_ids=allowed_project_ids
+        )
     return payload
+
+
+def _query_jobs_for_session(
+    request: web.Request,
+    *,
+    profile: str | None = None,
+    status_f: str | None = None,
+    q_str: str | None = None,
+    pinned_f: bool | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    include_prompt: bool = False,
+    project_id: str | None = None,
+    allowed_pids: set[str] | None = None,
+    all_projects: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    db: GateDB = request.app[DB_KEY]
+    projs = all_projects if all_projects is not None else db.list_projects(include_secrets=False)
+    needle = (q_str or "").strip().lower()
+    has_unlocked_vault = bool(
+        needle and any(p["mode"] == "vault" and p["id"] in (allowed_pids or set()) for p in projs)
+    )
+    if not has_unlocked_vault:
+        raw_jobs = db.list_jobs(
+            profile=profile,
+            status=status_f,
+            q=q_str,
+            pinned=pinned_f,
+            limit=limit,
+            offset=offset,
+            include_prompt=include_prompt,
+            project_id=project_id,
+            allowed_project_ids=allowed_pids,
+        )
+        jobs = _decrypt_jobs_for_session(request, raw_jobs)
+        total = db.count_jobs(
+            profile=profile,
+            status=status_f,
+            q=q_str,
+            pinned=pinned_f,
+            project_id=project_id,
+            allowed_project_ids=allowed_pids,
+        )
+        return jobs, total
+
+    matched: list[dict[str, Any]] = []
+    scan_offset = 0
+    batch_size = 200
+    while True:
+        batch = db.list_jobs(
+            profile=profile,
+            status=status_f,
+            q=None,
+            pinned=pinned_f,
+            limit=batch_size,
+            offset=scan_offset,
+            include_prompt=include_prompt,
+            project_id=project_id,
+            allowed_project_ids=allowed_pids,
+        )
+        if not batch:
+            break
+        dec_batch = _decrypt_jobs_for_session(request, batch)
+        for j in dec_batch:
+            if (
+                needle in str(j.get("prompt_text") or "").lower()
+                or needle in str(j.get("enhanced_prompt") or "").lower()
+                or needle in str(j.get("id") or "").lower()
+                or needle in str(j.get("profile_id") or "").lower()
+                or needle in str(j.get("seed") or "").lower()
+                or needle in str(j.get("error_message") or "").lower()
+            ):
+                matched.append(j)
+        if len(batch) < batch_size:
+            break
+        scan_offset += batch_size
+    return matched[offset : offset + limit], len(matched)
 
 
 async def mcp_endpoint(request: web.Request) -> web.Response:
@@ -836,7 +1092,21 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
         db: GateDB = request.app[DB_KEY]
 
         if tool_name == "gate_status":
-            return _mcp_ok(req_id, json.dumps({**s.status(), "queue": job_manager.active_queue_summary()}, indent=2))
+            vault: ProjectVaultManager = request.app[VAULT]
+            allowed_pids = vault.unlocked_project_ids(
+                _vault_skey(request), db.list_projects(include_secrets=False), touch=False
+            )
+            st_view = dict(s.status())
+            if not ident.is_owner:
+                st_view["cu"] = None
+                st_view["woken_by"] = None
+            return _mcp_ok(
+                req_id,
+                json.dumps(
+                    {**st_view, "queue": job_manager.active_queue_summary(allowed_project_ids=allowed_pids)},
+                    indent=2,
+                ),
+            )
 
         elif tool_name == "gate_wake":
             prof = args.get("profile") or request.app[SETTINGS].default_profile
@@ -851,6 +1121,18 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
         elif tool_name in ("gate_txt2img", "gate_img2img", "gate_generate"):
             if s.machine.state != State.READY:
                 return _mcp_err(req_id, f"Cannot generate: GPU is not ready (state: '{s.machine.state.value}'). Call gate_wake first.")
+            vault = request.app[VAULT]
+            skey = _vault_skey(request)
+            explicit_pid = str(args.get("project_id") or "").strip() or None
+            target_pid = _resolve_active_project_id(request, explicit_pid=explicit_pid, allow_locked_fallback=False)
+            proj = db.get_project(target_pid, include_secrets=False)
+            if not proj:
+                return _mcp_err(req_id, f"Unknown project {target_pid!r}")
+            if not vault.is_unlocked(skey, proj, touch=True):
+                return _mcp_err(req_id, f"Project {target_pid!r} is locked")
+            dek = vault.get_read_dek(skey, proj, touch=True) if proj.get("mode") == "vault" else None
+            allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+
             proxy = request.app[PROXY]
             client = await proxy.client()
             active_profile = s.machine.profile or request.app[SETTINGS].default_profile
@@ -877,7 +1159,9 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                     return _mcp_err(req_id, "Missing required arguments 'image' and 'prompt'")
                 if image_ref.startswith("http://") or image_ref.startswith("https://"):
                     try:
-                        asset = await _download_and_store_input_url(client, job_manager, image_ref)
+                        asset = await _download_and_store_input_url(
+                            client, job_manager, image_ref, project_id=target_pid, dek=dek
+                        )
                         image_ref = asset["filename"]
                         extra_input_ids.append(asset["id"])
                     except Exception as e:
@@ -898,12 +1182,18 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                     return _mcp_err(req_id, "Argument 'prompt' must be a non-empty ComfyUI graph dictionary")
 
             timeout_s = int(args.get("timeout_seconds") or 180)
-            job = await job_manager.enqueue_prompt(
-                prompt_graph,
-                profile_id=active_profile,
-                submitted_by=ident.email,
-                input_asset_ids=extra_input_ids or None,
-            )
+            try:
+                job = await job_manager.enqueue_prompt(
+                    prompt_graph,
+                    profile_id=active_profile,
+                    project_id=target_pid,
+                    submitted_by=ident.email,
+                    input_asset_ids=extra_input_ids or None,
+                    allowed_project_ids=allowed_pids,
+                    dek=dek,
+                )
+            except VaultLockedError:
+                return _mcp_err(req_id, f"Project {target_pid!r} is locked")
             final_job = await job_manager.wait_for_job(job["id"], timeout_s=timeout_s)
             if not final_job or final_job["status"] not in ("completed", "failed", "canceled", "interrupted"):
                 return _mcp_err(req_id, f"Generation timed out after {timeout_s}s. Job ID: {job['id']}")
@@ -945,6 +1235,18 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
             profile = args.get("profile") or args.get("profile_id") or s.machine.profile or request.app[SETTINGS].default_profile
             if profile not in request.app[PROFILES]:
                 return _mcp_err(req_id, f"Unknown profile {profile!r}")
+            vault = request.app[VAULT]
+            skey = _vault_skey(request)
+            explicit_pid = str(args.get("project_id") or "").strip() or None
+            target_pid = _resolve_active_project_id(request, explicit_pid=explicit_pid, allow_locked_fallback=False)
+            proj = db.get_project(target_pid, include_secrets=False)
+            if not proj:
+                return _mcp_err(req_id, f"Unknown project {target_pid!r}")
+            if not vault.is_unlocked(skey, proj, touch=True):
+                return _mcp_err(req_id, f"Project {target_pid!r} is locked")
+            dek = vault.get_read_dek(skey, proj, touch=True) if proj.get("mode") == "vault" else None
+            allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+
             image_ref = (args.get("image") or "").strip()
             input_asset_ids: list[str] = []
             extra_input_filenames: list[str] = []
@@ -952,31 +1254,41 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                 if image_ref.startswith("http://") or image_ref.startswith("https://"):
                     try:
                         client = await request.app[PROXY].client()
-                        asset = await _download_and_store_input_url(client, job_manager, image_ref)
+                        asset = await _download_and_store_input_url(
+                            client, job_manager, image_ref, project_id=target_pid, dek=dek
+                        )
                         input_asset_ids.append(asset["id"])
                         extra_input_filenames.append(asset["filename"])
                     except Exception as e:
                         return _mcp_err(req_id, f"Error downloading reference image: {e}")
                 else:
                     extra_input_filenames.append(image_ref)
-            job = await job_manager.enqueue_prompt(
-                prompt_graph,
-                profile_id=str(profile),
-                submitted_by=ident.email,
-                workflow_id=str(args.get("workflow_id") or ""),
-                extra_input_filenames=extra_input_filenames or None,
-                input_asset_ids=input_asset_ids or None,
-            )
+            try:
+                job = await job_manager.enqueue_prompt(
+                    prompt_graph,
+                    profile_id=str(profile),
+                    project_id=target_pid,
+                    submitted_by=ident.email,
+                    workflow_id=str(args.get("workflow_id") or ""),
+                    extra_input_filenames=extra_input_filenames or None,
+                    input_asset_ids=input_asset_ids or None,
+                    allowed_project_ids=allowed_pids,
+                    dek=dek,
+                )
+            except VaultLockedError:
+                return _mcp_err(req_id, f"Project {target_pid!r} is locked")
             return _mcp_ok(req_id, json.dumps({
                 "job_id": job["id"],
                 "prompt_id": job["client_prompt_id"],
                 "status": job["status"],
                 "profile_id": job["profile_id"],
+                "project_id": job["project_id"],
                 "inputs": _enrich_job_urls(job, public_base).get("inputs", []),
             }, indent=2, ensure_ascii=False))
 
         elif tool_name == "gate_list_jobs":
             profile = (args.get("profile") or "").strip() or None
+            project_id = (args.get("project_id") or "").strip() or None
             status_f = (args.get("status") or "").strip() or None
             q_str = (args.get("query") or "").strip() or None
             pinned_f = args.get("pinned") if isinstance(args.get("pinned"), bool) else None
@@ -984,14 +1296,35 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                 limit = max(1, min(200, int(args.get("limit") or 20)))
             except (TypeError, ValueError):
                 limit = 20
-            jobs = [_enrich_job_urls(j, public_base) for j in db.list_jobs(
-                profile=profile, status=status_f, q=q_str, pinned=pinned_f, limit=limit, include_prompt=False
-            )]
-            total = db.count_jobs(profile=profile, status=status_f, q=q_str, pinned=pinned_f)
+            all_projects = db.list_projects(include_secrets=False)
+            skey = _vault_skey(request)
+            if project_id and project_id.lower() != "all":
+                proj = db.get_project(project_id, include_secrets=False)
+                if not proj:
+                    return _mcp_err(req_id, f"Project {project_id!r} not found")
+                if not request.app[VAULT].is_unlocked(skey, proj, touch=True):
+                    return _mcp_err(req_id, f"Project {project_id!r} is locked")
+                allowed_pids = {project_id}
+            else:
+                allowed_pids = request.app[VAULT].unlocked_project_ids(skey, all_projects, touch=True)
+            dec_jobs, total = _query_jobs_for_session(
+                request,
+                profile=profile,
+                status_f=status_f,
+                q_str=q_str,
+                pinned_f=pinned_f,
+                limit=limit,
+                offset=0,
+                include_prompt=False,
+                project_id=project_id,
+                allowed_pids=allowed_pids,
+                all_projects=all_projects,
+            )
+            jobs = [_enrich_job_urls(j, public_base) for j in dec_jobs]
             return _mcp_ok(req_id, json.dumps({
                 "jobs": jobs,
                 "total": total,
-                "counts": db.count_jobs_by_status(profile),
+                "counts": db.count_jobs_by_status(profile, project_id=project_id, allowed_project_ids=allowed_pids),
                 "limit": limit,
             }, indent=2, ensure_ascii=False))
 
@@ -1003,15 +1336,26 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
             job = db.get_job(job_id, include_prompt=include_prompt)
             if not job:
                 return _mcp_err(req_id, f"Job {job_id!r} not found")
-            return _mcp_ok(req_id, json.dumps(_enrich_job_urls(job, public_base), indent=2, ensure_ascii=False))
+            proj = db.get_project(str(job.get("project_id") or DEFAULT_PROJECT_ID), include_secrets=False)
+            if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
+                return _mcp_err(req_id, f"Job {job_id!r} belongs to a locked project")
+            dec = _decrypt_jobs_for_session(request, [job])[0]
+            return _mcp_ok(req_id, json.dumps(_enrich_job_urls(dec, public_base), indent=2, ensure_ascii=False))
 
         elif tool_name == "gate_manage_job":
             job_id = str(args.get("job_id") or "").strip()
             action = str(args.get("action") or "").strip().lower()
             if not job_id or action not in ("retry", "cancel", "pin", "unpin", "delete"):
                 return _mcp_err(req_id, "Required arguments: 'job_id' and 'action' in ('retry', 'cancel', 'pin', 'unpin', 'delete')")
+            existing_job = db.get_job(job_id, include_prompt=False)
+            if not existing_job:
+                return _mcp_err(req_id, f"Job {job_id!r} not found")
+            proj = db.get_project(str(existing_job.get("project_id") or DEFAULT_PROJECT_ID), include_secrets=False)
+            if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
+                return _mcp_err(req_id, f"Job {job_id!r} belongs to a locked project")
+            dek = request.app[VAULT].get_read_dek(_vault_skey(request), proj, touch=True) if proj else None
             if action == "retry":
-                job, code = await job_manager.retry_job(job_id)
+                job, code = await job_manager.retry_job(job_id, dek=dek)
                 if not job:
                     return _mcp_err(req_id, f"Job {job_id!r} not found")
                 if code == "already_active":
@@ -1023,12 +1367,14 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                     return _mcp_err(req_id, f"Job {job_id!r} not found")
                 if code == "already_finished":
                     return _mcp_err(req_id, f"Job {job_id!r} already finished ({job['status']})")
-                return _mcp_ok(req_id, json.dumps(_enrich_job_urls(job, public_base), indent=2, ensure_ascii=False))
+                dec = _decrypt_jobs_for_session(request, [job])[0]
+                return _mcp_ok(req_id, json.dumps(_enrich_job_urls(dec, public_base), indent=2, ensure_ascii=False))
             elif action in ("pin", "unpin"):
                 job = _set_job_pinned_helper(request.app, job_id, pinned=(action == "pin"))
                 if not job:
                     return _mcp_err(req_id, f"Job {job_id!r} not found")
-                return _mcp_ok(req_id, json.dumps(_enrich_job_urls(job, public_base), indent=2, ensure_ascii=False))
+                dec = _decrypt_jobs_for_session(request, [job])[0]
+                return _mcp_ok(req_id, json.dumps(_enrich_job_urls(dec, public_base), indent=2, ensure_ascii=False))
             else:
                 delete_files = bool(args.get("delete_files", False))
                 ok = await job_manager.delete_job(job_id, delete_files=delete_files)
@@ -1040,7 +1386,12 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
             backup_res = None
             if bool(args.get("backup_now", False)):
                 backup_res = await job_manager.backup_now()
-            payload = await _storage_status_payload(request.app, include_profiles=True)
+            allowed_pids = request.app[VAULT].unlocked_project_ids(
+                _vault_skey(request), request.app[DB_KEY].list_projects(include_secrets=False), touch=False
+            )
+            payload = await _storage_status_payload(
+                request.app, include_profiles=True, allowed_project_ids=allowed_pids
+            )
             if backup_res is not None:
                 payload["backup"] = backup_res
             return _mcp_ok(req_id, json.dumps(payload, indent=2, ensure_ascii=False))
@@ -1090,6 +1441,18 @@ async def events(request: web.Request) -> web.StreamResponse:
                 kind, data = await asyncio.wait_for(q.get(), timeout=20)
                 if kind == "state" and isinstance(data, dict):
                     data = _build_user_status(request, raw_st=data)
+                elif kind == "job" and isinstance(data, dict):
+                    db_inst = request.app.get(DB_KEY)
+                    if JOBS in request.app and VAULT in request.app and getattr(db_inst, "_initialized", False):
+                        allowed_pids = request.app[VAULT].unlocked_project_ids(
+                            _vault_skey(request), db_inst.list_projects(include_secrets=False), touch=False
+                        )
+                        filtered_q = request.app[JOBS].active_queue_summary(allowed_project_ids=allowed_pids)
+                        ev_pid = str(data.get("project_id") or DEFAULT_PROJECT_ID)
+                        if data.get("project_id") and ev_pid not in allowed_pids:
+                            data = {"event": "queue_updated", "queue": filtered_q}
+                        else:
+                            data = {**data, "queue": filtered_q}
                 await send(kind, data)
             except asyncio.TimeoutError:
                 await resp.write(b": ping\n\n")
@@ -1122,9 +1485,15 @@ async def wake_page(request: web.Request) -> web.Response:
         "profiles": [p.summary() for p in request.app[PROFILES].values()],
         "default": settings.default_profile,
     }
+    proj_data = (
+        _projects_payload_for_request(request)
+        if getattr(request.app.get(DB_KEY), "_initialized", False)
+        else {"projects": [], "active_project_id": DEFAULT_PROJECT_ID}
+    )
     init_json = json.dumps({
         "status": status_data,
         "profiles": profiles_data,
+        "projects": proj_data,
         "logs": list(s.bus.logs),
     }).replace("</script>", "<\\/script>")
     tag = f'<script id="init-data">window.__INIT__ = {init_json};</script>'
@@ -1132,11 +1501,248 @@ async def wake_page(request: web.Request) -> web.Response:
         html = html.replace("</head>", f"{tag}\n</head>", 1)
     else:
         html = tag + html
-    return web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-store"})
+    resp = web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-store"})
+    cookie_pid = (request.cookies.get(ACTIVE_PROJECT_COOKIE) or "").strip()
+    if cookie_pid and cookie_pid != proj_data.get("active_project_id"):
+        _set_active_project_cookie(request, resp, str(proj_data.get("active_project_id") or DEFAULT_PROJECT_ID))
+    return resp
+
+
+# ── Projects & Vault Routes ───────────────────────────────────────────────────
+async def list_projects_route(request: web.Request) -> web.Response:
+    payload = _projects_payload_for_request(request)
+    resp = web.json_response(payload)
+    cookie_pid = (request.cookies.get(ACTIVE_PROJECT_COOKIE) or "").strip()
+    if cookie_pid and cookie_pid != payload.get("active_project_id"):
+        _set_active_project_cookie(request, resp, str(payload.get("active_project_id") or DEFAULT_PROJECT_ID))
+    return resp
+
+
+async def create_project_route(request: web.Request) -> web.Response:
+    body = await _body(request)
+    name = str(body.get("name") or "").strip()
+    mode = str(body.get("mode") or "open").strip().lower()
+    color = str(body.get("color") or "").strip() or (
+        "#0284C7" if mode == "vault" else ("#D97706" if mode == "passcode" else "#10B981")
+    )
+    secret = str(body.get("secret") or body.get("password") or "")
+    set_active = bool(body.get("set_active", True))
+
+    if mode not in PROJECT_MODES:
+        return err(400, "bad_request", "无效的存储模式")
+
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    pid = f"prj_{secrets.token_hex(6)}"
+    pw_hash = ""
+    envelope = ""
+    raw_dek: bytes | None = None
+
+    try:
+        if mode == "passcode":
+            pw_hash = await asyncio.get_running_loop().run_in_executor(None, create_passcode_hash, secret)
+        elif mode == "vault":
+            envelope, raw_dek = await asyncio.get_running_loop().run_in_executor(
+                None, create_vault_envelope, secret, pid
+            )
+        proj = db.create_project(
+            name,
+            mode=mode,
+            color=color,
+            password_hash=pw_hash,
+            vault_envelope=envelope,
+            project_id=pid,
+        )
+    except ValueError as ve:
+        return err(400, "bad_request", str(ve))
+
+    skey = _vault_skey(request)
+    vault.mount_created_project(skey, proj, dek=raw_dek, set_active=set_active)
+    request.app[JOBS].mark_db_dirty()
+
+    payload = _projects_payload_for_request(request)
+    created_item = next((x for x in payload["projects"] if x["id"] == pid), {**proj, "unlocked": True})
+    resp = web.json_response(
+        {"project": created_item, "active_project_id": payload["active_project_id"]},
+        status=201,
+    )
+    if set_active:
+        _set_active_project_cookie(request, resp, pid)
+    return resp
+
+
+async def update_project_route(request: web.Request) -> web.Response:
+    pid = request.match_info["project_id"]
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    proj = db.get_project(pid, include_secrets=False)
+    if not proj:
+        return err(404, "not_found", "项目不存在")
+    if not vault.is_unlocked(_vault_skey(request), proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+    body = await _body(request)
+    try:
+        updated = db.rename_project(
+            pid,
+            name=body["name"] if "name" in body and isinstance(body["name"], str) else None,
+            color=body["color"] if "color" in body and isinstance(body["color"], str) else None,
+        )
+    except ValueError as ve:
+        return err(400, "bad_request", str(ve))
+    if not updated:
+        return err(404, "not_found", "项目不存在")
+    request.app[JOBS].mark_db_dirty()
+    return web.json_response({"project": {**updated, "unlocked": True}})
+
+
+async def unlock_project_route(request: web.Request) -> web.Response:
+    pid = request.match_info["project_id"]
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    proj = db.get_project(pid, include_secrets=True)
+    if not proj:
+        return err(404, "not_found", "项目不存在")
+    body = await _body(request)
+    secret = str(body.get("secret") or body.get("password") or "")
+    set_active = bool(body.get("set_active", False))
+    skey = _vault_skey(request)
+    client_ip = get_client_ip(request)
+    ok, msg = await asyncio.get_running_loop().run_in_executor(
+        None,
+        lambda: vault.unlock_project(
+            skey, proj, secret, client_ip=client_ip, set_active=set_active
+        ),
+    )
+    if not ok:
+        status_code = 429 if "分钟" in msg else 401
+        return err(status_code, "invalid_project_secret", msg)
+    # Wake dispatcher in case deferred vault jobs were waiting for DEK
+    request.app[JOBS]._wake_event.set()
+    payload = _projects_payload_for_request(request)
+    item = next((x for x in payload["projects"] if x["id"] == pid), None)
+    resp = web.json_response({
+        "ok": True,
+        "project": item,
+        "active_project_id": payload["active_project_id"],
+    })
+    if set_active:
+        _set_active_project_cookie(request, resp, pid)
+    return resp
+
+
+async def lock_project_route(request: web.Request) -> web.Response:
+    pid = request.match_info["project_id"]
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    proj = db.get_project(pid, include_secrets=False)
+    if not proj:
+        return err(404, "not_found", "项目不存在")
+    if proj["mode"] == "open":
+        return err(400, "not_encryptable", "开放存储项目无需锁定")
+    skey = _vault_skey(request)
+    prev_cookie_pid = (request.cookies.get(ACTIVE_PROJECT_COOKIE) or "").strip()
+    res = vault.lock_project(skey, pid)
+    payload = _projects_payload_for_request(request)
+    resp = web.json_response({**res, "active_project_id": payload["active_project_id"]})
+    if prev_cookie_pid == pid or payload["active_project_id"] == DEFAULT_PROJECT_ID:
+        _set_active_project_cookie(request, resp, payload["active_project_id"])
+    return resp
+
+
+async def set_active_project_route(request: web.Request) -> web.Response:
+    body = await _body(request)
+    pid = str(body.get("project_id") or "").strip() or DEFAULT_PROJECT_ID
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    proj = db.get_project(pid, include_secrets=False)
+    if not proj:
+        return err(404, "not_found", "项目不存在")
+    skey = _vault_skey(request)
+    if not vault.is_unlocked(skey, proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+    vault.set_active_project_id(skey, pid)
+    resp = web.json_response({"ok": True, "active_project_id": pid})
+    _set_active_project_cookie(request, resp, pid)
+    return resp
+
+
+async def delete_project_route(request: web.Request) -> web.Response:
+    pid = request.match_info["project_id"]
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    proj = db.get_project(pid, include_secrets=False)
+    if not proj:
+        return err(404, "not_found", "项目不存在")
+    if proj.get("is_system") or pid == DEFAULT_PROJECT_ID:
+        return err(400, "system_project", "默认项目不可删除")
+    skey = _vault_skey(request)
+    if not vault.is_unlocked(skey, proj, touch=False):
+        return err(423, "project_locked", "请先解锁该项目后再删除")
+    try:
+        deleted_info = db.delete_project(pid)
+    except ValueError as ve:
+        return err(400, "bad_request", str(ve))
+    except RuntimeError:
+        return err(409, "project_busy", "该项目仍有正在排队或生成的任务，请等待完成后再删除")
+    if not deleted_info:
+        return err(404, "not_found", "项目不存在")
+    await request.app[JOBS].purge_deleted_project_assets(
+        pid,
+        deleted_info.get("unshared_assets") or [],
+        deleted_info.get("deleted_manifests") or [],
+    )
+    payload = _projects_payload_for_request(request)
+    resp = web.json_response({
+        "deleted": True,
+        "id": pid,
+        "deleted_jobs": deleted_info.get("deleted_jobs", 0),
+        "active_project_id": payload["active_project_id"],
+    })
+    if (request.cookies.get(ACTIVE_PROJECT_COOKIE) or "").strip() == pid:
+        _set_active_project_cookie(request, resp, DEFAULT_PROJECT_ID)
+    return resp
+
+
+async def move_jobs_route(request: web.Request) -> web.Response:
+    body = await _body(request)
+    raw_ids = body.get("job_ids")
+    target_pid = str(body.get("target_project_id") or body.get("project_id") or "").strip()
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return err(400, "bad_request", "请选择要移动的作品")
+    if not target_pid:
+        return err(400, "bad_request", "请选择目标项目")
+    try:
+        res = await request.app[JOBS].move_jobs_to_project(
+            [str(x) for x in raw_ids],
+            target_pid,
+            session_key=_vault_skey(request),
+        )
+    except KeyError:
+        return err(404, "not_found", "任务或目标项目不存在")
+    except VaultLockedError as vle:
+        return err(423, "project_locked", str(vle))
+    except ValueError as ve:
+        return err(400, "bad_request", str(ve))
+    except RuntimeError as re_err:
+        return err(409, "job_active", str(re_err))
+    return web.json_response({"ok": True, **res})
 
 
 async def storage_status_route(request: web.Request) -> web.Response:
-    return web.json_response(await _storage_status_payload(request.app))
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+    req_proj = (request.query.get("project_id") or "").strip() or None
+    if req_proj:
+        proj = db.get_project(req_proj, include_secrets=False)
+        if not proj:
+            return err(404, "not_found", "项目不存在")
+        if not vault.is_unlocked(skey, proj, touch=False):
+            return err(423, "project_locked", "该项目已锁定")
+    return web.json_response(
+        await _storage_status_payload(request.app, project_id=req_proj, allowed_project_ids=allowed_pids)
+    )
 
 
 async def storage_backup_route(request: web.Request) -> web.Response:
@@ -1147,23 +1753,51 @@ async def storage_backup_route(request: web.Request) -> web.Response:
 
 async def archive_profiles_route(request: web.Request) -> web.Response:
     db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+    req_proj = (request.query.get("project_id") or "").strip() or None
+    if req_proj:
+        proj = db.get_project(req_proj, include_secrets=False)
+        if not proj:
+            return err(404, "not_found", "项目不存在")
+        if not vault.is_unlocked(skey, proj, touch=False):
+            return err(423, "project_locked", "该项目已锁定")
     profiles = request.app[PROFILES]
-    stats = db.profile_archive_stats()
+    stats = db.profile_archive_stats(project_id=req_proj, allowed_project_ids=allowed_pids)
     for row in stats:
         prof = profiles.get(row["profile_id"])
         row["title"] = prof.title if prof else row["profile_id"]
     return web.json_response({
         "profiles": stats,
-        "totals": db.count_jobs_by_status(),
+        "totals": db.count_jobs_by_status(project_id=req_proj, allowed_project_ids=allowed_pids),
     })
 
 
 async def list_jobs_route(request: web.Request) -> web.Response:
     db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
     q_params = request.query
     profile = q_params.get("profile") or None
+    project_id = (q_params.get("project_id") or "").strip() or None
     status_f = q_params.get("status") or None
     q_str = q_params.get("q") or None
+
+    all_projects = db.list_projects(include_secrets=False)
+    if project_id and project_id.lower() != "all":
+        proj = db.get_project(project_id, include_secrets=False)
+        if not proj:
+            return err(404, "not_found", f"project {project_id!r} not found")
+        if not vault.is_unlocked(skey, proj, touch=True):
+            return web.json_response(
+                {"error": "project_locked", "project_id": project_id, "message": "该项目已锁定"},
+                status=423,
+            )
+        allowed_pids: set[str] | None = {project_id}
+    else:
+        allowed_pids = vault.unlocked_project_ids(skey, all_projects, touch=True)
+
     pinned_raw = (q_params.get("pinned") or "").strip().lower()
     pinned_f: bool | None = None
     if pinned_raw in ("1", "true", "yes"):
@@ -1179,20 +1813,26 @@ async def list_jobs_route(request: web.Request) -> web.Response:
     except ValueError:
         offset = 0
     include_prompt = (q_params.get("include_prompt") or "").strip().lower() in ("1", "true")
-    jobs = db.list_jobs(
+
+    jobs, total = _query_jobs_for_session(
+        request,
         profile=profile,
-        status=status_f,
-        q=q_str,
-        pinned=pinned_f,
+        status_f=status_f,
+        q_str=q_str,
+        pinned_f=pinned_f,
         limit=limit,
         offset=offset,
         include_prompt=include_prompt,
+        project_id=project_id,
+        allowed_pids=allowed_pids,
+        all_projects=all_projects,
     )
-    total = db.count_jobs(profile=profile, status=status_f, q=q_str, pinned=pinned_f)
     return web.json_response({
         "jobs": jobs,
         "total": total,
-        "counts": db.count_jobs_by_status(profile),
+        "counts": db.count_jobs_by_status(
+            profile, project_id=project_id, allowed_project_ids=allowed_pids
+        ),
         "limit": limit,
         "offset": offset,
     })
@@ -1200,41 +1840,86 @@ async def list_jobs_route(request: web.Request) -> web.Response:
 
 async def get_job_route(request: web.Request) -> web.Response:
     job_id = request.match_info["job_id"]
-    job = request.app[DB_KEY].get_job(job_id, include_prompt=True)
+    db: GateDB = request.app[DB_KEY]
+    job = db.get_job(job_id, include_prompt=True)
     if not job:
         return err(404, "not_found", f"job {job_id!r} not found")
-    return web.json_response(job)
+    job_pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
+    proj = db.get_project(job_pid, include_secrets=False)
+    if job_pid != DEFAULT_PROJECT_ID and not proj:
+        return err(404, "not_found", "项目不存在")
+    if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+    return web.json_response(_decrypt_jobs_for_session(request, [job])[0])
 
 
 async def create_job_route(request: web.Request) -> web.Response:
     body = await _body(request)
     s = request.app[SESSION]
     settings = request.app[SETTINGS]
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+
     profile = body.get("profile") or body.get("profile_id") or s.machine.profile or settings.default_profile
     if profile not in request.app[PROFILES]:
         return err(404, "unknown_profile", f"unknown profile {profile!r}")
     prompt_dict = body.get("prompt")
     if not isinstance(prompt_dict, dict) or not prompt_dict:
         return err(400, "bad_request", "prompt must be a non-empty JSON object")
+
+    explicit_pid = str(body.get("project_id") or "").strip() or None
+    target_pid = _resolve_active_project_id(request, explicit_pid=explicit_pid, allow_locked_fallback=False)
+    proj = db.get_project(target_pid, include_secrets=False)
+    if not proj:
+        return err(404, "unknown_project", "项目不存在")
+    if not vault.is_unlocked(skey, proj, touch=True):
+        return web.json_response(
+            {"error": "project_locked", "project_id": target_pid, "message": "该项目已锁定"},
+            status=423,
+        )
+    dek = vault.get_read_dek(skey, proj, touch=True) if proj.get("mode") == "vault" else None
+    allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+
     ident = _ident(request)
     extra_data = body.get("extra_data") if isinstance(body.get("extra_data"), dict) else None
     extra_inputs = body.get("inputs") if isinstance(body.get("inputs"), list) else None
     input_asset_ids = body.get("input_asset_ids") if isinstance(body.get("input_asset_ids"), list) else None
-    job = await request.app[JOBS].enqueue_prompt(
-        prompt_dict,
-        profile_id=str(profile),
-        submitted_by=ident.email,
-        workflow_id=str(body.get("workflow_id") or ""),
-        extra_data=extra_data,
-        extra_input_filenames=[str(x) for x in extra_inputs] if extra_inputs else None,
-        input_asset_ids=[str(x) for x in input_asset_ids] if input_asset_ids else None,
-        disable_enhancer=bool(body.get("disable_enhancer")),
-    )
+    try:
+        job = await request.app[JOBS].enqueue_prompt(
+            prompt_dict,
+            profile_id=str(profile),
+            project_id=target_pid,
+            submitted_by=ident.email,
+            workflow_id=str(body.get("workflow_id") or ""),
+            extra_data=extra_data,
+            extra_input_filenames=[str(x) for x in extra_inputs] if extra_inputs else None,
+            input_asset_ids=[str(x) for x in input_asset_ids] if input_asset_ids else None,
+            disable_enhancer=bool(body.get("disable_enhancer")),
+            allowed_project_ids=allowed_pids,
+            dek=dek,
+        )
+    except VaultLockedError:
+        return web.json_response(
+            {"error": "project_locked", "project_id": target_pid, "message": "该项目已锁定"},
+            status=423,
+        )
     return web.json_response(job, status=202)
 
 
 async def offline_upload_route(request: web.Request) -> web.Response:
-    return await request.app[JOBS].handle_offline_upload(request)
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    explicit_pid = (request.query.get("project_id") or "").strip() or None
+    target_pid = _resolve_active_project_id(request, explicit_pid=explicit_pid, allow_locked_fallback=False)
+    proj = db.get_project(target_pid, include_secrets=False)
+    if not proj:
+        return err(404, "unknown_project", "项目不存在")
+    if not vault.is_unlocked(skey, proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+    dek = vault.get_read_dek(skey, proj, touch=True) if proj.get("mode") == "vault" else None
+    return await request.app[JOBS].handle_offline_upload(request, project_id=target_pid, dek=dek)
 
 
 async def sync_jobs_route(request: web.Request) -> web.Response:
@@ -1244,9 +1929,25 @@ async def sync_jobs_route(request: web.Request) -> web.Response:
 
 async def retry_job_route(request: web.Request) -> web.Response:
     job_id = request.match_info["job_id"]
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    existing = db.get_job(job_id, include_prompt=False)
+    if not existing:
+        return err(404, "not_found", f"job {job_id!r} not found")
+    job_pid = str(existing.get("project_id") or DEFAULT_PROJECT_ID)
+    proj = db.get_project(job_pid, include_secrets=False)
+    if job_pid != DEFAULT_PROJECT_ID and not proj:
+        return err(404, "not_found", "项目不存在")
+    if proj and not vault.is_unlocked(skey, proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+    dek = vault.get_read_dek(skey, proj, touch=True) if (proj and proj.get("mode") == "vault") else None
     body = await _body(request)
     disable_enh = bool(body.get("disable_enhancer")) if isinstance(body, dict) else False
-    job, code = await request.app[JOBS].retry_job(job_id, disable_enhancer=disable_enh)
+    try:
+        job, code = await request.app[JOBS].retry_job(job_id, disable_enhancer=disable_enh, dek=dek)
+    except VaultLockedError:
+        return err(423, "project_locked", "该项目已锁定")
     if not job:
         return err(404, "not_found", f"job {job_id!r} not found")
     if code == "already_active":
@@ -1256,26 +1957,56 @@ async def retry_job_route(request: web.Request) -> web.Response:
 
 async def cancel_job_route(request: web.Request) -> web.Response:
     job_id = request.match_info["job_id"]
+    db: GateDB = request.app[DB_KEY]
+    existing = db.get_job(job_id, include_prompt=False)
+    if not existing:
+        return err(404, "not_found", f"job {job_id!r} not found")
+    job_pid = str(existing.get("project_id") or DEFAULT_PROJECT_ID)
+    proj = db.get_project(job_pid, include_secrets=False)
+    if job_pid != DEFAULT_PROJECT_ID and not proj:
+        return err(404, "not_found", "项目不存在")
+    if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
     job, code = await request.app[JOBS].cancel_job(job_id)
     if not job:
         return err(404, "not_found", f"job {job_id!r} not found")
     if code == "already_finished":
         return err(409, "already_finished", f"job {job_id!r} already finished ({job['status']})")
-    return web.json_response(job)
+    return web.json_response(_decrypt_jobs_for_session(request, [job])[0])
 
 
 async def pin_job_route(request: web.Request) -> web.Response:
     job_id = request.match_info["job_id"]
+    db: GateDB = request.app[DB_KEY]
+    existing = db.get_job(job_id, include_prompt=False)
+    if not existing:
+        return err(404, "not_found", f"job {job_id!r} not found")
+    job_pid = str(existing.get("project_id") or DEFAULT_PROJECT_ID)
+    proj = db.get_project(job_pid, include_secrets=False)
+    if job_pid != DEFAULT_PROJECT_ID and not proj:
+        return err(404, "not_found", "项目不存在")
+    if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
     body = await _body(request)
     pinned = bool(body["pinned"]) if "pinned" in body else None
     updated = _set_job_pinned_helper(request.app, job_id, pinned=pinned)
     if not updated:
         return err(404, "not_found", f"job {job_id!r} not found")
-    return web.json_response(updated)
+    return web.json_response(_decrypt_jobs_for_session(request, [updated])[0])
 
 
 async def delete_job_route(request: web.Request) -> web.Response:
     job_id = request.match_info["job_id"]
+    db: GateDB = request.app[DB_KEY]
+    existing = db.get_job(job_id, include_prompt=False)
+    if not existing:
+        return err(404, "not_found", f"job {job_id!r} not found")
+    job_pid = str(existing.get("project_id") or DEFAULT_PROJECT_ID)
+    proj = db.get_project(job_pid, include_secrets=False)
+    if job_pid != DEFAULT_PROJECT_ID and not proj:
+        return err(404, "not_found", "项目不存在")
+    if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
     delete_files = (
         request.query.get("delete_files", "").strip().lower() in ("1", "true")
         or request.query.get("delete_unshared_outputs", "").strip().lower() in ("1", "true")
@@ -1290,17 +2021,36 @@ async def archive_asset_route(request: web.Request) -> web.StreamResponse:
     asset_id = request.match_info["asset_id"]
     db: GateDB = request.app[DB_KEY]
     store: ArchiveStore = request.app[STORE]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+
     asset = db.get_asset(asset_id)
     if not asset:
         return err(404, "not_found", f"asset {asset_id!r} not found")
 
+    asset_pid = str(asset.get("project_id") or DEFAULT_PROJECT_ID)
+    proj = db.get_project(asset_pid, include_secrets=False)
+    if asset_pid != DEFAULT_PROJECT_ID and not proj:
+        return err(404, "not_found", "项目不存在")
+    is_protected = bool(proj and proj.get("mode") in ("passcode", "vault"))
+    if proj and not vault.is_unlocked(skey, proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+
+    is_enc = bool(asset.get("encrypted"))
+    dek = vault.get_read_dek(skey, proj, touch=True) if is_enc else None
+    if is_enc and not dek:
+        return err(423, "project_locked", "该项目已锁定")
+
+    cache_ctl = "private, no-store" if (is_protected or is_enc) else "private, max-age=86400, immutable"
     download = (request.query.get("download") or "").strip().lower() in ("1", "true")
     safe_name = re.sub(r'["\\\r\n]', "_", asset["filename"] or "file")
     range_hdr = request.headers.get("Range")
 
     if asset["kind"] == "input":
-        ext = Path(asset["filename"]).suffix.lower()
-        data = await store.get_input(asset["sha256"], ext, asset.get("remote_id", ""))
+        try:
+            data = await request.app[JOBS].read_asset_bytes(asset, dek=dek)
+        except VaultCorruptError:
+            return err(500, "vault_corrupt", "加密文件校验失败")
         if data is None:
             return err(404, "not_found", f"input asset bytes for {asset_id!r} missing")
         total = len(data)
@@ -1308,7 +2058,7 @@ async def archive_asset_route(request: web.Request) -> web.StreamResponse:
         headers = {
             "Accept-Ranges": "bytes",
             "Content-Type": asset["mime"] or "application/octet-stream",
-            "Cache-Control": "private, max-age=86400, immutable",
+            "Cache-Control": cache_ctl,
         }
         if download:
             headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
@@ -1324,41 +2074,116 @@ async def archive_asset_route(request: web.Request) -> web.StreamResponse:
         )
 
     try:
-        status_code, out_headers, byte_iter = await store.open_output_stream(
-            asset["storage_key"], asset.get("remote_id", ""), range_header=range_hdr
-        )
+        if is_enc and dek:
+            status_code, out_headers, byte_iter = await open_decrypted_output_stream(
+                dek,
+                store,
+                asset["storage_key"],
+                asset.get("remote_id", ""),
+                plain_total_size=int(asset["size_bytes"]),
+                mime=asset["mime"] or "application/octet-stream",
+                range_header=range_hdr,
+            )
+        else:
+            status_code, out_headers, byte_iter = await store.open_output_stream(
+                asset["storage_key"], asset.get("remote_id", ""), range_header=range_hdr
+            )
     except FileNotFoundError:
         return err(404, "not_found", f"output blob for {asset_id!r} not found")
+    except VaultCorruptError:
+        return err(500, "vault_corrupt", "加密文件校验失败")
 
     headers = {k: v for k, v in out_headers.items() if k.lower() not in ("transfer-encoding", "connection")}
     headers.setdefault("Accept-Ranges", "bytes")
-    headers.setdefault("Content-Type", asset["mime"] or "application/octet-stream")
-    headers.setdefault("Cache-Control", "private, max-age=86400, immutable")
+    headers["Content-Type"] = asset["mime"] or headers.get("Content-Type") or "application/octet-stream"
+    headers["Cache-Control"] = cache_ctl
     if download:
         headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
-    resp = web.StreamResponse(status=status_code, headers=headers)
-    await resp.prepare(request)
-    async for chunk in byte_iter:
-        await resp.write(chunk)
-    await resp.write_eof()
-    return resp
+
+    try:
+        first_chunk: bytes | None = None
+        try:
+            first_chunk = await byte_iter.__anext__()
+        except StopAsyncIteration:
+            first_chunk = None
+        except FileNotFoundError:
+            return err(404, "not_found", f"output blob for {asset_id!r} not found")
+        except VaultCorruptError:
+            return err(500, "vault_corrupt", "加密文件校验失败")
+
+        resp = web.StreamResponse(status=status_code, headers=headers)
+        await resp.prepare(request)
+        if first_chunk:
+            await resp.write(first_chunk)
+        async for chunk in byte_iter:
+            await resp.write(chunk)
+        await resp.write_eof()
+        return resp
+    finally:
+        if hasattr(byte_iter, "aclose"):
+            await byte_iter.aclose()
 
 
 async def archive_thumb_route(request: web.Request) -> web.StreamResponse:
     asset_id = request.match_info["asset_id"]
-    asset = request.app[DB_KEY].get_asset(asset_id)
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+
+    asset = db.get_asset(asset_id)
     if not asset:
         return err(404, "not_found", f"thumbnail for {asset_id!r} not found")
+
+    asset_pid = str(asset.get("project_id") or DEFAULT_PROJECT_ID)
+    proj = db.get_project(asset_pid, include_secrets=False)
+    if asset_pid != DEFAULT_PROJECT_ID and not proj:
+        return err(404, "not_found", "项目不存在")
+    is_protected = bool(proj and proj.get("mode") in ("passcode", "vault"))
+    if proj and not vault.is_unlocked(skey, proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+
+    is_enc = bool(asset.get("encrypted"))
+    dek = vault.get_read_dek(skey, proj, touch=True) if is_enc else None
+    if is_enc and not dek:
+        return err(423, "project_locked", "该项目已锁定")
+
+    cache_ctl = "private, no-store" if (is_protected or is_enc) else "public, max-age=86400, immutable"
     thumbs_root = request.app[JOBS].thumbs_dir.resolve()
     thumb_rel = asset.get("thumb_relpath") or ""
+
+    async def _serve_thumb_path(tp: Path) -> web.StreamResponse:
+        if tp.name.endswith(".enc"):
+            if not dek:
+                return err(423, "project_locked", "该项目已锁定")
+            raw_enc = await asyncio.to_thread(tp.read_bytes)
+            try:
+                plain_thumb = await asyncio.to_thread(decrypt_bytes, dek, raw_enc)
+            except VaultCorruptError:
+                return err(500, "vault_corrupt", "加密缩略图校验失败")
+            orig_thumb_name = tp.name[:-4]
+            return web.Response(
+                body=plain_thumb,
+                content_type=guess_mime(orig_thumb_name, "image/webp"),
+                headers={"Cache-Control": cache_ctl},
+            )
+        raw_thumb = await asyncio.to_thread(tp.read_bytes)
+        return web.Response(
+            body=raw_thumb,
+            content_type=guess_mime(tp.name, "image/webp"),
+            headers={"Cache-Control": cache_ctl},
+        )
+
     if thumb_rel:
         thumb_path = (thumbs_root / thumb_rel).resolve()
         if thumb_path.is_relative_to(thumbs_root) and thumb_path.is_file():
-            return web.FileResponse(thumb_path, headers={"Cache-Control": "public, max-age=86400, immutable"})
+            return await _serve_thumb_path(thumb_path)
     if str(asset.get("mime") or "").lower().startswith("image/"):
-        generated = await request.app[JOBS].ensure_asset_thumbnail(asset)
+        try:
+            generated = await request.app[JOBS].ensure_asset_thumbnail(asset, dek=dek)
+        except VaultCorruptError:
+            return err(500, "vault_corrupt", "加密缩略图校验失败")
         if generated is not None and generated.is_relative_to(thumbs_root) and generated.is_file():
-            return web.FileResponse(generated, headers={"Cache-Control": "public, max-age=86400, immutable"})
+            return await _serve_thumb_path(generated)
     return err(404, "not_found", f"thumbnail for {asset_id!r} not found")
 
 
@@ -1367,14 +2192,46 @@ async def archive_library_route(request: web.Request) -> web.Response:
         limit = max(1, min(200, int(request.query.get("limit", "80"))))
     except ValueError:
         limit = 80
-    assets = request.app[DB_KEY].list_library_assets(limit=limit)
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=True)
+    req_proj = (request.query.get("project_id") or "").strip() or None
+    if req_proj:
+        proj = db.get_project(req_proj, include_secrets=False)
+        if not proj:
+            return err(404, "not_found", "项目不存在")
+        if req_proj not in allowed_pids:
+            return err(423, "project_locked", "该项目已锁定")
+    assets = db.list_library_assets(limit=limit, project_id=req_proj, allowed_project_ids=allowed_pids)
     return web.json_response({"assets": assets})
 
 
 async def archive_stage_input_route(request: web.Request) -> web.Response:
     asset_id = request.match_info["asset_id"]
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    asset = db.get_asset(asset_id)
+    if not asset:
+        return err(404, "not_found", f"asset {asset_id!r} not found")
+    asset_pid = str(asset.get("project_id") or DEFAULT_PROJECT_ID)
+    proj = db.get_project(asset_pid, include_secrets=False)
+    if asset_pid != DEFAULT_PROJECT_ID and not proj:
+        return err(404, "not_found", "项目不存在")
+    if proj and not vault.is_unlocked(skey, proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+    dek = vault.get_read_dek(skey, proj, touch=True) if bool(asset.get("encrypted")) else None
+    active_pid = _resolve_active_project_id(request, allow_locked_fallback=False)
+    target_proj = db.get_project(active_pid, include_secrets=False)
+    if not target_proj:
+        return err(404, "not_found", "当前项目不存在")
+    if not vault.is_unlocked(skey, target_proj, touch=True):
+        return err(423, "project_locked", "当前项目已锁定，请解锁或切换项目")
     try:
-        res = await request.app[JOBS].stage_archive_asset_as_input(asset_id)
+        res = await request.app[JOBS].stage_archive_asset_as_input(
+            asset_id, target_project_id=active_pid, dek=dek
+        )
     except KeyError:
         return err(404, "not_found", f"asset {asset_id!r} not found")
     return web.json_response(res)
@@ -1476,8 +2333,11 @@ async def local_auth_logout_route(request: web.Request) -> web.Response:
     raw_tok = request.cookies.get(SESSION_COOKIE_NAME, "")
     if raw_tok:
         request.app[DB_KEY].revoke_local_session(raw_tok)
+        skey = hashlib.sha256(f"local:{raw_tok}".encode("utf-8")).hexdigest()
+        request.app[VAULT].revoke_session(skey)
     resp = web.json_response({"ok": True})
     clear_session_cookie(resp)
+    resp.del_cookie(ACTIVE_PROJECT_COOKIE, path="/")
     return resp
 
 
@@ -1508,6 +2368,7 @@ async def local_auth_change_password_route(request: web.Request) -> web.Response
     new_hash = await asyncio.get_running_loop().run_in_executor(None, hash_password, new_pw)
     keep_tok = request.cookies.get(SESSION_COOKIE_NAME, "")
     db.change_local_admin_password(new_hash, keep_raw_token=keep_tok)
+    request.app[VAULT].revoke_all_sessions_except(_vault_skey(request))
     request.app[JOBS].mark_db_dirty()
     return web.json_response({"ok": True})
 
@@ -1668,15 +2529,65 @@ async def catch_all(request: web.Request) -> web.StreamResponse:
                 "/api/upload/image",
                 "/api/upload/mask",
             ):
-                return await request.app[JOBS].handle_upload_proxy(request)
+                skey = _vault_skey(request)
+                active_pid = _resolve_active_project_id(request, allow_locked_fallback=False)
+                proj = request.app[DB_KEY].get_project(active_pid, include_secrets=False)
+                if proj and not request.app[VAULT].is_unlocked(skey, proj, touch=True):
+                    return err(423, "project_locked", "当前项目已锁定，请解锁或切换项目")
+                dek = request.app[VAULT].get_read_dek(skey, proj, touch=True) if (proj and proj.get("mode") == "vault") else None
+                return await request.app[JOBS].handle_upload_proxy(request, project_id=active_pid, dek=dek)
             if request.method == "POST" and request.path in ("/prompt", "/api/prompt"):
-                return await request.app[JOBS].handle_prompt_proxy(request)
+                skey = _vault_skey(request)
+                db: GateDB = request.app[DB_KEY]
+                vault: ProjectVaultManager = request.app[VAULT]
+                active_pid = _resolve_active_project_id(request, allow_locked_fallback=False)
+                proj = db.get_project(active_pid, include_secrets=False)
+                if proj and not vault.is_unlocked(skey, proj, touch=True):
+                    return err(423, "project_locked", "当前项目已锁定，请解锁或切换项目")
+                dek = vault.get_read_dek(skey, proj, touch=True) if (proj and proj.get("mode") == "vault") else None
+                allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+                return await request.app[JOBS].handle_prompt_proxy(
+                    request, project_id=active_pid, allowed_project_ids=allowed_pids, dek=dek
+                )
             if request.method == "GET" and (
                 request.path in ("/history", "/history/", "/api/history", "/api/history/")
                 or request.path.startswith("/history/")
                 or request.path.startswith("/api/history/")
             ):
-                return await request.app[JOBS].handle_history_proxy(request)
+                skey = _vault_skey(request)
+                allowed_pids = request.app[VAULT].unlocked_project_ids(
+                    skey, request.app[DB_KEY].list_projects(include_secrets=False), touch=False
+                )
+                return await request.app[JOBS].handle_history_proxy(
+                    request, allowed_project_ids=allowed_pids, session_key=skey
+                )
+            if request.method == "GET" and (
+                request.path in ("/queue", "/queue/", "/api/queue", "/api/queue/")
+            ):
+                skey = _vault_skey(request)
+                allowed_pids = request.app[VAULT].unlocked_project_ids(
+                    skey, request.app[DB_KEY].list_projects(include_secrets=False), touch=False
+                )
+                return await request.app[JOBS].handle_queue_proxy(
+                    request, allowed_project_ids=allowed_pids
+                )
+            if request.method == "GET" and (
+                request.path in ("/view", "/api/view", "/view_metadata", "/api/view_metadata")
+                or request.path.startswith("/view/")
+                or request.path.startswith("/api/view/")
+                or request.path.startswith("/view_metadata/")
+                or request.path.startswith("/api/view_metadata/")
+            ):
+                fn = (request.query.get("filename") or "").strip()
+                if fn:
+                    owner_pids = request.app[DB_KEY].find_asset_projects_by_filename(fn)
+                    if owner_pids:
+                        skey = _vault_skey(request)
+                        allowed_pids = request.app[VAULT].unlocked_project_ids(
+                            skey, request.app[DB_KEY].list_projects(include_secrets=False), touch=False
+                        )
+                        if not (owner_pids & allowed_pids):
+                            return err(423, "project_locked", "该文件所属项目已锁定")
         try:
             return await request.app[PROXY].handle(request)
         except Exception as e:  # noqa: BLE001
@@ -1789,9 +2700,11 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     resolved_store = store or build_store(settings)
     db_path = Path(settings.state_dir) / "gate.db"
     db = GateDB(db_path, defer_init=(not db_path.exists()))
-    job_manager = JobManager(settings, session, app[PROXY], db, resolved_store)
+    vault_mgr = ProjectVaultManager()
+    job_manager = JobManager(settings, session, app[PROXY], db, resolved_store, vault=vault_mgr)
     app[DB_KEY] = db
     app[STORE] = resolved_store
+    app[VAULT] = vault_mgr
     app[JOBS] = job_manager
     app[LOGIN_LIMITER] = LoginAttemptLimiter()
 
@@ -1871,6 +2784,13 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_post("/_gate/fetch", fetch)
     r.add_post("/_gate/stop", stop)
     r.add_post("/_gate/extend", extend)
+    r.add_get("/_gate/projects", list_projects_route)
+    r.add_post("/_gate/projects", create_project_route)
+    r.add_post("/_gate/projects/active", set_active_project_route)
+    r.add_patch("/_gate/projects/{project_id}", update_project_route)
+    r.add_delete("/_gate/projects/{project_id}", delete_project_route)
+    r.add_post("/_gate/projects/{project_id}/unlock", unlock_project_route)
+    r.add_post("/_gate/projects/{project_id}/lock", lock_project_route)
     r.add_get("/_gate/storage/status", storage_status_route)
     r.add_post("/_gate/storage/backup", storage_backup_route)
     r.add_get("/_gate/archive/profiles", archive_profiles_route)
@@ -1880,6 +2800,7 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/archive/thumbs/{asset_id}", archive_thumb_route)
     r.add_get("/_gate/jobs", list_jobs_route)
     r.add_post("/_gate/jobs", create_job_route)
+    r.add_post("/_gate/jobs/move", move_jobs_route)
     r.add_post("/_gate/jobs/upload", offline_upload_route)
     r.add_post("/_gate/jobs/sync", sync_jobs_route)
     r.add_get("/_gate/jobs/{job_id}", get_job_route)
@@ -1935,7 +2856,7 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     async def on_cleanup(app: web.Application) -> None:
         if BG in app:
             app[BG].cancel()
-        job_manager.stop()
+        await job_manager.wait_stopped()
         if DISPATCHER in app:
             app[DISPATCHER].cancel()
             try:

@@ -134,6 +134,12 @@
     return typeof selectedProfileId !== "undefined" ? selectedProfileId : "";
   }
 
+  function currentActiveProjectId() {
+    return (window.kitProjects && typeof window.kitProjects.getActiveProjectId === "function")
+      ? (window.kitProjects.getActiveProjectId() || "default")
+      : "default";
+  }
+
   async function gateApi(path, opts = {}) {
     const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts));
     const j = await r.json().catch(() => ({}));
@@ -141,7 +147,13 @@
       window.location.replace("/login?next=" + encodeURIComponent(window.location.pathname + window.location.search));
       throw new Error(j.message || "请先登录");
     }
-    if (!r.ok) throw new Error(j.message || j.error || `HTTP ${r.status}`);
+    if (!r.ok) {
+      const err = new Error(j.message || j.error || `HTTP ${r.status}`);
+      err.status = r.status;
+      err.code = j.error || "";
+      err.projectId = j.project_id || "";
+      throw err;
+    }
     return j;
   }
 
@@ -990,7 +1002,7 @@
       refreshEasyJobs();
     } else {
       const bridge = getBridge();
-      if (bridge) bridge.setProGraphMode();
+      if (bridge && typeof bridge.setProGraphMode === "function") bridge.setProGraphMode();
     }
   }
 
@@ -1140,9 +1152,9 @@
     hGpu.classList.toggle("open", Boolean(st.sessOpen));
     hGpu.classList.toggle("warn-ending", isWarn);
     hGpu.setAttribute("aria-expanded", String(Boolean(st.sessOpen)));
-    hGpu.title = isZh() ? "点击查看实例详情、积分消耗与任意加时" : "Click for session details, CU usage & time extension";
+    hGpu.title = isZh() ? "点击查看实例详情、抢高配卡与加时关机" : "Session details, GPU upgrade & stop";
     if (parts.length) {
-      hGpu.innerHTML = `<span>${esc(parts.join(" · "))}</span><span class="gpu-stat-chev">${st.sessOpen ? "▴" : "▾"}</span>`;
+      hGpu.innerHTML = `<span class="sess-live-dot"></span><span>${esc(parts.join(" · "))}</span><span class="gpu-stat-chev">${st.sessOpen ? "▴" : "▾"}</span>`;
       hGpu.style.display = "inline-flex";
     } else {
       hGpu.style.display = "none";
@@ -1266,6 +1278,12 @@
     const canExtendAny = Boolean(s.can_extend_any !== false && (s.you?.owner || !(s.owner_only || []).includes("extend")));
     const canSwitch = Boolean(s.you?.owner || !(s.owner_only || []).includes("switch"));
     const canStop = s.can_stop !== false;
+    const canUpgrade = Boolean(
+      s.can_upgrade != null
+        ? s.can_upgrade
+        : ((s.can_wake !== false && s.can_stop !== false) || s.you?.owner)
+    );
+    const upgState = s.upgrade?.state || "idle";
     const acfg = s.auto_stop || {};
     const busyQueue = Boolean(
       s.queue_busy
@@ -1275,7 +1293,7 @@
 
     const structKey = [
       gpu, vram, Boolean(s.high_mem), prof.id, prof.title, prof.quant,
-      standbyGpu, Boolean(cu), canExtendAny, canSwitch, canStop, st.sessExtBusy,
+      standbyGpu, Boolean(cu), canExtendAny, canSwitch, canStop, canUpgrade, upgState, st.sessExtBusy,
       st.sessExtMsg, st.sessStopConfirm, st.sessSwitchTarget, st.sessSwitchLoading,
       st.sessSwitchBusy, st.sessSwitchErr, Boolean(st.sessSwitchPreview),
       isWarn, busyQueue, isZh() ? "zh" : "en",
@@ -1381,16 +1399,21 @@
               : `Started ${fmtDateTimeFull(started)} · Up ${fmtHumanDurationMin(elapsedMin)}`)}
           </div>
         </div>
-        ${cu ? `
-          <div class="sess-rate-box">
-            <div class="sess-rate-val" id="sess-rate-val">${totalRate.toFixed(2).replace(/\.?0+$/, "")} CU/h</div>
-            <div class="sess-rate-sub">
-              ${esc(standbyGpu
-                ? (isZh() ? `当前 ${activeRate.toFixed(2)} + 预热 ${standbyGpu} ${standbyRate.toFixed(1)}` : `${activeRate.toFixed(2)} + ${standbyGpu} ${standbyRate.toFixed(1)}`)
-                : (isZh() ? "实时费率" : "Live rate"))}
+        <div class="sess-top-right">
+          ${canUpgrade && upgState === "idle" ? `
+            <button type="button" class="sess-upg-open-btn" id="sess-open-upg-btn">${isZh() ? "抢高配卡" : "Upgrade GPU"}</button>
+          ` : ""}
+          ${cu ? `
+            <div class="sess-rate-box">
+              <div class="sess-rate-val" id="sess-rate-val">${totalRate.toFixed(2).replace(/\.?0+$/, "")} CU/h</div>
+              <div class="sess-rate-sub">
+                ${esc(standbyGpu
+                  ? (isZh() ? `当前 ${activeRate.toFixed(2)} + 预热 ${standbyGpu} ${standbyRate.toFixed(1)}` : `${activeRate.toFixed(2)} + ${standbyGpu} ${standbyRate.toFixed(1)}`)
+                  : (isZh() ? "实时费率" : "Live rate"))}
+              </div>
             </div>
-          </div>
-        ` : ""}
+          ` : ""}
+        </div>
       </div>
 
       <div class="sess-prof-box">
@@ -1468,12 +1491,30 @@
         ${canStop ? `
           <button type="button" class="sess-stop-btn ${st.sessStopConfirm ? "confirming" : ""}" id="sess-pop-stop-btn">
             ${esc(st.sessStopConfirm
-              ? (isZh() ? "再次点击确认关机" : "Confirm Stop?")
-              : (isZh() ? "关机 · 释放 GPU" : "Stop · Release GPU"))}
+              ? (isZh() ? "确认关机" : "Confirm?")
+              : (isZh() ? "关机" : "Stop"))}
           </button>
         ` : ""}
       </div>
     `;
+
+    const openUpgBtn = pop.querySelector("#sess-open-upg-btn");
+    if (openUpgBtn) {
+      openUpgBtn.onclick = (e) => {
+        e.stopPropagation();
+        closeCascadeMenu();
+        st.sessOpen = false;
+        st.sessStopConfirm = false;
+        pop.hidden = true;
+        const hGpu = $("h-gpu");
+        if (hGpu) {
+          hGpu.classList.remove("open");
+          hGpu.setAttribute("aria-expanded", "false");
+        }
+        st.upgOpen = true;
+        syncHeaderAndViewport();
+      };
+    }
 
     const swBtn = pop.querySelector("#sess-switch-btn");
     if (swBtn) {
@@ -1565,10 +1606,12 @@
   }
 
   function renderSessionHeaderControl(isReady, s) {
+    const cap = $("compute-capsule");
     const hGpu = $("h-gpu");
     const pop = $("sess-popover");
     if (!hGpu || !pop) return;
     if (!isReady || !s) {
+      if (cap) cap.hidden = true;
       hGpu.style.display = "none";
       pop.hidden = true;
       st.sessOpen = false;
@@ -1579,6 +1622,7 @@
       st.sessSwitchErr = "";
       return;
     }
+    if (cap) cap.hidden = false;
     updateSessionHeaderPill(hGpu, s);
     pop.hidden = !st.sessOpen;
     if (!st.sessOpen) return;
@@ -1660,8 +1704,10 @@
 
   function positionUpgradePopover() {
     const pop = $("upg-popover");
+    const wrap = $("upg-dropdown");
     const trig = $("upg-trigger-btn");
-    if (!pop || pop.hidden || !trig) return;
+    const anchor = (!trig || !wrap || wrap.hidden) ? ($("compute-capsule") || $("h-gpu")) : trig;
+    if (!pop || pop.hidden || !anchor) return;
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     if (vw <= 640) {
       const hdr = document.querySelector(".site-header");
@@ -1672,9 +1718,9 @@
       pop.style.width = "auto";
       return;
     }
-    const rect = trig.getBoundingClientRect();
+    const rect = anchor.getBoundingClientRect();
     const popW = Math.min(490, vw - 24);
-    const clampedLeft = Math.max(12, Math.min(rect.left, vw - popW - 12));
+    const clampedLeft = Math.max(12, Math.min(rect.right - popW, vw - popW - 12));
     pop.style.width = `${Math.round(popW)}px`;
     pop.style.left = `${Math.round(clampedLeft)}px`;
     pop.style.right = "auto";
@@ -1682,6 +1728,7 @@
   }
 
   function renderUpgradeHeaderControl(isReady, s) {
+    const cap = $("compute-capsule");
     const wrap = $("upg-dropdown");
     const trig = $("upg-trigger-btn");
     const pop = $("upg-popover");
@@ -1696,14 +1743,17 @@
     );
     if (!canControl) {
       wrap.hidden = true;
+      if (cap) cap.classList.remove("has-upg");
       pop.hidden = true;
       st.upgOpen = false;
       st._lastUpgState = "idle";
       return;
     }
-    wrap.hidden = false;
     const upg = s.upgrade || { state: "idle" };
     const uState = upg.state || "idle";
+    const showBarTrig = uState !== "idle";
+    wrap.hidden = !showBarTrig;
+    if (cap) cap.classList.toggle("has-upg", showBarTrig);
 
     // Auto-open the popover once when a background upgrade GPU finishes pre-warming!
     if (uState === "ready" && st._lastUpgState !== "ready") {
@@ -1817,7 +1867,7 @@
         </div>
         <div class="upg-actions" style="justify-content:flex-end">
           <button type="button" class="upg-btn-primary" id="upg-start-btn" ${enabledIds.length === 0 || st.upgActionBusy ? "disabled" : ""}>
-            ${esc(isZh() ? `开始后台循环抢卡 (${enabledIds.length} 张目标卡)` : `Start Background Hunt (${enabledIds.length})`)}
+            ${esc(isZh() ? "开始抢卡" : "Start Hunt")}
           </button>
         </div>
       `;
@@ -1855,7 +1905,7 @@
         <div class="hunt-stepper">${pills}</div>
         ${histRows ? `<div class="hunt-history-card"><div class="hunt-history-list" style="max-height:140px">${histRows}</div></div>` : ""}
         <div class="upg-actions" style="justify-content:flex-end">
-          <button type="button" class="upg-btn-danger" id="upg-cancel-btn" ${st.upgActionBusy ? "disabled" : ""}>${isZh() ? "停止后台抢卡" : "Stop Background Hunt"}</button>
+          <button type="button" class="upg-btn-danger" id="upg-cancel-btn" ${st.upgActionBusy ? "disabled" : ""}>${isZh() ? "停止抢卡" : "Stop Hunt"}</button>
         </div>
       `;
     } else if (uState === "warming" || uState === "switching") {
@@ -1908,10 +1958,10 @@
         <div class="upg-actions">
           <div class="upg-actions-left">
             <button type="button" class="upg-btn-primary" id="upg-switch-now-btn" ${st.upgActionBusy ? "disabled" : ""}>
-              ${esc(isZh() ? `立即切换至 ${tgt}（关闭 ${curGpu}）` : `Switch to ${tgt} (Close ${curGpu})`)}
+              ${esc(isZh() ? `切换至 ${tgt}` : `Switch to ${tgt}`)}
             </button>
             <button type="button" class="upg-btn-secondary" id="upg-extend-btn" ${st.upgActionBusy ? "disabled" : ""}>
-              ${isZh() ? "稍后再切 (+10 分钟)" : "Switch Later (+10m)"}
+              ${isZh() ? "延后 10 分钟" : "+10m"}
             </button>
           </div>
           <button type="button" class="upg-btn-danger" id="upg-cancel-btn" ${st.upgActionBusy ? "disabled" : ""}>
@@ -2409,6 +2459,9 @@
     fd.append("overwrite", "true");
     const r = await fetch("/upload/image", { method: "POST", body: fd });
     const j = await r.json().catch(() => ({}));
+    if (r.status === 423 && window.kitProjects?.handleLockedError) {
+      window.kitProjects.handleLockedError(j.project_id || currentActiveProjectId());
+    }
     if (!r.ok) throw new Error(j.message || j.error || `上传失败 (${r.status})`);
     return j.name || file.name;
   }
@@ -2421,13 +2474,16 @@
     if (st.libraryLoading) return;
     st.libraryLoading = true;
     try {
-      const res = await gateApi("/_gate/archive/library?limit=80");
+      const pid = currentActiveProjectId();
+      const res = await gateApi(`/_gate/archive/library?limit=80&project_id=${encodeURIComponent(pid)}`);
       st.libraryAssets = Array.isArray(res.assets) ? res.assets : [];
       if (st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0) {
         renderEasyControls();
       }
-    } catch (_) {
-      /* ignore transient */
+    } catch (err) {
+      if (err && err.status === 423) {
+        st.libraryAssets = [];
+      }
     } finally {
       st.libraryLoading = false;
     }
@@ -3214,7 +3270,11 @@
       if (res?.job_id || res?.prompt_id) st.selectedJobId = res.job_id || res.prompt_id;
       await refreshEasyJobs();
     } catch (err) {
-      alert(err.message);
+      if (/已锁定|locked/i.test(err?.message || "") && window.kitProjects?.handleLockedError) {
+        window.kitProjects.handleLockedError(currentActiveProjectId());
+      } else {
+        alert(err.message);
+      }
     } finally {
       st.submitting = false;
       if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
@@ -3224,15 +3284,23 @@
 
   // ── Easy Mode: Hero Preview Stage + Horizontal Output History Filmstrip ──
   async function refreshEasyJobs() {
+    const projId = currentActiveProjectId();
     try {
       const activePid = currentStatus()?.profile || "";
-      const url = activePid
-        ? `/_gate/jobs?limit=40&profile=${encodeURIComponent(activePid)}`
-        : "/_gate/jobs?limit=40";
-      const res = await gateApi(url);
+      const params = new URLSearchParams({ limit: "40", project_id: projId });
+      if (activePid) params.set("profile", activePid);
+      const res = await gateApi(`/_gate/jobs?${params.toString()}`);
       st.jobs = Array.isArray(res.jobs) ? res.jobs : [];
       renderStageAndFilmstrip();
-    } catch (_) { /* transient */ }
+    } catch (err) {
+      if (err && err.status === 423) {
+        st.jobs = [];
+        st.selectedJobId = "";
+        st._filmstripSig = "";
+        renderStageAndFilmstrip();
+        window.kitProjects?.refreshProjects?.();
+      }
+    }
   }
 
   function isVideoMimeOrName(mime, fname) {
@@ -4587,7 +4655,8 @@
         const l1 = $("kit-cascade-l1");
         const l2 = $("kit-cascade-l2");
         const inCascade = (l1 && !l1.hidden && l1.contains(ev.target)) || (l2 && !l2.hidden && l2.contains(ev.target));
-        if (!inCascade && upgWrap && !upgWrap.contains(ev.target) && (!pop || !pop.contains(ev.target))) {
+        const inOpenTrigger = Boolean(ev.target && ev.target.closest && ev.target.closest("#sess-open-upg-btn"));
+        if (!inCascade && !inOpenTrigger && upgWrap && !upgWrap.contains(ev.target) && (!pop || !pop.contains(ev.target))) {
           st.upgOpen = false;
           if (pop) pop.hidden = true;
           $("upg-trigger-btn")?.setAttribute("aria-expanded", "false");
@@ -4802,6 +4871,42 @@
       }
     },
     useAssetAsReference: useCurrentOutputAsReference,
+    openNotifyModal() {
+      const ntfModal = $("notify-modal");
+      if (ntfModal) {
+        if (!ntfModal.open) ntfModal.showModal();
+        loadNotificationSettings();
+      }
+    },
+    onProjectChanged() {
+      for (const u of Object.values(st.uploadedThumbs || {})) {
+        if (typeof u === "string" && u.startsWith("blob:")) {
+          try { URL.revokeObjectURL(u); } catch (_) { /* ignore */ }
+        }
+      }
+      st.uploadedThumbs = {};
+      st.openAssetSlotIdx = -1;
+      st.mobilePickerSlotIdx = -1;
+      st.pendingRefUpload = null;
+      st.jobs = [];
+      st.selectedJobId = "";
+      st.selectedOutIdx = 0;
+      st._filmstripSig = "";
+      st.libraryAssets = [];
+      for (const w of st.widgets) {
+        if (w.kind === "image" || w.kind === "video") {
+          w.value = "";
+        }
+      }
+      if (st.mode === "easy" && st.widgets.length) {
+        renderEasyControls();
+      }
+      renderStageAndFilmstrip(false);
+      if (currentStatus()?.state === "ready") {
+        refreshEasyJobs();
+        refreshAssetLibrary();
+      }
+    },
     onJobEvent() {
       if (currentStatus()?.state === "ready") {
         refreshEasyJobs();
