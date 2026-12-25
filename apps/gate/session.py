@@ -1286,7 +1286,7 @@ class Session:
         self.ledger.save()
         if accrued:
             self.persist()
-        await self._expire_upgrade_if_due()
+        await self._expire_upgrade_if_due(wait=False)
         d = stopper.evaluate(self.settings.auto_stop, self._snapshot())
         if d.stop:
             self.bus.publish("log", f"auto-stop: {d.reason}")
@@ -1882,6 +1882,9 @@ class Session:
         return self.machine.state in BOOT_STATES
 
     # ── Background High-Tier GPU Upgrade Hunt, Pre-Warm & Manual Cutover ──────
+    # NOTE (暂时隐藏下线): 前端入口已在 `apps/gate/web/studio.js` 中通过 `ENABLE_BACKGROUND_GPU_UPGRADE_UI = false`
+    # 隐藏下线。原因：实测即便在最高级别 Colab Pro+ 账号下，已持有低级别付费显卡（如 L4）时申请第 2 台高级别显卡
+    # （G4 / H100 / A100）仍会被 Colab 服务端前置资格校验 100% 秒拒。后端状态机、接口与单测完整保留，待未来官方政策变动可随时恢复。
     async def _stop_session_reliably(self, session_name: str) -> None:
         if not session_name:
             return
@@ -1940,7 +1943,7 @@ class Session:
             if self._upgrade_subtask is task:
                 self._upgrade_subtask = None
 
-    async def _expire_upgrade_if_due(self) -> bool:
+    async def _expire_upgrade_if_due(self, *, wait: bool = True) -> bool:
         if self.upgrade.get("state") != "ready" or self.upgrade.get("hold_expires_at") is None:
             return False
         if self.clock() < float(self.upgrade["hold_expires_at"]) - 0.05:
@@ -1961,15 +1964,8 @@ class Session:
                 )
             else:
                 return False
-        if stop_task is not None:
-            try:
-                await stop_task
-            finally:
-                async with self.lock:
-                    if self.upgrade.get("state") == "stopping":
-                        self.upgrade = self._empty_upgrade()
-                        self.persist()
-                        self.bus.publish("state", self.status())
+        if wait and stop_task is not None:
+            await asyncio.shield(stop_task)
         return True
 
     def _schedule_upgrade_hold_timer(self) -> None:
@@ -1983,14 +1979,27 @@ class Session:
         async def _auto_release_on_expiry() -> None:
             try:
                 await asyncio.sleep(wait_s)
-                await self._expire_upgrade_if_due()
+                await self._expire_upgrade_if_due(wait=True)
             except asyncio.CancelledError:
                 return
 
         self._upgrade_hold_task = asyncio.create_task(_auto_release_on_expiry())
 
-    async def _stop_standby_and_refresh(self, upg_name: str) -> None:
-        await self._stop_session_quietly(upg_name)
+    async def _stop_standby_and_refresh(self, upg_name: str, *, finalize_stopping: bool = False) -> None:
+        try:
+            await self._stop_session_quietly(upg_name)
+        finally:
+            if finalize_stopping and self.upgrade.get("state") == "stopping":
+                if self.lock.locked():
+                    self.upgrade = self._empty_upgrade()
+                    self.persist()
+                    self.bus.publish("state", self.status())
+                else:
+                    async with self.lock:
+                        if self.upgrade.get("state") == "stopping":
+                            self.upgrade = self._empty_upgrade()
+                            self.persist()
+                            self.bus.publish("state", self.status())
         if self.machine.state == State.READY:
             asyncio.create_task(self.refresh_usage())
 
@@ -2038,7 +2047,9 @@ class Session:
         stop_task: asyncio.Task | None = None
         if need_stop:
             if defer_stop:
-                stop_task = asyncio.create_task(self._stop_standby_and_refresh(upg_name))
+                stop_task = asyncio.create_task(
+                    self._stop_standby_and_refresh(upg_name, finalize_stopping=hold_stopping_state)
+                )
                 self._upgrade_stop_task = stop_task
             else:
                 await self._stop_standby_and_refresh(upg_name)

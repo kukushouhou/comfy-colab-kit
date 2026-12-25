@@ -4,6 +4,11 @@
   const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
   const HEAVY_PROFILES = new Set(["minimax-h3-image", "minimax-h3-video", "qwen-image", "moss-image"]);
+  // 暂时下线隐藏「运行态后台抢更高配显卡」前端入口（仅做 UI 隐藏，完整保留前后端抢卡、预热与切隧道实现代码）：
+  // 下线原因：实测即便在最高级别订阅账号（Colab Pro+）下，只要当前已持有 1 台低配付费显卡（如 L4），
+  // 后台再申请第 2 台高级别显卡（G4 / H100 / A100）均会被 Colab 账号前置资格校验 100% 秒拒，无法做到占着低配卡抢高配卡。
+  // 暂时隐藏入口避免产生无效轮询请求；若未来 Colab 并发配额政策放宽支持双显卡并存换卡，将此开关改回 true 即可恢复。
+  const ENABLE_BACKGROUND_GPU_UPGRADE_UI = false;
   const DEFAULT_GPUS = [
     { id: "L4", name: "L4", vram: "24 GB", eligible: true },
     { id: "G4", name: "G4", vram: "96 GB", eligible: true },
@@ -154,8 +159,23 @@
     return raw === "stopping" ? "idle" : raw;
   }
 
+  function isUpgradeUiEnabled(s) {
+    if (!ENABLE_BACKGROUND_GPU_UPGRADE_UI) return false;
+    return Boolean(
+      s && (
+        s.can_upgrade != null
+          ? s.can_upgrade
+          : ((s.can_wake !== false && s.can_stop !== false) || s.you?.owner)
+      )
+    );
+  }
+
   function currentProfiles() {
-    return typeof profiles !== "undefined" && Array.isArray(profiles) ? profiles : [];
+    if (typeof profiles !== "undefined" && Array.isArray(profiles)) return profiles;
+    const initP = typeof window !== "undefined" ? window.__INIT__?.profiles : null;
+    if (Array.isArray(initP)) return initP;
+    if (initP && Array.isArray(initP.profiles)) return initP.profiles;
+    return [];
   }
 
   function currentSelectedProfileId() {
@@ -1401,7 +1421,7 @@
 
   function updateSessionHeaderPill(hGpu, s) {
     const compactMobile = (window.innerWidth || 1280) <= 640;
-    const upgActive = effectiveUpgradeState(s) !== "idle";
+    const upgActive = isUpgradeUiEnabled(s) && effectiveUpgradeState(s) !== "idle";
     const remSec = calcLiveSessionRemainingSec(s);
     const remMins = remSec != null ? Math.max(0, Math.floor(remSec / 60)) : null;
     const isWarn = Boolean(s.warn || (remMins != null && remMins <= 10));
@@ -1419,7 +1439,9 @@
     hGpu.classList.toggle("warn-ending", isWarn && !hasErrAlert);
     hGpu.classList.toggle("err-alert", hasErrAlert);
     hGpu.setAttribute("aria-expanded", String(Boolean(st.sessOpen)));
-    hGpu.title = isZh() ? "点击查看实例详情、运行日志、抢高配卡与加时关机" : "Session details, runtime logs, GPU upgrade & stop";
+    hGpu.title = ENABLE_BACKGROUND_GPU_UPGRADE_UI
+      ? (isZh() ? "点击查看实例详情、运行日志、抢高配卡与加时关机" : "Session details, runtime logs, GPU upgrade & stop")
+      : (isZh() ? "点击查看实例详情、运行日志与加时关机" : "Session details, runtime logs & stop");
     if (parts.length) {
       hGpu.innerHTML = `<span class="sess-live-dot ${hasErrAlert ? "is-err-dot" : ""}"></span><span>${esc(parts.join(" · "))}</span><span class="gpu-stat-chev">${st.sessOpen ? "▴" : "▾"}</span>`;
       hGpu.style.display = "inline-flex";
@@ -1545,11 +1567,7 @@
     const canExtendAny = Boolean(s.can_extend_any !== false && (s.you?.owner || !(s.owner_only || []).includes("extend")));
     const canSwitch = Boolean(s.you?.owner || !(s.owner_only || []).includes("switch"));
     const canStop = s.can_stop !== false;
-    const canUpgrade = Boolean(
-      s.can_upgrade != null
-        ? s.can_upgrade
-        : ((s.can_wake !== false && s.can_stop !== false) || s.you?.owner)
-    );
+    const canUpgrade = isUpgradeUiEnabled(s);
     const upgState = effectiveUpgradeState(s);
     const acfg = s.auto_stop || {};
     const busyQueue = Boolean(
@@ -2130,13 +2148,7 @@
     const pop = $("upg-popover");
     if (!wrap || !trig || !pop) return;
 
-    const canControl = Boolean(
-      isReady && s && (
-        s.can_upgrade != null
-          ? s.can_upgrade
-          : ((s.can_wake !== false && s.can_stop !== false) || s.you?.owner)
-      )
-    );
+    const canControl = Boolean(isReady && isUpgradeUiEnabled(s));
     if (!canControl) {
       wrap.hidden = true;
       if (cap) cap.classList.remove("has-upg");

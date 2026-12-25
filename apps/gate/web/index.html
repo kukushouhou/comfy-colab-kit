@@ -617,6 +617,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
     <div class="header-right">
       <div class="compute-capsule" id="compute-capsule" hidden>
         <button type="button" class="gpu-stat gpu-stat-btn" id="h-gpu" aria-haspopup="dialog" aria-expanded="false" style="display:none"></button>
+        <!-- 暂时隐藏下线：当前最高级别 Colab Pro+ 账号也无法在持有低配显卡的同时抢第 2 张高配显卡（studio.js ENABLE_BACKGROUND_GPU_UPGRADE_UI = false），保留结构待未来官方政策放宽时恢复 -->
         <div class="upg-dropdown" id="upg-dropdown" hidden>
           <button type="button" class="upg-trigger-btn" id="upg-trigger-btn" aria-haspopup="dialog" aria-expanded="false"></button>
         </div>
@@ -4896,6 +4897,6 @@ checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
 setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
 </script>
-<script src="/_gate/static/studio.js?v=0.10.5"></script>
+<script src="/_gate/static/studio.js?v=0.10.6"></script>
 </body>
 </html>
