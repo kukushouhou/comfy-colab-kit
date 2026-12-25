@@ -721,3 +721,212 @@ async def test_proxy_view_history_isolation_shared_input_delete_and_sleeping_dek
                     assert await r.read() == REAL_PNG
         finally:
             await server.close()
+
+
+@pytest.mark.asyncio
+async def test_background_batch_move_direct_thumb_reuse_stop_partial_and_vault_rekey(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import gate.queue as queue_mod
+
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        backend.process_delay = 0.005
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            await _force_ready(app, backend.base_url)
+            base = f"http://127.0.0.1:{server.port}"
+            async with (
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_a,
+                aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True)) as sess_b,
+            ):
+                # 1. Generate 8 completed artworks in `default` (each has plaintext PNG + .webp thumbnail)
+                job_ids: list[str] = []
+                for idx in range(8):
+                    async with sess_a.post(
+                        f"{base}/prompt",
+                        json={"prompt": _sample_prompt(text=f"batch artwork #{idx}")},
+                    ) as r:
+                        assert r.status == 200
+                        job_ids.append((await r.json())["job_id"])
+                for jid in job_ids:
+                    await _wait_for(lambda j=jid: (app[DB_KEY].get_job(j) or {}).get("status") == "completed")
+
+                # Create two independent high-security vault projects
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "高安全库一", "mode": "vault", "secret": "vault-one-111", "set_active": False},
+                ) as r:
+                    assert r.status == 201
+                    v1_id = (await r.json())["project"]["id"]
+
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "高安全库二", "mode": "vault", "secret": "vault-two-222", "set_active": False},
+                ) as r:
+                    assert r.status == 201
+                    v2_id = (await r.json())["project"]["id"]
+
+                # 2. Forbid `save_thumbnail` re-decoding during move: existing .webp thumbnails MUST be reused directly!
+                orig_save_thumb = queue_mod.save_thumbnail
+
+                def _forbid_redecode(*_a, **_kw):
+                    raise AssertionError("Batch move must reuse existing thumbnail bytes instead of re-decoding!")
+
+                monkeypatch.setattr(queue_mod, "save_thumbnail", _forbid_redecode)
+
+                # Move all 8 items in background: `default (open) -> v1 (vault)`
+                async with sess_a.post(
+                    f"{base}/_gate/jobs/move",
+                    json={"job_ids": job_ids, "target_project_id": v1_id, "background": True},
+                ) as r:
+                    assert r.status in (200, 202)
+                    mv_start = await r.json()
+                    assert mv_start["background"] is True
+
+                # Unauthorized sess_b MUST NOT see sess_a's move task details
+                async with sess_b.get(f"{base}/_gate/jobs/move/status") as r:
+                    assert r.status == 200
+                    assert (await r.json())["task"] is None
+
+                await _wait_for(
+                    lambda: (app[JOBS]._move_state or {}).get("status") == "completed"
+                )
+                assert app[DB_KEY].count_jobs(project_id="default") == 0
+                assert app[DB_KEY].count_jobs(project_id=v1_id) == 8
+
+                # Move `v1 (vault) -> v2 (vault)` (streaming decrypt with key 1 + re-encrypt with key 2)
+                async with sess_a.post(
+                    f"{base}/_gate/jobs/move",
+                    json={"job_ids": job_ids, "target_project_id": v2_id, "background": True},
+                ) as r:
+                    assert r.status in (200, 202)
+                await _wait_for(
+                    lambda: (app[JOBS]._move_state or {}).get("status") == "completed"
+                )
+                assert app[DB_KEY].count_jobs(project_id=v1_id) == 0
+                assert app[DB_KEY].count_jobs(project_id=v2_id) == 8
+
+                # Move `v2 (vault) -> default (open)` (streaming decrypt back to plaintext PNG + .webp)
+                async with sess_a.post(
+                    f"{base}/_gate/jobs/move",
+                    json={"job_ids": job_ids, "target_project_id": "default", "background": True},
+                ) as r:
+                    assert r.status in (200, 202)
+                await _wait_for(
+                    lambda: (app[JOBS]._move_state or {}).get("status") == "completed"
+                )
+                assert app[DB_KEY].count_jobs(project_id="default") == 8
+                j0 = await (await sess_a.get(f"{base}/_gate/jobs/{job_ids[0]}")).json()
+                assert j0["prompt_text"] == "batch artwork #0"
+                out0_id = j0["outputs"][0]["id"]
+                assert await (await sess_a.get(f"{base}/_gate/archive/assets/{out0_id}")).read() == REAL_PNG
+                t_bytes = await (await sess_a.get(f"{base}/_gate/archive/thumbs/{out0_id}")).read()
+                assert t_bytes[:4] == b"RIFF" and t_bytes[8:12] == b"WEBP"
+
+                # 3. Partial failure resilience: delete 1 underlying output file, move 4 items -> 3 moved, 1 recorded in failures
+                victim_job = app[DB_KEY].get_job(job_ids[1])
+                assert victim_job is not None
+                victim_skey = victim_job["outputs"][0]["storage_key"]
+                await app[STORE].delete_blob(victim_skey)
+
+                async with sess_a.post(
+                    f"{base}/_gate/jobs/move",
+                    json={"job_ids": job_ids[:4], "target_project_id": v1_id, "background": True},
+                ) as r:
+                    assert r.status in (200, 202)
+                await _wait_for(
+                    lambda: (app[JOBS]._move_state or {}).get("status") == "partial"
+                )
+                async with sess_a.get(f"{base}/_gate/jobs/move/status") as r:
+                    st_partial = (await r.json())["task"]
+                    assert st_partial["moved"] == 3
+                    assert st_partial["failed"] == 1
+                    assert st_partial["failures"][0]["job_id"] == job_ids[1]
+                    assert "缺失" in st_partial["failures"][0]["reason"]
+                assert (app[DB_KEY].get_job(job_ids[1]) or {})["project_id"] == "default"
+
+                # 4. Mid-batch Lock + Cancel (`停止`): remaining 4 valid items (`job_ids[4:]`), pause after 2nd item
+                orig_single = app[JOBS]._move_single_job_atomic
+                moved_so_far = 0
+                pause_gate = asyncio.Event()
+                paused_at_two = asyncio.Event()
+
+                async def _paced_single(*a, **kw):
+                    nonlocal moved_so_far
+                    res_ok = await orig_single(*a, **kw)
+                    moved_so_far += 1
+                    if moved_so_far == 2:
+                        paused_at_two.set()
+                        await pause_gate.wait()
+                    return res_ok
+
+                monkeypatch.setattr(app[JOBS], "_move_single_job_atomic", _paced_single)
+                dek_buf_v2 = app[VAULT]._vault_deks[v2_id]
+
+                async with sess_a.post(
+                    f"{base}/_gate/jobs/move",
+                    json={"job_ids": job_ids[4:], "target_project_id": v2_id, "background": True},
+                ) as r:
+                    assert r.status == 202
+                await asyncio.wait_for(paused_at_two.wait(), timeout=5.0)
+
+                # Lock v2 mid-move -> read access immediately 423, DEK kept in custody until move stops
+                async with sess_a.post(f"{base}/_gate/projects/{v2_id}/lock", json={}) as r:
+                    assert r.status == 200
+                    assert (await r.json())["key_wiped"] is False
+                async with sess_a.get(f"{base}/_gate/jobs?project_id={v2_id}") as r:
+                    assert r.status == 423
+
+                # Concurrent retry or delete on a job queued in the active batch move MUST return 409!
+                async with sess_a.post(f"{base}/_gate/jobs/{job_ids[6]}/retry", json={}) as r:
+                    assert r.status == 409
+                async with sess_a.delete(f"{base}/_gate/jobs/{job_ids[6]}") as r:
+                    assert r.status == 409
+
+                # Click Stop (`POST /_gate/jobs/move/cancel`) & release gate
+                async with sess_a.post(f"{base}/_gate/jobs/move/cancel", json={}) as r:
+                    assert r.status == 200
+                    assert (await r.json())["task"]["cancel_requested"] is True
+                pause_gate.set()
+
+                await _wait_for(
+                    lambda: (app[JOBS]._move_state or {}).get("status") == "stopped"
+                )
+                assert app[DB_KEY].count_jobs(project_id=v2_id) == 2
+                assert app[DB_KEY].count_jobs(project_id="default") == 3  # 1 broken + 2 unmoved
+                # Immediately after stopped, v2's DEK bytearray MUST be zero-wiped in RAM!
+                assert bytes(dek_buf_v2) == b"\x00" * 32
+                assert v2_id not in app[VAULT]._vault_deks
+
+                # 5. Multi-slot duplicate input asset_id on a single job MUST deduplicate cleanly without orphan rows/files!
+                monkeypatch.setattr(app[JOBS], "_move_single_job_atomic", orig_single)
+                monkeypatch.setattr(queue_mod, "save_thumbnail", orig_save_thumb)
+                inp_ast = await app[JOBS].store_input_bytes("dual_slot.png", REAL_PNG, mime="image/png", project_id="default")
+                monkeypatch.setattr(queue_mod, "save_thumbnail", _forbid_redecode)
+                dual_job = app[DB_KEY].create_job(
+                    client_prompt_id=str(uuid.uuid4()),
+                    profile_id="tiny",
+                    prompt_json=_sample_prompt(text="dual slot same input", image_name="dual_slot.png"),
+                    project_id="default",
+                    status="completed",
+                )
+                app[DB_KEY].link_job_asset(dual_job["id"], inp_ast["id"], "input", node_id="10", field_name="image", idx=0)
+                app[DB_KEY].link_job_asset(dual_job["id"], inp_ast["id"], "input", node_id="11", field_name="mask", idx=1)
+
+                with sqlite3.connect(tmp_path / "state" / "gate.db") as conn:
+                    before_assets_cnt = conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+                async with sess_a.post(
+                    f"{base}/_gate/jobs/move",
+                    json={"job_ids": [dual_job["id"]], "target_project_id": v1_id, "background": False},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["moved"] == 1
+                with sqlite3.connect(tmp_path / "state" / "gate.db") as conn:
+                    after_assets_cnt = conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+                assert after_assets_cnt == before_assets_cnt
+                enc_inp_files = list((tmp_path / "archive" / "inputs").rglob("*.enc"))
+                assert len(enc_inp_files) == 1
+        finally:
+            await server.close()

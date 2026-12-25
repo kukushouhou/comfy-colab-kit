@@ -1,6 +1,7 @@
 """Project storage modes, zero-key-at-rest AES-256-GCM chunked vault, and session unlock manager."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import math
@@ -235,8 +236,43 @@ def decrypt_bytes(dek: bytes, blob: bytes) -> bytes:
     return bytes(out)
 
 
+class _ClosableAsyncStream:
+    """AsyncIterator wrapper ensuring `close_fn` runs on `aclose()` even if iteration never started."""
+
+    def __init__(self, inner: AsyncIterator[bytes], close_fn) -> None:
+        self._inner = inner
+        self._close_fn = close_fn
+        self._closed = False
+
+    def __aiter__(self) -> "_ClosableAsyncStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        try:
+            return await self._inner.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        inner_close = getattr(self._inner, "aclose", None)
+        if callable(inner_close):
+            try:
+                await inner_close()
+            except Exception:
+                pass
+        if callable(self._close_fn):
+            try:
+                await self._close_fn()
+            except Exception:
+                pass
+
+
 def encrypt_async_stream(
-    dek: bytes,
+    dek: bytes | bytearray,
     plain_stream: AsyncIterator[bytes],
     *,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -246,6 +282,11 @@ def encrypt_async_stream(
     Populates `stats["plain_size"]` and `stats["plain_sha256"]` as chunks stream through in RAM.
     """
     stats: dict[str, Any] = {"plain_size": 0, "plain_sha256": ""}
+
+    async def _close_plain() -> None:
+        aclose = getattr(plain_stream, "aclose", None)
+        if callable(aclose):
+            await aclose()
 
     async def _gen() -> AsyncIterator[bytes]:
         base_nonce = secrets.token_bytes(12)
@@ -257,25 +298,29 @@ def encrypt_async_stream(
         idx = 0
         wrote_any = False
 
-        async for raw in plain_stream:
-            if not raw:
-                continue
-            hasher.update(raw)
-            stats["plain_size"] += len(raw)
-            buf.extend(raw)
-            # Keep > chunk_size in buffer before emitting non-final chunk so EOF knows `is_final=True`
-            while len(buf) > chunk_size:
-                plain_piece = bytes(buf[:chunk_size])
-                del buf[:chunk_size]
-                yield aead.encrypt(_chunk_nonce(base_nonce, idx), plain_piece, _chunk_aad(idx, False))
-                idx += 1
-                wrote_any = True
+        try:
+            async for raw in plain_stream:
+                if not raw:
+                    continue
+                hasher.update(raw)
+                stats["plain_size"] += len(raw)
+                buf.extend(raw)
+                # Keep > chunk_size in buffer before emitting non-final chunk so EOF knows `is_final=True`
+                while len(buf) > chunk_size:
+                    plain_piece = bytes(buf[:chunk_size])
+                    del buf[:chunk_size]
+                    yield aead.encrypt(_chunk_nonce(base_nonce, idx), plain_piece, _chunk_aad(idx, False))
+                    idx += 1
+                    wrote_any = True
+                    await asyncio.sleep(0)
 
-        stats["plain_sha256"] = hasher.hexdigest()
-        if len(buf) > 0 or not wrote_any:
-            yield aead.encrypt(_chunk_nonce(base_nonce, idx), bytes(buf), _chunk_aad(idx, True))
+            stats["plain_sha256"] = hasher.hexdigest()
+            if len(buf) > 0 or not wrote_any:
+                yield aead.encrypt(_chunk_nonce(base_nonce, idx), bytes(buf), _chunk_aad(idx, True))
+        finally:
+            await _close_plain()
 
-    return _gen(), stats
+    return _ClosableAsyncStream(_gen(), _close_plain), stats
 
 
 async def _read_exact_range_bytes(
@@ -285,9 +330,17 @@ async def _read_exact_range_bytes(
         storage_key, remote_id, range_header=f"bytes={start}-{end}"
     )
     chunks: list[bytes] = []
-    async for ch in stream:
-        if ch:
-            chunks.append(ch)
+    try:
+        async for ch in stream:
+            if ch:
+                chunks.append(ch)
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
     raw = b"".join(chunks)
     if status == 200 and len(raw) > (end - start + 1):
         return raw[start : end + 1]
@@ -460,20 +513,16 @@ async def open_decrypted_output_stream(
                     cur_idx += 1
                     if sliced:
                         yield sliced
+                    await asyncio.sleep(0)
 
             if cur_idx <= last_chunk:
                 raise VaultCorruptError(
                     f"ciphertext stream truncated at chunk {cur_idx} (expected through {last_chunk})"
                 )
         finally:
-            aclose = getattr(cipher_iter, "aclose", None)
-            if callable(aclose):
-                try:
-                    await aclose()
-                except Exception:
-                    pass
+            await _close_cipher_iter()
 
-    return resp_status, resp_headers, _decrypt_slice()
+    return resp_status, resp_headers, _ClosableAsyncStream(_decrypt_slice(), _close_cipher_iter)
 
 
 class ProjectVaultManager:

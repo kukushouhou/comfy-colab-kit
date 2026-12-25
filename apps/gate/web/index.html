@@ -577,7 +577,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.1">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.3">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -758,6 +758,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 </header>
 <div class="sess-popover" id="sess-popover" role="dialog" aria-label="实例与算力详情" hidden></div>
 <div class="upg-popover" id="upg-popover" role="dialog" hidden></div>
+<div id="studio-move-float" class="studio-move-float" hidden></div>
 <div class="kit-cascade-menu" id="kit-cascade-l1" role="menu" hidden></div>
 <div class="kit-cascade-menu kit-cascade-sub" id="kit-cascade-l2" role="menu" hidden></div>
 <main class="gate-main" id="gate-main">
@@ -1051,6 +1052,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
           <button type="button" class="arch-btn" id="arch-mob-del-proj-btn" style="color:var(--bad)" hidden>删除项目</button>
         </div>
       </div>
+      <div id="arch-move-banner" class="arch-move-banner" hidden></div>
       <div class="arch-body" id="arch-body">
         <div class="arch-lock-gate" id="arch-lock-gate" hidden>
           <div class="arch-lock-icon" aria-hidden="true">
@@ -1060,7 +1062,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
           </div>
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:center">
             <b style="font-size:15px" id="arch-gate-title">已锁定项目</b>
-            <span class="proj-mode-tag" id="arch-gate-mode">离线加密</span>
+            <span class="proj-mode-tag" id="arch-gate-mode">高安全加密</span>
           </div>
           <div style="font-size:12.5px;color:var(--muted)" id="arch-gate-desc">输入密钥解锁查看</div>
           <form class="arch-lock-form" id="arch-gate-form" autocomplete="off">
@@ -2615,6 +2617,9 @@ function connect(){
   if(typeof scheduleArchiveRefresh==="function")scheduleArchiveRefresh();
   if(window.kitStudio)window.kitStudio.onJobEvent();
  });
+ es.addEventListener("move",e=>{
+  try{onMoveTaskUpdate(JSON.parse(e.data));}catch(_){}
+ });
  es.addEventListener("notify",e=>{
   if(window.kitStudio)window.kitStudio.onNotifyEvent(JSON.parse(e.data));
  });
@@ -2642,7 +2647,7 @@ window.openLightbox=openLightbox;
 const PROJECT_COLORS=["#10B981","#F59E0B","#0EA5E9","#8B5CF6","#EC4899","#EF4444"];
 function projectModeLabel(mode){
  const zh=lang==="zh";
- if(mode==="vault")return zh?"离线加密":"Offline Vault";
+ if(mode==="vault")return zh?"高安全加密":"High-Security";
  if(mode==="passcode")return zh?"常规加密":"Passcode";
  return zh?"开放存储":"Open";
 }
@@ -2928,9 +2933,9 @@ function renderCreateProjectForm(){
   });
  }
  const modes=[
-  ["open",zh?"开放存储":"Open",zh?"无需密码，直接读写":"No password, plaintext files"],
-  ["passcode",zh?"常规加密":"Passcode",zh?"需密码进入，源文件不加密":"Password gate, plaintext files on disk"],
-  ["vault",zh?"离线加密":"Offline Vault",zh?"源文件全加密，本地不存密钥":"Files encrypted at rest, zero key stored locally"]
+  ["open",zh?"开放存储":"Open",zh?"无需密码，直接访问":"No password required, direct access"],
+  ["passcode",zh?"常规加密":"Standard Encryption",zh?"需密码解锁，适合日常隐私隔离，读写更快":"Unlock with passcode; suited for daily privacy, faster I/O"],
+  ["vault",zh?"高安全加密":"High-Security Encryption",zh?"需独立密钥解锁，深度保护数据，大文件处理稍慢":"Unlock with dedicated key; deep data protection, slightly slower on large files"]
  ];
  const modesEl=$("proj-create-modes");
  if(modesEl){
@@ -2953,8 +2958,8 @@ function renderCreateProjectForm(){
   secWrap.style.display=needSec?"flex":"none";
   if($("proj-create-pw1-lbl")){
    $("proj-create-pw1-lbl").textContent=projectState.createMode==="vault"
-    ?(zh?"离线密钥（至少 6 位，丢失无法找回）":"Vault Key (min 6 chars, unrecoverable if lost)")
-    :(zh?"访问密码（至少 4 位）":"Passcode (min 4 chars)");
+    ?(zh?"加密密钥（至少 6 位，遗失无法找回）":"Encryption Key (min 6 chars, unrecoverable if lost)")
+    :(zh?"访问密码（至少 4 位，遗失无法找回）":"Passcode (min 4 chars, unrecoverable if lost)");
   }
   if($("proj-create-pw2-lbl")){
    $("proj-create-pw2-lbl").textContent=projectState.createMode==="vault"?(zh?"确认密钥":"Confirm Key"):(zh?"确认密码":"Confirm Passcode");
@@ -3051,10 +3056,10 @@ function openUnlockProjectModal(pid,setActive=false){
   $("proj-unlock-mode").textContent=projectModeLabel(p.mode);
   $("proj-unlock-mode").className="proj-mode-tag mode-"+p.mode;
  }
- if($("proj-unlock-pw-lbl"))$("proj-unlock-pw-lbl").textContent=p.mode==="vault"?(zh?"离线密钥":"Vault Key"):(zh?"访问密码":"Passcode");
+ if($("proj-unlock-pw-lbl"))$("proj-unlock-pw-lbl").textContent=p.mode==="vault"?(zh?"加密密钥":"Encryption Key"):(zh?"访问密码":"Passcode");
  if($("proj-unlock-pw")){
   $("proj-unlock-pw").value="";
-  $("proj-unlock-pw").placeholder=p.mode==="vault"?(zh?"输入离线密钥…":"Enter vault key…"):(zh?"输入访问密码…":"Enter passcode…");
+  $("proj-unlock-pw").placeholder=p.mode==="vault"?(zh?"输入加密密钥…":"Enter encryption key…"):(zh?"输入访问密码…":"Enter passcode…");
  }
  if($("proj-unlock-err")){$("proj-unlock-err").style.display="none";$("proj-unlock-err").textContent="";}
  if($("proj-unlock-cancel"))$("proj-unlock-cancel").textContent=zh?"取消":"Cancel";
@@ -3165,6 +3170,205 @@ function openMoveJobsModal(){
 }
 if($("proj-move-close"))$("proj-move-close").onclick=()=>projMoveModal?.close();
 if($("proj-move-cancel"))$("proj-move-cancel").onclick=()=>projMoveModal?.close();
+const moveTaskState={task:null,dismissedTaskId:"",showFailures:false,stopBusy:false};
+
+function buildMoveBannerHtml(mv,compactFloating){
+ const zh=lang==="zh";
+ const total=Math.max(0,Number(mv.total||0));
+ const moved=Math.max(0,Number(mv.moved||0));
+ const failed=Math.max(0,Number(mv.failed||0));
+ const processed=Math.max(0,Number(mv.processed!=null?mv.processed:(moved+failed)));
+ const rem=Math.max(0,total-processed);
+ const pct=total>0?Math.min(100,Math.round((processed/total)*100)):100;
+ const tgtObj=findProjectById(mv.target_project_id);
+ const tgtName=tgtObj?projectDisplayName(tgtObj):(mv.target_project_name||mv.target_project_id||"");
+ const st=mv.status||"running";
+ const failures=Array.isArray(mv.failures)?mv.failures:[];
+
+ let iconHtml="",titleHtml="",subText="",barCls="",btnsHtml="";
+ if(st==="running"){
+  iconHtml=`<span class="mv-spin" aria-hidden="true"></span>`;
+  titleHtml=zh
+   ?`正在移动至「<span class="mv-tgt-trunc" title="${escapeHtml(tgtName)}">${escapeHtml(tgtName)}</span>」`
+   :`Moving to "<span class="mv-tgt-trunc" title="${escapeHtml(tgtName)}">${escapeHtml(tgtName)}</span>"`;
+  const curFn=mv.current_filename||mv.current_job_id||"";
+  subText=mv.cancel_requested
+   ?(zh?"正在完成当前项并停止…":"Finishing current item before stopping…")
+   :(curFn?(zh?`当前：${curFn}`:`Current: ${curFn}`):"");
+  const stopDis=Boolean(mv.cancel_requested||moveTaskState.stopBusy);
+  btnsHtml=`
+   <span class="mv-cnt">${processed} / ${total} (${pct}%)</span>
+   <button type="button" class="arch-b-btn danger" data-move-act="stop" ${stopDis?"disabled":""}>${stopDis?(zh?"停止中…":"Stopping…"):(zh?"停止":"Stop")}</button>`;
+ }else if(st==="completed"){
+  barCls="ok";
+  iconHtml=`<span class="mv-badge ok">✓</span>`;
+  titleHtml=zh
+   ?`已移动 ${moved} 项至「<span class="mv-tgt-trunc" title="${escapeHtml(tgtName)}">${escapeHtml(tgtName)}</span>」`
+   :`Moved ${moved} item(s) to "${escapeHtml(tgtName)}"`;
+  subText=zh?"全部作品已完成迁移":"All selected items migrated";
+  btnsHtml=`<button type="button" class="arch-b-btn" data-move-act="dismiss">${zh?"关闭":"Close"}</button>`;
+ }else if(st==="partial"||(failed>0&&st!=="running")){
+  barCls="warn";
+  iconHtml=`<span class="mv-badge warn">!</span>`;
+  titleHtml=zh
+   ?`${st==="stopped"?"已停止移动":"移动完成"}：成功 ${moved} 项，${failed} 项未成功`
+   :`${st==="stopped"?"Stopped":"Completed"}: ${moved} moved, ${failed} failed`;
+  subText=zh?`目标项目：${tgtName}（未成功项仍保留在原项目）`:`Target: ${tgtName} (failed items kept in source)`;
+  const detailBtn=compactFloating
+   ?`<button type="button" class="arch-b-btn" data-move-act="open-arch-fail">${zh?"查看明细":"Details"}</button>`
+   :`<button type="button" class="arch-b-btn" data-move-act="toggle-fail">${moveTaskState.showFailures?(zh?"收起明细":"Hide"):(zh?`失败明细 (${failed})`:`Failures (${failed})`)}</button>`;
+  btnsHtml=`${failures.length?detailBtn:""}<button type="button" class="arch-b-btn" data-move-act="dismiss">${zh?"关闭":"Close"}</button>`;
+ }else if(st==="failed"){
+  barCls="warn";
+  iconHtml=`<span class="mv-badge warn">!</span>`;
+  titleHtml=zh
+   ?`移动意外中断：已完成 ${moved} 项，剩余 ${rem} 项保留在原项目`
+   :`Move interrupted: ${moved} moved, ${rem} remaining in source`;
+  subText=zh?`目标项目：${tgtName}`:`Target: ${tgtName}`;
+  btnsHtml=`<button type="button" class="arch-b-btn" data-move-act="dismiss">${zh?"关闭":"Close"}</button>`;
+ }else{
+  barCls="muted";
+  iconHtml=`<span class="mv-badge muted">■</span>`;
+  titleHtml=zh
+   ?`已停止移动：已完成 ${moved} 项，剩余 ${rem} 项保留在原项目`
+   :`Stopped: ${moved} moved, ${rem} remaining in source`;
+  subText=zh?`已迁移作品保存在「${tgtName}」`:`Moved items saved in "${tgtName}"`;
+  btnsHtml=`<button type="button" class="arch-b-btn" data-move-act="dismiss">${zh?"关闭":"Close"}</button>`;
+ }
+
+ const failTable=(!compactFloating&&moveTaskState.showFailures&&failures.length)?`
+  <div class="mv-fail-wrap">
+   <table class="mv-fail-tbl">
+    <thead>
+     <tr>
+      <th>${zh?"任务 ID":"Job ID"}</th>
+      <th>${zh?"文件名":"Filename"}</th>
+      <th>${zh?"未成功原因":"Reason"}</th>
+     </tr>
+    </thead>
+    <tbody>
+     ${failures.map(f=>`
+      <tr>
+       <td class="mv-mono">${escapeHtml(f.job_id||"")}</td>
+       <td class="mv-fn" title="${escapeHtml(f.filename||"")}">${escapeHtml(f.filename||"")}</td>
+       <td class="mv-reason">${escapeHtml(f.reason||"")}</td>
+      </tr>`).join("")}
+    </tbody>
+   </table>
+  </div>`:"";
+
+ return `
+  <div class="mv-row">
+   <div class="mv-info">
+    ${iconHtml}
+    <div class="mv-texts">
+     <div class="mv-title">${titleHtml}</div>
+     ${subText?`<div class="mv-sub" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>`:""}
+    </div>
+   </div>
+   <div class="mv-actions">${btnsHtml}</div>
+  </div>
+  <div class="mv-track"><div class="mv-fill ${barCls}" style="width:${pct}%"></div></div>
+  ${failTable}`;
+}
+
+function bindMoveBannerEvents(el){
+ if(!el)return;
+ el.querySelectorAll("[data-move-act]").forEach(btn=>{
+  btn.onclick=async(e)=>{
+   e.stopPropagation();
+   const act=btn.dataset.moveAct;
+   if(act==="stop"){
+    if(moveTaskState.stopBusy)return;
+    moveTaskState.stopBusy=true;
+    renderMoveProgressUI();
+    try{
+     const res=await api("/_gate/jobs/move/cancel",{method:"POST",body:"{}"});
+     if(res&&res.task)onMoveTaskUpdate(res.task);
+    }catch(err){
+     moveTaskState.stopBusy=false;
+     showToast(err.message);
+     renderMoveProgressUI();
+    }
+   }else if(act==="dismiss"){
+    if(moveTaskState.task)moveTaskState.dismissedTaskId=moveTaskState.task.id;
+    renderMoveProgressUI();
+   }else if(act==="toggle-fail"){
+    moveTaskState.showFailures=!moveTaskState.showFailures;
+    renderMoveProgressUI();
+   }else if(act==="open-arch-fail"){
+    moveTaskState.showFailures=true;
+    openArchiveModal();
+   }
+  };
+ });
+}
+
+function renderMoveProgressUI(){
+ const archEl=$("arch-move-banner");
+ const floatEl=$("studio-move-float");
+ const mv=moveTaskState.task;
+ const visible=Boolean(mv&&mv.total>0&&mv.id!==moveTaskState.dismissedTaskId);
+ const archOpen=Boolean(archiveModal&&archiveModal.open);
+
+ if(archEl){
+  if(visible&&archOpen){
+   archEl.hidden=false;
+   archEl.innerHTML=buildMoveBannerHtml(mv,false);
+   bindMoveBannerEvents(archEl);
+  }else{
+   archEl.hidden=true;
+   archEl.innerHTML="";
+  }
+ }
+ if(floatEl){
+  if(visible&&!archOpen){
+   floatEl.hidden=false;
+   floatEl.innerHTML=buildMoveBannerHtml(mv,true);
+   bindMoveBannerEvents(floatEl);
+  }else{
+   floatEl.hidden=true;
+   floatEl.innerHTML="";
+  }
+ }
+}
+
+function onMoveTaskUpdate(mv){
+ if(!mv){
+  moveTaskState.task=null;
+  renderMoveProgressUI();
+  return;
+ }
+ const prevId=moveTaskState.task?moveTaskState.task.id:"";
+ const prevSt=moveTaskState.task?moveTaskState.task.status:"";
+ if(mv.id&&mv.id!==prevId){
+  moveTaskState.showFailures=false;
+  moveTaskState.stopBusy=false;
+ }
+ moveTaskState.task=mv;
+ if(mv.status!=="running"){
+  moveTaskState.stopBusy=false;
+  if(mv.status==="partial"&&prevSt==="running"){
+   moveTaskState.showFailures=true;
+  }
+ }
+ renderMoveProgressUI();
+ if(prevSt==="running"&&mv.status!=="running"){
+  refreshProjects();
+  if(archiveModal&&archiveModal.open)refreshArchiveAll();
+  if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+ }
+}
+
+async function fetchMoveTaskStatus(){
+ try{
+  const res=await api("/_gate/jobs/move/status");
+  if(res&&res.task&&res.task.status==="running"){
+   onMoveTaskUpdate(res.task);
+  }
+ }catch(_){}
+}
+
 if($("proj-move-submit")){
  $("proj-move-submit").onclick=async()=>{
   const ids=pruneHiddenArchiveSelection();
@@ -3175,14 +3379,25 @@ if($("proj-move-submit")){
   if(errBox){errBox.style.display="none";errBox.textContent="";}
   btn.disabled=true;
   try{
-   const res=await api("/_gate/jobs/move",{method:"POST",body:JSON.stringify({job_ids:ids,target_project_id:targetId})});
+   const res=await api("/_gate/jobs/move",{
+    method:"POST",
+    body:JSON.stringify({job_ids:ids,target_project_id:targetId,background:true})
+   });
    archiveState.selected.clear();
    archiveState.selectMode=false;
+   moveTaskState.dismissedTaskId="";
    projMoveModal?.close();
-   await Promise.all([refreshProjects(),refreshArchiveAll()]);
-   if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
-   const tgt=findProjectById(targetId);
-   showToast(lang==="zh"?`已移动 ${res.moved||ids.length} 项至「${projectDisplayName(tgt)}」`:`Moved ${res.moved||ids.length} item(s)`);
+   renderArchiveGrid();
+   if(res&&res.task){
+    onMoveTaskUpdate(res.task);
+    if(res.task.status!=="running"){
+     await Promise.all([refreshProjects(),refreshArchiveAll()]);
+     if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+    }
+   }else{
+    await Promise.all([refreshProjects(),refreshArchiveAll()]);
+    if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+   }
   }catch(err){
    if(errBox){errBox.textContent=err.message;errBox.style.display="block";}
   }finally{
@@ -3271,6 +3486,7 @@ function updateArchiveLanguageUI(){
  if(lightboxModal&&lightboxModal.open&&archiveState.lbJob){
   renderLightbox();
  }
+ renderMoveProgressUI();
 }
 
 function updateQueueBadge(){
@@ -3476,11 +3692,11 @@ function renderArchiveGrid(){
    }
    if($("arch-gate-desc")){
     $("arch-gate-desc").textContent=curProj.mode==="vault"
-     ?(zh?"输入离线密钥解锁查看":"Enter vault key to unlock")
+     ?(zh?"输入加密密钥解锁查看":"Enter encryption key to unlock")
      :(zh?"输入访问密码解锁查看":"Enter passcode to unlock");
    }
    if($("arch-gate-pwd")){
-    $("arch-gate-pwd").placeholder=curProj.mode==="vault"?(zh?"输入离线密钥…":"Enter vault key…"):(zh?"输入访问密码…":"Enter passcode…");
+    $("arch-gate-pwd").placeholder=curProj.mode==="vault"?(zh?"输入加密密钥…":"Enter encryption key…"):(zh?"输入访问密码…":"Enter passcode…");
    }
    if($("arch-gate-submit"))$("arch-gate-submit").textContent=zh?"解锁":"Unlock";
   }
@@ -3787,6 +4003,7 @@ function openArchiveModal(){
  if(!archiveModal.open)archiveModal.showModal();
  updateArchiveLanguageUI();
  renderArchiveProjectListUI();
+ renderMoveProgressUI();
  refreshArchiveAll();
 }
 
@@ -4139,7 +4356,7 @@ if(lightboxModal){
  });
 }
 if(archiveModal){
- archiveModal.addEventListener("close",()=>{archiveModal.returnValue="";archiveState.selectMode=false;archiveState.selected.clear();});
+ archiveModal.addEventListener("close",()=>{archiveModal.returnValue="";archiveState.selectMode=false;archiveState.selected.clear();renderMoveProgressUI();});
 }
 if($("archive-btn"))$("archive-btn").onclick=(e)=>{e.stopPropagation();openArchiveModal();};
 if($("arch-close-btn"))$("arch-close-btn").onclick=()=>archiveModal.close();
@@ -4307,6 +4524,7 @@ renderCustomSelect();
 render();
 loadProfiles();
 refreshProjects();
+fetchMoveTaskStatus();
 connect();
 checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);

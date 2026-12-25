@@ -24,17 +24,20 @@ from .db import GateDB
 from .proxy import Proxy, service_headers
 from .session import Session
 from .state import Event, State
-from .storage import ArchiveStore, LocalArchiveStore, atomic_write_bytes, save_thumbnail
+from .storage import ArchiveStore, LocalArchiveStore, _safe_segment, atomic_write_bytes, save_thumbnail
 from .vault import (
     DEFAULT_PROJECT_ID,
     ProjectVaultManager,
+    VaultCorruptError,
     VaultLockedError,
+    ciphertext_size_for_plaintext_size,
     decrypt_bytes,
     decrypt_text_field,
     encrypt_async_stream,
     encrypt_bytes,
     encrypt_text_field,
     is_encrypted_text,
+    open_decrypted_output_stream,
 )
 
 log = logging.getLogger("gate.queue")
@@ -667,6 +670,12 @@ class JobManager:
         self._db_dirty: bool = False
         self._stopped: bool = False
         self._last_state: State = session.machine.state
+        self._move_state: dict[str, Any] | None = None
+        self._move_runner_task: asyncio.Task[None] | None = None
+        self._sync_move_busy: bool = False
+        self._move_active_job_ids: set[str] = set()
+        self._move_active_project_ids: set[str] = set()
+        self._active_move_inflight_tokens: set[str] = set()
         # Only run eager prompt repair if SQLite is already initialized on disk; when defer_init=True
         # (cold DB restore from remote archive), `on_startup` restores gate.db first and then repairs.
         if getattr(self.db, "_initialized", False):
@@ -712,7 +721,9 @@ class JobManager:
             self._wake_event.set()
 
         if ev.state in (State.SLEEPING, State.STOPPING, State.FAILED):
-            keep = {self._active_job_id} if self._active_job_id else set()
+            keep = set(self._active_move_inflight_tokens)
+            if self._active_job_id:
+                keep.add(self._active_job_id)
             self.vault.release_non_executing_jobs(keep_job_ids=keep)
 
     def _backend_headers(self) -> dict[str, str]:
@@ -1716,6 +1727,8 @@ class JobManager:
         disable_enhancer: bool = False,
         dek: bytes | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
+        if job_id in self._move_active_job_ids:
+            raise RuntimeError("该作品正在执行批量移动，请等待完成或停止后再重试")
         job = self.db.get_job(job_id, include_prompt=True)
         if not job:
             return None, "not_found"
@@ -1837,6 +1850,8 @@ class JobManager:
         return base_info
 
     async def delete_job(self, job_id: str, delete_files: bool = False) -> bool:
+        if job_id in self._move_active_job_ids:
+            raise RuntimeError("该作品正在执行批量移动，请等待完成或停止后再删除")
         existing = self.db.get_job(job_id, include_prompt=False)
         res = self.db.delete_job(job_id, delete_unshared_outputs=delete_files)
         if not res:
@@ -1890,287 +1905,410 @@ class JobManager:
                 pass
         self.mark_db_dirty()
 
-    async def move_jobs_to_project(
+    def is_project_busy_moving(self, project_id: str) -> bool:
+        is_running = self._sync_move_busy or bool(
+            self._move_state and self._move_state.get("status") == "running"
+        )
+        return bool(is_running and project_id in self._move_active_project_ids)
+
+    def get_move_task_for_session(
+        self, session_key: str, allowed_project_ids: set[str] | None = None
+    ) -> dict[str, Any] | None:
+        st = self._move_state
+        if not st:
+            return None
+        owner_skey = str(st.get("_owner_session_key") or "")
+        involved = set(st.get("_involved_project_ids") or set())
+        is_authorized = bool(session_key and session_key == owner_skey) or (
+            allowed_project_ids is not None and bool(involved) and involved.issubset(allowed_project_ids)
+        )
+        if not is_authorized:
+            return None
+        return {k: v for k, v in st.items() if not k.startswith("_")}
+
+    def cancel_batch_move(
+        self, session_key: str, allowed_project_ids: set[str] | None = None
+    ) -> dict[str, Any] | None:
+        view = self.get_move_task_for_session(session_key, allowed_project_ids=allowed_project_ids)
+        if view is None or self._move_state is None:
+            return None
+        if self._move_state.get("status") == "running":
+            self._move_state["cancel_requested"] = True
+            self._publish_move_progress(force=True)
+        return self.get_move_task_for_session(session_key, allowed_project_ids=allowed_project_ids)
+
+    def _publish_move_progress(self, *, force: bool = False) -> None:
+        st = self._move_state
+        if not st:
+            return
+        now = time.monotonic()
+        last_pub = float(st.get("_last_pub_mono") or 0.0)
+        if not force and (now - last_pub) < 0.08:
+            return
+        st["_last_pub_mono"] = now
+        self.session.bus.publish("move", copy.deepcopy(st))
+
+    async def _migrate_or_build_thumbnail(
         self,
-        job_ids: list[str],
-        target_project_id: str,
         *,
-        session_key: str,
-    ) -> dict[str, Any]:
-        """Move completed/terminal jobs to another unlocked project, re-encrypting/decrypting files atomically."""
-        dest_proj = self.db.get_project(target_project_id, include_secrets=False)
-        if not dest_proj:
-            raise KeyError(target_project_id)
-        if not self.vault.is_unlocked(session_key, dest_proj, touch=True):
+        old_asset: dict[str, Any],
+        src_dek: bytes | bytearray | None,
+        dest_bucket: str,
+        dest_stem: str,
+        out_idx: int,
+        dest_is_vault: bool,
+        dest_dek: bytes | bytearray | None,
+        fallback_plain_bytes: bytes | None = None,
+        orig_mime: str = "",
+    ) -> str:
+        """Directly decrypt/encrypt existing thumbnail bytes on disk without re-decoding full images/videos."""
+        if dest_is_vault and not dest_dek:
             raise VaultLockedError("目标项目已锁定")
-        dest_pid = str(dest_proj["id"])
-        dest_is_vault = dest_proj.get("mode") == "vault"
-        dest_dek = self.vault.get_read_dek(session_key, dest_proj, touch=True) if dest_is_vault else None
+        thumbs_root = self.thumbs_dir.resolve()
+        old_trel = str(old_asset.get("thumb_relpath") or "").strip()
+        if old_trel:
+            old_tp = (thumbs_root / old_trel).resolve()
+            if old_tp.is_relative_to(thumbs_root) and old_tp.is_file():
+                raw_t = await asyncio.to_thread(old_tp.read_bytes)
+                if old_trel.endswith(".enc"):
+                    if not src_dek:
+                        raise VaultLockedError("源项目已锁定")
+                    plain_t = await asyncio.to_thread(decrypt_bytes, src_dek, raw_t)
+                    orig_ext = Path(old_trel[:-4]).suffix.lower() or ".webp"
+                else:
+                    plain_t = raw_t
+                    orig_ext = Path(old_trel).suffix.lower() or ".webp"
+
+                safe_bucket = _safe_segment(dest_bucket, "default")
+                safe_stem = _safe_segment(dest_stem, "item")
+                out_ext = f"{orig_ext}.enc" if dest_is_vault else orig_ext
+                rel = f"{safe_bucket}/{safe_stem}_{out_idx}{out_ext}"
+                dest_tp = self.thumbs_dir / rel
+                if dest_is_vault:
+                    assert dest_dek is not None
+                    out_t = await asyncio.to_thread(encrypt_bytes, dest_dek, plain_t)
+                else:
+                    out_t = plain_t
+                await asyncio.to_thread(atomic_write_bytes, dest_tp, out_t)
+                return rel
+
+        # Fallback only if historical record genuinely lacks a thumbnail file on disk
+        raw_for_thumb = fallback_plain_bytes
+        if raw_for_thumb is None and orig_mime.lower().startswith("image/"):
+            if int(old_asset.get("size_bytes") or 0) <= 32 * 1024 * 1024:
+                raw_for_thumb = await self.read_asset_bytes(old_asset, dek=src_dek)  # type: ignore[arg-type]
+        if not raw_for_thumb:
+            return ""
+        enc_fn = (lambda b: encrypt_bytes(dest_dek, b)) if dest_is_vault else None  # type: ignore[arg-type]
+        return await asyncio.to_thread(
+            save_thumbnail,
+            self.thumbs_dir,
+            dest_bucket,
+            dest_stem,
+            out_idx,
+            raw_for_thumb,
+            orig_mime,
+            encrypt_fn=enc_fn,
+        )
+
+    async def _stream_migrate_output_blob(
+        self,
+        *,
+        out_asset: dict[str, Any],
+        src_dek: bytes | bytearray | None,
+        dest_bucket: str,
+        yyyy_mm: str,
+        job_id: str,
+        clean_fn: str,
+        orig_mime: str,
+        dest_is_vault: bool,
+        dest_dek: bytes | bytearray | None,
+    ) -> tuple[Any, int, str]:
+        """Stream an output blob across any of the 4 project encryption transitions with <=2 MiB RAM."""
+        if dest_is_vault and not dest_dek:
+            raise VaultLockedError("目标项目已锁定")
+        src_is_enc = bool(out_asset.get("encrypted"))
+        known_plain_size = int(out_asset.get("size_bytes") or 0)
+        skey = str(out_asset.get("storage_key") or "")
+        rid = str(out_asset.get("remote_id") or "")
+
+        if src_is_enc:
+            if not src_dek:
+                raise VaultLockedError("源项目已锁定")
+            _, _, plain_stream = await open_decrypted_output_stream(
+                src_dek,  # type: ignore[arg-type]
+                self.store,
+                skey,
+                rid,
+                plain_total_size=known_plain_size,
+                mime=orig_mime,
+            )
+        else:
+            _, _, plain_stream = await self.store.open_output_stream(skey, rid)
+
+        async def _safe_close(stream_obj: Any) -> None:
+            aclose = getattr(stream_obj, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
+
+        if dest_is_vault:
+            assert dest_dek is not None
+            stored_fn = f"{clean_fn}.ckitenc"
+            enc_stream, stats = encrypt_async_stream(dest_dek, plain_stream)
+            exp_csize = ciphertext_size_for_plaintext_size(known_plain_size) if known_plain_size > 0 else None
+            try:
+                new_blob = await self.store.put_output_stream(
+                    dest_bucket, yyyy_mm, job_id, stored_fn, enc_stream, exp_csize, "application/octet-stream"
+                )
+            finally:
+                await _safe_close(enc_stream)
+                await _safe_close(plain_stream)
+            return new_blob, int(stats["plain_size"]), str(stats["plain_sha256"])
+
+        stream_stats: dict[str, Any] = {"size": 0, "sha256": ""}
+
+        async def _plain_passthrough() -> AsyncIterator[bytes]:
+            hasher = hashlib.sha256()
+            try:
+                async for ch in plain_stream:
+                    if not ch:
+                        continue
+                    hasher.update(ch)
+                    stream_stats["size"] += len(ch)
+                    yield ch
+                    await asyncio.sleep(0)
+                stream_stats["sha256"] = hasher.hexdigest()
+            finally:
+                await _safe_close(plain_stream)
+
+        pt_iter = _plain_passthrough()
+        try:
+            new_blob = await self.store.put_output_stream(
+                dest_bucket,
+                yyyy_mm,
+                job_id,
+                clean_fn,
+                pt_iter,
+                known_plain_size if known_plain_size > 0 else None,
+                orig_mime,
+            )
+        finally:
+            await _safe_close(pt_iter)
+            await _safe_close(plain_stream)
+        return new_blob, int(stream_stats["size"]), str(stream_stats["sha256"])
+
+    async def _move_single_job_atomic(
+        self,
+        job: dict[str, Any],
+        *,
+        src_pid: str,
+        src_dek: bytes | bytearray | None,
+        dest_pid: str,
+        dest_is_vault: bool,
+        dest_dek: bytes | bytearray | None,
+        dek_lookup: dict[str, bytearray],
+    ) -> bool:
+        """Atomically migrate a single terminal job (inputs, outputs, thumbs, manifest, DB) and clean its old files."""
+        jid = job["id"]
+        if src_pid == dest_pid:
+            return False
+        if job["status"] in ("queued", "running", "archiving"):
+            raise RuntimeError("正在排队或生成的任务暂不可移动")
         if dest_is_vault and not dest_dek:
             raise VaultLockedError("目标项目已锁定")
 
-        clean_ids = list(dict.fromkeys(str(jid).strip() for jid in (job_ids or []) if str(jid).strip()))
-        if not clean_ids:
-            raise ValueError("请选择要移动的作品")
+        cpid = str(job.get("client_prompt_id") or "")
+        dec_view = self.decrypt_job_for_view(job, src_dek)  # type: ignore[arg-type]
+        plain_prompt_dict = dec_view.get("prompt") or {}
+        plain_extra_dict = dec_view.get("extra_data") or {}
+        plain_pt = str(dec_view.get("prompt_text") or "")
+        plain_enh = str(dec_view.get("enhanced_prompt") or "")
 
-        # Phase 1: Full pre-flight validation before mutating any state or file
-        jobs_to_move: list[tuple[dict[str, Any], dict[str, Any], bytes | None]] = []
-        for jid in clean_ids:
-            job = self.db.get_job(jid, include_prompt=True)
-            if not job:
-                raise KeyError(jid)
-            src_pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
-            if src_pid == dest_pid:
-                continue
-            src_proj = self.db.get_project(src_pid, include_secrets=False)
-            if src_proj and not self.vault.is_unlocked(session_key, src_proj, touch=True):
-                raise VaultLockedError("源项目已锁定")
-            if job["status"] in ("queued", "running", "archiving"):
-                raise RuntimeError("正在排队或生成的任务暂不可移动")
-            src_dek = (
-                self.vault.get_read_dek(session_key, src_proj, touch=False)
-                if (src_proj and src_proj.get("mode") == "vault")
-                else None
+        if dest_is_vault:
+            assert dest_dek is not None
+            new_pjson: str | dict = encrypt_text_field(
+                dest_dek, json.dumps(plain_prompt_dict, ensure_ascii=False), aad=cpid  # type: ignore[arg-type]
             )
-            if src_proj and src_proj.get("mode") == "vault" and not src_dek:
-                raise VaultLockedError("源项目已锁定")
-            jobs_to_move.append((job, src_proj or {"id": src_pid, "mode": "open"}, src_dek))
+            new_extra: str | dict = encrypt_text_field(
+                dest_dek, json.dumps(plain_extra_dict, ensure_ascii=False), aad=cpid  # type: ignore[arg-type]
+            )
+            new_pt = encrypt_text_field(dest_dek, plain_pt, aad=cpid) if plain_pt else ""  # type: ignore[arg-type]
+            new_enh = encrypt_text_field(dest_dek, plain_enh, aad=cpid) if plain_enh else ""  # type: ignore[arg-type]
+        else:
+            new_pjson = plain_prompt_dict
+            new_extra = plain_extra_dict
+            new_pt = plain_pt
+            new_enh = plain_enh
 
-        if not jobs_to_move:
-            return {"moved": 0, "target_project_id": dest_pid}
+        job_ts = float(job.get("started_at") or job.get("created_at") or self.session.clock())
+        yyyy_mm = datetime.fromtimestamp(job_ts, tz=timezone.utc).strftime("%Y-%m")
+        bucket = self._storage_bucket(dest_pid, job["profile_id"])
 
-        # Phase 2: Pre-write converted input & output blobs/thumbnails + manifests; rollback new blobs on any error
-        created_blobs: list[tuple[str, str, str]] = []  # (storage_key, remote_id, thumb_rel)
-        old_files_to_delete: list[dict[str, Any]] = []
+        created_blobs: list[tuple[str, str, str]] = []
         old_manifests_to_delete: list[str] = []
-        moving_job_id_set = {j["id"] for j, _, _ in jobs_to_move}
-        converted_unshared_cache: dict[str, dict[str, Any]] = {}
+        asset_updates: list[dict[str, Any]] = []
+        new_manifest_outputs: list[dict[str, Any]] = []
 
         try:
-            job_migrations: list[dict[str, Any]] = []
-            for job, src_proj, src_dek in jobs_to_move:
-                jid = job["id"]
-                src_pid = str(src_proj.get("id") or DEFAULT_PROJECT_ID)
-                cpid = str(job.get("client_prompt_id") or "")
-                dec_view = self.decrypt_job_for_view(job, src_dek)
-                plain_prompt_dict = dec_view.get("prompt") or {}
-                plain_extra_dict = dec_view.get("extra_data") or {}
-                plain_pt = str(dec_view.get("prompt_text") or "")
-                plain_enh = str(dec_view.get("enhanced_prompt") or "")
+            # 1. Migrate input assets symmetrically (deduplicating multi-slot references to the same asset_id)
+            seen_input_ids: set[str] = set()
+            for inp_asset in job.get("inputs") or []:
+                inp_aid = str(inp_asset.get("id") or "")
+                if not inp_aid or inp_aid in seen_input_ids:
+                    continue
+                seen_input_ids.add(inp_aid)
+                inp_pid = str(inp_asset.get("project_id") or DEFAULT_PROJECT_ID)
+                if inp_pid == dest_pid and bool(inp_asset.get("encrypted")) == dest_is_vault:
+                    continue
+                outside_refs = self.db.count_asset_references(
+                    inp_aid, exclude_job_ids={jid}
+                )
+                shared_outside = outside_refs > 0 or inp_pid != src_pid
 
-                if dest_is_vault and dest_dek:
-                    new_pjson: str | dict = encrypt_text_field(
-                        dest_dek, json.dumps(plain_prompt_dict, ensure_ascii=False), aad=cpid
+                inp_dek: bytes | bytearray | None = None
+                if inp_asset.get("encrypted"):
+                    inp_dek = dek_lookup.get(inp_pid) or (src_dek if inp_pid == src_pid else None)
+                    if not inp_dek:
+                        raise VaultLockedError("参考图所属加密项目已锁定")
+                raw_inp = await self.read_asset_bytes(inp_asset, dek=inp_dek)  # type: ignore[arg-type]
+                if raw_inp is None:
+                    raise FileNotFoundError(f"参考图原文件缺失: {inp_asset.get('filename')}")
+
+                clean_inp_fn = Path(str(inp_asset.get("filename") or "input.png")).name or "input.png"
+                inp_mime = str(inp_asset.get("mime") or _guess_mime(clean_inp_fn))
+                inp_sha = hashlib.sha256(raw_inp).hexdigest()
+
+                if dest_is_vault:
+                    assert dest_dek is not None
+                    cipher_inp = await asyncio.to_thread(encrypt_bytes, dest_dek, raw_inp)  # type: ignore[arg-type]
+                    cipher_sha = hashlib.sha256(cipher_inp).hexdigest()
+                    new_inp_blob = await self.store.put_input(
+                        cipher_sha, ".enc", cipher_inp, "application/octet-stream"
                     )
-                    new_extra: str | dict = encrypt_text_field(
-                        dest_dek, json.dumps(plain_extra_dict, ensure_ascii=False), aad=cpid
-                    )
-                    new_pt = encrypt_text_field(dest_dek, plain_pt, aad=cpid) if plain_pt else ""
-                    new_enh = encrypt_text_field(dest_dek, plain_enh, aad=cpid) if plain_enh else ""
+                    t_bucket = f"_inputs_{dest_pid}"
                 else:
-                    new_pjson = plain_prompt_dict
-                    new_extra = plain_extra_dict
-                    new_pt = plain_pt
-                    new_enh = plain_enh
+                    ext = Path(clean_inp_fn).suffix.lower() or _ext_from_mime(inp_mime)
+                    new_inp_blob = await self.store.put_input(inp_sha, ext, raw_inp, inp_mime)
+                    t_bucket = "_inputs" if dest_pid == DEFAULT_PROJECT_ID else f"_inputs_{dest_pid}"
 
-                job_ts = float(job.get("started_at") or job.get("created_at") or self.session.clock())
-                yyyy_mm = datetime.fromtimestamp(job_ts, tz=timezone.utc).strftime("%Y-%m")
-                bucket = self._storage_bucket(dest_pid, job["profile_id"])
+                new_inp_thumb = await self._migrate_or_build_thumbnail(
+                    old_asset=inp_asset,
+                    src_dek=inp_dek,
+                    dest_bucket=t_bucket,
+                    dest_stem=inp_sha[:16],
+                    out_idx=0,
+                    dest_is_vault=dest_is_vault,
+                    dest_dek=dest_dek,
+                    fallback_plain_bytes=raw_inp,
+                    orig_mime=inp_mime,
+                )
 
-                asset_updates: list[dict[str, Any]] = []
-                new_manifest_outputs: list[dict[str, Any]] = []
-
-                # Migrate input assets symmetrically with output assets
-                for inp_asset in job.get("inputs") or []:
-                    inp_pid = str(inp_asset.get("project_id") or DEFAULT_PROJECT_ID)
-                    if inp_pid == dest_pid and bool(inp_asset.get("encrypted")) == dest_is_vault:
-                        continue
-                    outside_refs = self.db.count_asset_references(
-                        inp_asset["id"], exclude_job_ids=moving_job_id_set
-                    )
-                    shared_outside = outside_refs > 0 or inp_pid != src_pid
-                    if not shared_outside and inp_asset["id"] in converted_unshared_cache:
-                        asset_updates.append(converted_unshared_cache[inp_asset["id"]])
-                        continue
-
-                    inp_dek: bytes | None = None
-                    if inp_asset.get("encrypted"):
-                        inp_proj = self.db.get_project(inp_pid, include_secrets=False)
-                        inp_dek = self.vault.get_read_dek(session_key, inp_proj, touch=False)
-                        if not inp_dek:
-                            raise VaultLockedError("参考图所属加密项目已锁定")
-                    raw_inp = await self.read_asset_bytes(inp_asset, dek=inp_dek)
-                    if raw_inp is None:
-                        raise FileNotFoundError(f"参考图原文件缺失: {inp_asset.get('filename')}")
-
-                    clean_inp_fn = Path(str(inp_asset.get("filename") or "input.png")).name or "input.png"
-                    inp_mime = str(inp_asset.get("mime") or _guess_mime(clean_inp_fn))
-                    inp_sha = hashlib.sha256(raw_inp).hexdigest()
-
-                    if dest_is_vault and dest_dek:
-                        cipher_inp = await asyncio.to_thread(encrypt_bytes, dest_dek, raw_inp)
-                        cipher_sha = hashlib.sha256(cipher_inp).hexdigest()
-                        new_inp_blob = await self.store.put_input(
-                            cipher_sha, ".enc", cipher_inp, "application/octet-stream"
-                        )
-                        new_inp_thumb = await asyncio.to_thread(
-                            save_thumbnail,
-                            self.thumbs_dir,
-                            f"_inputs_{dest_pid}",
-                            inp_sha[:16],
-                            0,
-                            raw_inp,
-                            inp_mime,
-                            encrypt_fn=lambda b: encrypt_bytes(dest_dek, b),
-                        )
-                    else:
-                        ext = Path(clean_inp_fn).suffix.lower() or _ext_from_mime(inp_mime)
-                        new_inp_blob = await self.store.put_input(inp_sha, ext, raw_inp, inp_mime)
-                        t_bucket = "_inputs" if dest_pid == DEFAULT_PROJECT_ID else f"_inputs_{dest_pid}"
-                        new_inp_thumb = await asyncio.to_thread(
-                            save_thumbnail, self.thumbs_dir, t_bucket, inp_sha[:16], 0, raw_inp, inp_mime
-                        )
-
-                    rb_inp_skey = "" if self.db.has_asset_storage_key(new_inp_blob.storage_key) else new_inp_blob.storage_key
-                    rb_inp_trel = "" if self.db.has_asset_thumb_relpath(new_inp_thumb) else new_inp_thumb
-                    if rb_inp_skey or rb_inp_trel:
-                        created_blobs.append((rb_inp_skey, new_inp_blob.remote_id, rb_inp_trel))
-                    inp_upd = {
-                        "kind": "input",
-                        "old_asset": inp_asset,
-                        "shared_outside": shared_outside,
-                        "new_blob": new_inp_blob,
-                        "new_thumb": new_inp_thumb,
-                        "orig_fn": clean_inp_fn,
-                        "orig_mime": inp_mime,
-                        "plain_size": len(raw_inp),
-                        "plain_sha": inp_sha,
-                    }
-                    if not shared_outside:
-                        converted_unshared_cache[inp_asset["id"]] = inp_upd
-                    asset_updates.append(inp_upd)
-
-                # Migrate output assets
-                for out_idx, out_asset in enumerate(job.get("outputs") or []):
-                    outside_refs = self.db.count_asset_references(
-                        out_asset["id"], exclude_job_ids=moving_job_id_set
-                    )
-                    shared_outside = outside_refs > 0
-                    if not shared_outside and out_asset["id"] in converted_unshared_cache:
-                        cached_upd = converted_unshared_cache[out_asset["id"]]
-                        asset_updates.append(cached_upd)
-                        nb_c = cached_upd["new_blob"]
-                        new_manifest_outputs.append({
-                            "id": out_asset["id"],
-                            "filename": cached_upd["orig_fn"],
-                            "mime": cached_upd["orig_mime"],
-                            "size_bytes": cached_upd["plain_size"],
-                            "sha256": cached_upd["plain_sha"],
-                            "storage_key": nb_c.storage_key,
-                            "remote_id": nb_c.remote_id,
-                        })
-                        continue
-
-                    raw_plain = await self.read_asset_bytes(out_asset, dek=src_dek)
-                    if raw_plain is None:
-                        raise FileNotFoundError(f"作品原文件缺失: {out_asset.get('filename')}")
-
-                    orig_fn = str(out_asset.get("filename") or f"out_{out_idx}.bin")
-                    clean_fn = orig_fn[:-8] if orig_fn.endswith(".ckitenc") else orig_fn
-                    orig_mime = str(out_asset.get("mime") or _guess_mime(clean_fn))
-                    plain_sha = hashlib.sha256(raw_plain).hexdigest()
-
-                    if dest_is_vault and dest_dek:
-                        stored_fn = f"{clean_fn}.ckitenc"
-                        cipher_blob = await asyncio.to_thread(encrypt_bytes, dest_dek, raw_plain)
-
-                        async def _c_iter(b: bytes = cipher_blob) -> AsyncIterator[bytes]:
-                            yield b
-
-                        new_blob = await self.store.put_output_stream(
-                            bucket, yyyy_mm, jid, stored_fn, _c_iter(), len(cipher_blob), "application/octet-stream"
-                        )
-                        new_thumb = await asyncio.to_thread(
-                            save_thumbnail,
-                            self.thumbs_dir,
-                            bucket,
-                            jid,
-                            out_idx,
-                            raw_plain,
-                            orig_mime,
-                            encrypt_fn=lambda b: encrypt_bytes(dest_dek, b),
-                        )
-                    else:
-                        async def _p_iter(b: bytes = raw_plain) -> AsyncIterator[bytes]:
-                            yield b
-
-                        new_blob = await self.store.put_output_stream(
-                            bucket, yyyy_mm, jid, clean_fn, _p_iter(), len(raw_plain), orig_mime
-                        )
-                        new_thumb = await asyncio.to_thread(
-                            save_thumbnail, self.thumbs_dir, bucket, jid, out_idx, raw_plain, orig_mime
-                        )
-
-                    rb_out_skey = "" if self.db.has_asset_storage_key(new_blob.storage_key) else new_blob.storage_key
-                    rb_out_trel = "" if self.db.has_asset_thumb_relpath(new_thumb) else new_thumb
-                    if rb_out_skey or rb_out_trel:
-                        created_blobs.append((rb_out_skey, new_blob.remote_id, rb_out_trel))
-                    out_upd = {
-                        "kind": "output",
-                        "old_asset": out_asset,
-                        "shared_outside": shared_outside,
-                        "new_blob": new_blob,
-                        "new_thumb": new_thumb,
-                        "orig_fn": clean_fn,
-                        "orig_mime": orig_mime,
-                        "plain_size": len(raw_plain),
-                        "plain_sha": plain_sha,
-                    }
-                    if not shared_outside:
-                        converted_unshared_cache[out_asset["id"]] = out_upd
-                    asset_updates.append(out_upd)
-                    new_manifest_outputs.append({
-                        "id": out_asset["id"],
-                        "filename": clean_fn,
-                        "mime": orig_mime,
-                        "size_bytes": len(raw_plain),
-                        "sha256": plain_sha,
-                        "storage_key": new_blob.storage_key,
-                        "remote_id": new_blob.remote_id,
-                    })
-
-                if job.get("outputs") or job.get("status") == "completed":
-                    new_manifest = self._build_manifest_dict(
-                        dec_view,
-                        project_id=dest_pid,
-                        is_vault=dest_is_vault,
-                        dek=dest_dek,
-                        outputs_meta=new_manifest_outputs,
-                    )
-                    new_mkey = await self.store.put_job_manifest(bucket, yyyy_mm, jid, new_manifest)
-                    old_mkey = self._job_manifest_key(src_pid, job["profile_id"], job_ts, jid)
-                    if new_mkey != old_mkey:
-                        created_blobs.append((new_mkey, "", ""))
-                        old_manifests_to_delete.append(old_mkey)
-
-                job_migrations.append({
-                    "job": job,
-                    "new_pjson": new_pjson,
-                    "new_extra": new_extra,
-                    "new_pt": new_pt,
-                    "new_enh": new_enh,
-                    "asset_updates": asset_updates,
+                rb_inp_skey = "" if self.db.has_asset_storage_key(new_inp_blob.storage_key) else new_inp_blob.storage_key
+                rb_inp_trel = "" if self.db.has_asset_thumb_relpath(new_inp_thumb) else new_inp_thumb
+                if rb_inp_skey or rb_inp_trel:
+                    created_blobs.append((rb_inp_skey, new_inp_blob.remote_id, rb_inp_trel))
+                asset_updates.append({
+                    "kind": "input",
+                    "old_asset": inp_asset,
+                    "shared_outside": shared_outside,
+                    "new_blob": new_inp_blob,
+                    "new_thumb": new_inp_thumb,
+                    "orig_fn": clean_inp_fn,
+                    "orig_mime": inp_mime,
+                    "plain_size": len(raw_inp),
+                    "plain_sha": inp_sha,
                 })
 
-            # Phase 3: Commit all asset + job metadata updates in a single atomic SQLite transaction
+            # 2. Stream-migrate output assets + reuse existing thumbnails directly
+            for out_idx, out_asset in enumerate(job.get("outputs") or []):
+                outside_refs = self.db.count_asset_references(
+                    out_asset["id"], exclude_job_ids={jid}
+                )
+                shared_outside = outside_refs > 0
+
+                orig_fn = str(out_asset.get("filename") or f"out_{out_idx}.bin")
+                clean_fn = orig_fn[:-8] if orig_fn.endswith(".ckitenc") else orig_fn
+                orig_mime = str(out_asset.get("mime") or _guess_mime(clean_fn))
+
+                new_blob, plain_size, plain_sha = await self._stream_migrate_output_blob(
+                    out_asset=out_asset,
+                    src_dek=src_dek,
+                    dest_bucket=bucket,
+                    yyyy_mm=yyyy_mm,
+                    job_id=jid,
+                    clean_fn=clean_fn,
+                    orig_mime=orig_mime,
+                    dest_is_vault=dest_is_vault,
+                    dest_dek=dest_dek,
+                )
+                new_thumb = await self._migrate_or_build_thumbnail(
+                    old_asset=out_asset,
+                    src_dek=src_dek,
+                    dest_bucket=bucket,
+                    dest_stem=jid,
+                    out_idx=out_idx,
+                    dest_is_vault=dest_is_vault,
+                    dest_dek=dest_dek,
+                    fallback_plain_bytes=None,
+                    orig_mime=orig_mime,
+                )
+
+                rb_out_skey = "" if self.db.has_asset_storage_key(new_blob.storage_key) else new_blob.storage_key
+                rb_out_trel = "" if self.db.has_asset_thumb_relpath(new_thumb) else new_thumb
+                if rb_out_skey or rb_out_trel:
+                    created_blobs.append((rb_out_skey, new_blob.remote_id, rb_out_trel))
+                asset_updates.append({
+                    "kind": "output",
+                    "old_asset": out_asset,
+                    "shared_outside": shared_outside,
+                    "new_blob": new_blob,
+                    "new_thumb": new_thumb,
+                    "orig_fn": clean_fn,
+                    "orig_mime": orig_mime,
+                    "plain_size": plain_size,
+                    "plain_sha": plain_sha,
+                })
+                new_manifest_outputs.append({
+                    "id": out_asset["id"],
+                    "filename": clean_fn,
+                    "mime": orig_mime,
+                    "size_bytes": plain_size,
+                    "sha256": plain_sha,
+                    "storage_key": new_blob.storage_key,
+                    "remote_id": new_blob.remote_id,
+                })
+
+            if job.get("outputs") or job.get("status") == "completed":
+                new_manifest = self._build_manifest_dict(
+                    dec_view,
+                    project_id=dest_pid,
+                    is_vault=dest_is_vault,
+                    dek=dest_dek,
+                    outputs_meta=new_manifest_outputs,
+                )
+                new_mkey = await self.store.put_job_manifest(bucket, yyyy_mm, jid, new_manifest)
+                old_mkey = self._job_manifest_key(src_pid, job["profile_id"], job_ts, jid)
+                if new_mkey != old_mkey:
+                    created_blobs.append((new_mkey, "", ""))
+                    old_manifests_to_delete.append(old_mkey)
+
+            single_mig = {
+                "job": job,
+                "new_pjson": new_pjson,
+                "new_extra": new_extra,
+                "new_pt": new_pt,
+                "new_enh": new_enh,
+                "asset_updates": asset_updates,
+            }
             old_files_to_delete = self.db.commit_jobs_move_transaction(
                 dest_pid=dest_pid,
                 dest_is_vault=dest_is_vault,
-                job_migrations=job_migrations,
+                job_migrations=[single_mig],
             )
-
         except Exception:
-            # Rollback newly created blobs/thumbnails so no orphaned ciphertext/plaintext remains
             for skey, rid, trel in created_blobs:
                 if skey:
                     try:
@@ -2184,7 +2322,6 @@ class JobManager:
                         pass
             raise
 
-        # Phase 4: Purge superseded old plaintext/ciphertext files & manifests
         for old_f in old_files_to_delete:
             if old_f.get("storage_key"):
                 try:
@@ -2201,20 +2338,388 @@ class JobManager:
                 await self.store.delete_blob(old_mkey)
             except Exception:
                 pass
+        return True
 
-        self.mark_db_dirty()
-        self.session.bus.publish("job", {"event": "moved", "project_id": dest_pid, "queue": self.active_queue_summary()})
-        return {"moved": len(jobs_to_move), "target_project_id": dest_pid}
+    def _preflight_move_plan(
+        self,
+        job_ids: list[str],
+        target_project_id: str,
+        *,
+        session_key: str,
+    ) -> tuple[dict[str, Any], list[tuple[dict[str, Any], str]], dict[str, bytearray], set[str]]:
+        if self._sync_move_busy or (self._move_state and self._move_state.get("status") == "running"):
+            raise RuntimeError("当前已有正在执行的批量移动任务，请等待完成或先停止")
+        dest_proj = self.db.get_project(target_project_id, include_secrets=False)
+        if not dest_proj:
+            raise KeyError(target_project_id)
+        if not self.vault.is_unlocked(session_key, dest_proj, touch=True):
+            raise VaultLockedError("目标项目已锁定")
+        dest_pid = str(dest_proj["id"])
+        dest_is_vault = dest_proj.get("mode") == "vault"
+
+        custody_deks: dict[str, bytearray] = {}
+        involved_pids: set[str] = {dest_pid}
+        try:
+            if dest_is_vault:
+                d_dek = self.vault.get_read_dek(session_key, dest_proj, touch=True)
+                if not d_dek:
+                    raise VaultLockedError("目标项目已锁定")
+                custody_deks[dest_pid] = bytearray(d_dek)
+
+            clean_ids = list(dict.fromkeys(str(jid).strip() for jid in (job_ids or []) if str(jid).strip()))
+            if not clean_ids:
+                raise ValueError("请选择要移动的作品")
+
+            proj_cache: dict[str, dict[str, Any] | None] = {dest_pid: dest_proj}
+            plan: list[tuple[dict[str, Any], str]] = []
+
+            def _ensure_proj_unlocked(pid_to_check: str, err_msg: str) -> None:
+                involved_pids.add(pid_to_check)
+                if pid_to_check not in proj_cache:
+                    proj_cache[pid_to_check] = self.db.get_project(pid_to_check, include_secrets=False)
+                p_obj = proj_cache[pid_to_check]
+                if p_obj and not self.vault.is_unlocked(session_key, p_obj, touch=True):
+                    raise VaultLockedError(err_msg)
+                if p_obj and p_obj.get("mode") == "vault" and pid_to_check not in custody_deks:
+                    raw_k = self.vault.get_read_dek(session_key, p_obj, touch=False)
+                    if not raw_k:
+                        raise VaultLockedError(err_msg)
+                    custody_deks[pid_to_check] = bytearray(raw_k)
+
+            for jid in clean_ids:
+                job = self.db.get_job(jid, include_prompt=True)
+                if not job:
+                    raise KeyError(jid)
+                src_pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
+                if src_pid == dest_pid:
+                    continue
+                if job["status"] in ("queued", "running", "archiving"):
+                    raise RuntimeError("正在排队或生成的任务暂不可移动")
+                _ensure_proj_unlocked(src_pid, "源项目已锁定")
+                for inp_a in job.get("inputs") or []:
+                    inp_pid = str(inp_a.get("project_id") or DEFAULT_PROJECT_ID)
+                    if inp_a.get("encrypted") or inp_pid != src_pid:
+                        _ensure_proj_unlocked(inp_pid, "参考图所属加密项目已锁定")
+                plan.append((job, src_pid))
+
+            return dest_proj, plan, custody_deks, involved_pids
+        except BaseException:
+            self._wipe_dek_map(custody_deks)
+            raise
+
+    @staticmethod
+    def _wipe_dek_map(custody_deks: dict[str, bytearray]) -> None:
+        for buf in custody_deks.values():
+            for i in range(len(buf)):
+                buf[i] = 0
+        custody_deks.clear()
+
+    @staticmethod
+    def _job_primary_filename(job: dict[str, Any]) -> str:
+        outs = job.get("outputs") or []
+        if outs:
+            fn = str(outs[0].get("filename") or "").strip()
+            if fn.endswith(".ckitenc"):
+                fn = fn[:-8]
+            if fn:
+                return fn
+        inps = job.get("inputs") or []
+        if inps:
+            fn = str(inps[0].get("filename") or "").strip()
+            if fn:
+                return fn
+        return str(job.get("id") or "")
+
+    @staticmethod
+    def _friendly_move_error(exc: Exception) -> str:
+        if isinstance(exc, FileNotFoundError):
+            return "原文件缺失"
+        if isinstance(exc, VaultCorruptError):
+            return "加密文件校验失败"
+        if isinstance(exc, VaultLockedError):
+            return str(exc) or "关联加密项目已锁定"
+        msg = str(exc).strip()
+        return msg[:120] if msg else exc.__class__.__name__
+
+    async def move_jobs_to_project(
+        self,
+        job_ids: list[str],
+        target_project_id: str,
+        *,
+        session_key: str,
+    ) -> dict[str, Any]:
+        """Synchronously move terminal jobs per-item using streaming I/O and direct thumbnail migration."""
+        dest_proj, plan, custody_deks, involved_pids = self._preflight_move_plan(
+            job_ids, target_project_id, session_key=session_key
+        )
+        dest_pid = str(dest_proj["id"])
+        dest_is_vault = dest_proj.get("mode") == "vault"
+        if not plan:
+            self._wipe_dek_map(custody_deks)
+            return {"moved": 0, "target_project_id": dest_pid}
+
+        dest_dek = custody_deks.get(dest_pid) if dest_is_vault else None
+        inflight_token = f"syncmove:{secrets.token_hex(6)}"
+        vault_pids = list(custody_deks.keys())
+        self._sync_move_busy = True
+        self._move_active_job_ids = {j["id"] for j, _ in plan}
+        self._move_active_project_ids = set(involved_pids)
+        for v_pid in vault_pids:
+            self.vault.register_inflight_job(v_pid, inflight_token)
+        if vault_pids:
+            self._active_move_inflight_tokens.add(inflight_token)
+
+        moved_cnt = 0
+        try:
+            for job, _src_pid in plan:
+                fresh = self.db.get_job(job["id"], include_prompt=True) or job
+                cur_src_pid = str(fresh.get("project_id") or DEFAULT_PROJECT_ID)
+                if cur_src_pid == dest_pid:
+                    self._move_active_job_ids.discard(job["id"])
+                    continue
+                ok = await self._move_single_job_atomic(
+                    fresh,
+                    src_pid=cur_src_pid,
+                    src_dek=custody_deks.get(cur_src_pid),
+                    dest_pid=dest_pid,
+                    dest_is_vault=dest_is_vault,
+                    dest_dek=dest_dek,
+                    dek_lookup=custody_deks,
+                )
+                self._move_active_job_ids.discard(job["id"])
+                if ok:
+                    moved_cnt += 1
+                await asyncio.sleep(0)
+        finally:
+            self._sync_move_busy = False
+            self._move_active_job_ids.clear()
+            self._move_active_project_ids.clear()
+            self._wipe_dek_map(custody_deks)
+            self._active_move_inflight_tokens.discard(inflight_token)
+            for v_pid in vault_pids:
+                self.vault.release_inflight_job(v_pid, inflight_token)
+            if moved_cnt > 0:
+                self.mark_db_dirty()
+                self.session.bus.publish(
+                    "job", {"event": "moved", "project_id": dest_pid, "queue": self.active_queue_summary()}
+                )
+        return {"moved": moved_cnt, "target_project_id": dest_pid}
+
+    async def start_batch_move(
+        self,
+        job_ids: list[str],
+        target_project_id: str,
+        *,
+        session_key: str,
+    ) -> dict[str, Any]:
+        """Validate unlocks upfront and launch a non-blocking background batch move with SSE progress."""
+        dest_proj, plan, custody_deks, involved_pids = self._preflight_move_plan(
+            job_ids, target_project_id, session_key=session_key
+        )
+        dest_pid = str(dest_proj["id"])
+        dest_name = str(dest_proj.get("name") or dest_pid)
+        dest_mode = str(dest_proj.get("mode") or "open")
+        task_id = f"mv_{secrets.token_hex(6)}"
+        now_ts = self.session.clock()
+
+        if not plan:
+            self._wipe_dek_map(custody_deks)
+            empty_done = {
+                "id": task_id,
+                "status": "completed",
+                "cancel_requested": False,
+                "target_project_id": dest_pid,
+                "target_project_name": dest_name,
+                "target_project_mode": dest_mode,
+                "total": 0,
+                "processed": 0,
+                "moved": 0,
+                "failed": 0,
+                "remaining": 0,
+                "percent": 100,
+                "current_job_id": "",
+                "current_filename": "",
+                "failures": [],
+                "started_at": now_ts,
+                "finished_at": now_ts,
+            }
+            return empty_done
+
+        first_fn = self._job_primary_filename(plan[0][0])
+        self._move_state = {
+            "id": task_id,
+            "status": "running",
+            "cancel_requested": False,
+            "target_project_id": dest_pid,
+            "target_project_name": dest_name,
+            "target_project_mode": dest_mode,
+            "total": len(plan),
+            "processed": 0,
+            "moved": 0,
+            "failed": 0,
+            "remaining": len(plan),
+            "percent": 0,
+            "current_job_id": str(plan[0][0]["id"]),
+            "current_filename": first_fn,
+            "failures": [],
+            "started_at": now_ts,
+            "finished_at": None,
+            "_owner_session_key": session_key,
+            "_involved_project_ids": set(involved_pids),
+            "_last_pub_mono": 0.0,
+        }
+        self._move_active_job_ids = {j["id"] for j, _ in plan}
+        self._move_active_project_ids = set(involved_pids)
+
+        inflight_token = f"move:{task_id}"
+        vault_pids = list(custody_deks.keys())
+        for v_pid in vault_pids:
+            self.vault.register_inflight_job(v_pid, inflight_token)
+        if vault_pids:
+            self._active_move_inflight_tokens.add(inflight_token)
+
+        self._publish_move_progress(force=True)
+        self._move_runner_task = asyncio.create_task(
+            self._run_batch_move_loop(
+                task_id=task_id,
+                dest_pid=dest_pid,
+                dest_is_vault=(dest_mode == "vault"),
+                plan=[j["id"] for j, _ in plan],
+                custody_deks=custody_deks,
+                vault_pids=vault_pids,
+                inflight_token=inflight_token,
+            )
+        )
+        view = self.get_move_task_for_session(session_key, allowed_project_ids=involved_pids)
+        assert view is not None
+        return view
+
+    async def _run_batch_move_loop(
+        self,
+        *,
+        task_id: str,
+        dest_pid: str,
+        dest_is_vault: bool,
+        plan: list[str],
+        custody_deks: dict[str, bytearray],
+        vault_pids: list[str],
+        inflight_token: str,
+    ) -> None:
+        st = self._move_state
+        dest_dek = custody_deks.get(dest_pid) if dest_is_vault else None
+        last_job_bus_mono = 0.0
+        try:
+            for jid in plan:
+                if self._stopped or (st and st.get("cancel_requested")):
+                    break
+                job = self.db.get_job(jid, include_prompt=True)
+                if not job:
+                    if st and st.get("id") == task_id:
+                        st["failed"] += 1
+                        st["processed"] = st["moved"] + st["failed"]
+                        st["remaining"] = max(0, st["total"] - st["processed"])
+                        st["percent"] = min(100, round((st["processed"] / max(1, st["total"])) * 100))
+                        if len(st["failures"]) < 200:
+                            st["failures"].append({"job_id": jid, "filename": jid, "reason": "作品记录不存在"})
+                        self._publish_move_progress()
+                    self._move_active_job_ids.discard(jid)
+                    continue
+
+                cur_fn = self._job_primary_filename(job)
+                if st and st.get("id") == task_id:
+                    st["current_job_id"] = jid
+                    st["current_filename"] = cur_fn
+                    self._publish_move_progress()
+
+                cur_src_pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
+                try:
+                    if cur_src_pid != dest_pid:
+                        await self._move_single_job_atomic(
+                            job,
+                            src_pid=cur_src_pid,
+                            src_dek=custody_deks.get(cur_src_pid),
+                            dest_pid=dest_pid,
+                            dest_is_vault=dest_is_vault,
+                            dest_dek=dest_dek,
+                            dek_lookup=custody_deks,
+                        )
+                    if st and st.get("id") == task_id:
+                        st["moved"] += 1
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("batch move item %s failed: %s", jid, exc)
+                    if st and st.get("id") == task_id:
+                        st["failed"] += 1
+                        if len(st["failures"]) < 200:
+                            st["failures"].append({
+                                "job_id": jid,
+                                "filename": cur_fn,
+                                "reason": self._friendly_move_error(exc),
+                            })
+
+                self._move_active_job_ids.discard(jid)
+                if st and st.get("id") == task_id:
+                    st["processed"] = st["moved"] + st["failed"]
+                    st["remaining"] = max(0, st["total"] - st["processed"])
+                    st["percent"] = min(100, round((st["processed"] / max(1, st["total"])) * 100))
+                    self._publish_move_progress()
+
+                now_m = time.monotonic()
+                if now_m - last_job_bus_mono >= 1.0:
+                    last_job_bus_mono = now_m
+                    self.mark_db_dirty()
+                    self.session.bus.publish(
+                        "job", {"event": "moved", "project_id": dest_pid, "queue": self.active_queue_summary()}
+                    )
+                await asyncio.sleep(0)
+
+            if st and st.get("id") == task_id:
+                st["current_job_id"] = ""
+                st["current_filename"] = ""
+                st["finished_at"] = self.session.clock()
+                was_canceled = bool(st.get("cancel_requested") or self._stopped) and st["processed"] < st["total"]
+                if was_canceled:
+                    st["status"] = "stopped"
+                elif st["failed"] > 0:
+                    st["status"] = "partial"
+                else:
+                    st["status"] = "completed"
+                    st["percent"] = 100
+        except Exception as exc:  # noqa: BLE001
+            log.exception("unexpected error in batch move runner: %s", exc)
+            if st and st.get("id") == task_id:
+                st["status"] = "failed"
+                st["finished_at"] = self.session.clock()
+        finally:
+            self._move_active_job_ids.clear()
+            self._move_active_project_ids.clear()
+            self._wipe_dek_map(custody_deks)
+            self._active_move_inflight_tokens.discard(inflight_token)
+            for v_pid in vault_pids:
+                self.vault.release_inflight_job(v_pid, inflight_token)
+            if st and st.get("id") == task_id:
+                if st.get("moved", 0) > 0:
+                    self.mark_db_dirty()
+                    self.session.bus.publish(
+                        "job", {"event": "moved", "project_id": dest_pid, "queue": self.active_queue_summary()}
+                    )
+                self._publish_move_progress(force=True)
 
     # ── Serial 1-in-flight Dispatcher Loop ────────────────────────────────────
     def stop(self) -> None:
         self._stopped = True
+        if self._move_state and self._move_state.get("status") == "running":
+            self._move_state["cancel_requested"] = True
         self._wake_event.set()
         if self._backup_task and not self._backup_task.done():
             self._backup_task.cancel()
 
     async def wait_stopped(self) -> None:
         self.stop()
+        if self._move_runner_task is not None and not self._move_runner_task.done():
+            try:
+                await self._move_runner_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if self._backup_task is not None:
             try:
                 await self._backup_task
@@ -2324,7 +2829,7 @@ class JobManager:
         is_vault = bool(proj and proj.get("mode") == "vault")
         eff_dek = dek or (self.vault.get_archive_write_dek(project_id) if is_vault else None)
         if is_vault and not eff_dek:
-            raise VaultLockedError("离线加密项目密钥未载入，无法归档")
+            raise VaultLockedError("高安全加密项目密钥未载入，无法归档")
 
         bucket = self._storage_bucket(project_id, profile_id)
         yyyy_mm = datetime.fromtimestamp(start_time, tz=timezone.utc).strftime("%Y-%m")
@@ -2514,7 +3019,7 @@ class JobManager:
             updated = self.db.update_job_status(
                 job_id,
                 "interrupted",
-                error_message="离线加密项目已锁定，请解锁后重试",
+                error_message="高安全加密项目已锁定，请解锁后重试",
             )
             self.mark_db_dirty()
             self._publish_job_event(updated, "interrupted")
@@ -2888,7 +3393,7 @@ class JobManager:
             self._active_job_id = None
             if is_vault:
                 if self.session.machine.state in (State.SLEEPING, State.STOPPING, State.FAILED):
-                    self.vault.release_non_executing_jobs(keep_job_ids=set())
+                    self.vault.release_non_executing_jobs(keep_job_ids=set(self._active_move_inflight_tokens))
                 else:
                     cur_j = self.db.get_job(job_id, include_prompt=False)
                     if not cur_j or self._is_terminal_job_state(cur_j):

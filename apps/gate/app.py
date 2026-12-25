@@ -1355,7 +1355,12 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                 return _mcp_err(req_id, f"Job {job_id!r} belongs to a locked project")
             dek = request.app[VAULT].get_read_dek(_vault_skey(request), proj, touch=True) if proj else None
             if action == "retry":
-                job, code = await job_manager.retry_job(job_id, dek=dek)
+                try:
+                    job, code = await job_manager.retry_job(job_id, dek=dek)
+                except RuntimeError as re_err:
+                    return _mcp_err(req_id, str(re_err))
+                except VaultLockedError:
+                    return _mcp_err(req_id, f"Job {job_id!r} belongs to a locked project")
                 if not job:
                     return _mcp_err(req_id, f"Job {job_id!r} not found")
                 if code == "already_active":
@@ -1377,7 +1382,10 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                 return _mcp_ok(req_id, json.dumps(_enrich_job_urls(dec, public_base), indent=2, ensure_ascii=False))
             else:
                 delete_files = bool(args.get("delete_files", False))
-                ok = await job_manager.delete_job(job_id, delete_files=delete_files)
+                try:
+                    ok = await job_manager.delete_job(job_id, delete_files=delete_files)
+                except RuntimeError as re_err:
+                    return _mcp_err(req_id, str(re_err))
                 if not ok:
                     return _mcp_err(req_id, f"Job {job_id!r} not found")
                 return _mcp_ok(req_id, json.dumps({"deleted": True, "id": job_id, "delete_files": delete_files}, indent=2))
@@ -1434,6 +1442,16 @@ async def events(request: web.Request) -> web.StreamResponse:
         await send("state", _build_user_status(request))
         if s.progress:
             await send("progress", s.progress)
+        db_init_inst = request.app.get(DB_KEY)
+        if JOBS in request.app and VAULT in request.app and getattr(db_init_inst, "_initialized", False):
+            init_allowed = request.app[VAULT].unlocked_project_ids(
+                _vault_skey(request), db_init_inst.list_projects(include_secrets=False), touch=False
+            )
+            cur_mv = request.app[JOBS].get_move_task_for_session(
+                _vault_skey(request), allowed_project_ids=init_allowed
+            )
+            if cur_mv and cur_mv.get("status") == "running":
+                await send("move", cur_mv)
         for line in s.bus.logs_since(since):
             await send("log", line)
         while True:
@@ -1453,6 +1471,19 @@ async def events(request: web.Request) -> web.StreamResponse:
                             data = {"event": "queue_updated", "queue": filtered_q}
                         else:
                             data = {**data, "queue": filtered_q}
+                elif kind == "move" and isinstance(data, dict):
+                    db_inst = request.app.get(DB_KEY)
+                    if not (JOBS in request.app and VAULT in request.app and getattr(db_inst, "_initialized", False)):
+                        continue
+                    skey = _vault_skey(request)
+                    allowed_pids = request.app[VAULT].unlocked_project_ids(
+                        skey, db_inst.list_projects(include_secrets=False), touch=False
+                    )
+                    owner_skey = str(data.get("_owner_session_key") or "")
+                    involved = set(data.get("_involved_project_ids") or set())
+                    if not ((skey and skey == owner_skey) or (bool(involved) and involved.issubset(allowed_pids))):
+                        continue
+                    data = {k: v for k, v in data.items() if not k.startswith("_")}
                 await send(kind, data)
             except asyncio.TimeoutError:
                 await resp.write(b": ping\n\n")
@@ -1691,6 +1722,8 @@ async def delete_project_route(request: web.Request) -> web.Response:
     skey = _vault_skey(request)
     if not vault.is_unlocked(skey, proj, touch=False):
         return err(423, "project_locked", "请先解锁该项目后再删除")
+    if request.app[JOBS].is_project_busy_moving(pid):
+        return err(409, "project_busy", "该项目正在执行批量移动，请等待完成或停止后再删除")
     try:
         deleted_info = db.delete_project(pid)
     except ValueError as ve:
@@ -1720,11 +1753,20 @@ async def move_jobs_route(request: web.Request) -> web.Response:
     body = await _body(request)
     raw_ids = body.get("job_ids")
     target_pid = str(body.get("target_project_id") or body.get("project_id") or "").strip()
+    background = bool(body.get("background", False))
     if not isinstance(raw_ids, list) or not raw_ids:
         return err(400, "bad_request", "请选择要移动的作品")
     if not target_pid:
         return err(400, "bad_request", "请选择目标项目")
     try:
+        if background:
+            task_view = await request.app[JOBS].start_batch_move(
+                [str(x) for x in raw_ids],
+                target_pid,
+                session_key=_vault_skey(request),
+            )
+            http_st = 202 if task_view.get("status") == "running" else 200
+            return web.json_response({"ok": True, "background": True, "task": task_view}, status=http_st)
         res = await request.app[JOBS].move_jobs_to_project(
             [str(x) for x in raw_ids],
             target_pid,
@@ -1739,6 +1781,26 @@ async def move_jobs_route(request: web.Request) -> web.Response:
     except RuntimeError as re_err:
         return err(409, "job_active", str(re_err))
     return web.json_response({"ok": True, **res})
+
+
+async def move_jobs_status_route(request: web.Request) -> web.Response:
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+    task_view = request.app[JOBS].get_move_task_for_session(skey, allowed_project_ids=allowed_pids)
+    return web.json_response({"task": task_view})
+
+
+async def move_jobs_cancel_route(request: web.Request) -> web.Response:
+    db: GateDB = request.app[DB_KEY]
+    vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    allowed_pids = vault.unlocked_project_ids(skey, db.list_projects(include_secrets=False), touch=False)
+    task_view = request.app[JOBS].cancel_batch_move(skey, allowed_project_ids=allowed_pids)
+    if task_view is None:
+        return err(404, "not_found", "当前没有正在执行的移动任务")
+    return web.json_response({"ok": True, "task": task_view})
 
 
 async def storage_status_route(request: web.Request) -> web.Response:
@@ -1961,6 +2023,8 @@ async def retry_job_route(request: web.Request) -> web.Response:
         job, code = await request.app[JOBS].retry_job(job_id, disable_enhancer=disable_enh, dek=dek)
     except VaultLockedError:
         return err(423, "project_locked", "该项目已锁定")
+    except RuntimeError as re_err:
+        return err(409, "job_active", str(re_err))
     if not job:
         return err(404, "not_found", f"job {job_id!r} not found")
     if code == "already_active":
@@ -2024,7 +2088,10 @@ async def delete_job_route(request: web.Request) -> web.Response:
         request.query.get("delete_files", "").strip().lower() in ("1", "true")
         or request.query.get("delete_unshared_outputs", "").strip().lower() in ("1", "true")
     )
-    ok = await request.app[JOBS].delete_job(job_id, delete_files=delete_files)
+    try:
+        ok = await request.app[JOBS].delete_job(job_id, delete_files=delete_files)
+    except RuntimeError as re_err:
+        return err(409, "job_active", str(re_err))
     if not ok:
         return err(404, "not_found", f"job {job_id!r} not found")
     return web.json_response({"deleted": True, "id": job_id})
@@ -2828,6 +2895,8 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/jobs", list_jobs_route)
     r.add_post("/_gate/jobs", create_job_route)
     r.add_post("/_gate/jobs/move", move_jobs_route)
+    r.add_get("/_gate/jobs/move/status", move_jobs_status_route)
+    r.add_post("/_gate/jobs/move/cancel", move_jobs_cancel_route)
     r.add_post("/_gate/jobs/upload", offline_upload_route)
     r.add_post("/_gate/jobs/sync", sync_jobs_route)
     r.add_get("/_gate/jobs/{job_id}", get_job_route)
