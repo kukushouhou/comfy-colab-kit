@@ -190,8 +190,146 @@ class Session:
         self.on_demand: list[str] = []      # installed workflows whose models are not on the VM yet
         self.fetching: list[str] = []
         self.fetch_error = ""
+        self._runtime_pull_lock = asyncio.Lock()
+        self._comfy_log_offset: int = 0
+        self._watchdog_log_offset: int = 0
+        self._last_kernel_diag_at: float = 0.0
+        self._last_reported_crash_ts: float = 0.0
+        self.runtime_telemetry: dict[str, Any] = {}
+        self.last_backend_crash: dict[str, Any] | None = None
         self._last_accrual = clock()
         self.machine.listeners.append(self._on_state_event)
+
+    def _reset_runtime_log_state(self) -> None:
+        self._comfy_log_offset = 0
+        self._watchdog_log_offset = 0
+        self._last_kernel_diag_at = 0.0
+        self._last_reported_crash_ts = 0.0
+        self.runtime_telemetry = {}
+        self.last_backend_crash = None
+
+    def _sanitize_crash_record(self, crash: dict[str, Any], *, recovered: bool) -> dict[str, Any]:
+        cleaned: dict[str, Any] = {
+            "ts": crash.get("ts"),
+            "reason": redact_secrets(str(crash.get("reason") or "")),
+            "recovered": bool(recovered),
+        }
+        if "mem_avail_gb" in crash:
+            cleaned["mem_avail_gb"] = crash["mem_avail_gb"]
+        if "revive_attempt" in crash:
+            cleaned["revive_attempt"] = crash["revive_attempt"]
+        if isinstance(crash.get("tail"), list):
+            cleaned["tail"] = [redact_secrets(str(ln)) for ln in crash["tail"][-12:]]
+        return cleaned
+
+    def publish_runtime_log(self, source: str, raw_line: str) -> None:
+        clean = redact_secrets(str(raw_line or "").rstrip())
+        if not clean:
+            return
+        src = source if source in ("comfyui", "watchdog", "system") else "system"
+        # Strip redundant leading [watchdog] tag when source is already watchdog
+        if src == "watchdog" and clean.startswith("[watchdog]"):
+            clean = clean[len("[watchdog]"):].strip()
+        ts_str = time.strftime("%H:%M:%S", time.localtime(self.clock()))
+        self.bus.publish("log", f"[{ts_str}] [{src}] {clean}")
+
+    async def pull_runtime_logs(self, proxy: Any, *, force_kernel_on_fail: bool = False) -> dict[str, Any]:
+        """Pull incremental ComfyUI + watchdog logs over /kit/logs, falling back to Colab kernel on 502/down."""
+        if self.machine.state != State.READY:
+            return {"ok": False, "reason": "not_ready"}
+        async with self._runtime_pull_lock:
+            if self.machine.state != State.READY:
+                return {"ok": False, "reason": "not_ready"}
+            res = await proxy.pull_runtime_logs(self._comfy_log_offset, self._watchdog_log_offset)
+            state_dirty = False
+            if res.get("ok"):
+                if isinstance(res.get("comfy_off"), int):
+                    self._comfy_log_offset = res["comfy_off"]
+                if isinstance(res.get("wd_off"), int):
+                    self._watchdog_log_offset = res["wd_off"]
+                for ln in res.get("comfy_lines") or []:
+                    self.publish_runtime_log("comfyui", ln)
+                for ln in res.get("watchdog_lines") or []:
+                    self.publish_runtime_log("watchdog", ln)
+                tel = res.get("telemetry")
+                if isinstance(tel, dict) and tel:
+                    new_tel = {**tel, "updated_at": round(self.clock(), 1)}
+                    if any(self.runtime_telemetry.get(k) != tel.get(k) for k in tel):
+                        state_dirty = True
+                    self.runtime_telemetry = new_tel
+                crash = res.get("last_crash")
+                if isinstance(crash, dict) and crash.get("ts"):
+                    new_crash = self._sanitize_crash_record(crash, recovered=True)
+                    if self.last_backend_crash != new_crash:
+                        self.last_backend_crash = new_crash
+                        state_dirty = True
+                elif self.last_backend_crash and not self.last_backend_crash.get("recovered"):
+                    self.last_backend_crash = {**self.last_backend_crash, "recovered": True}
+                    state_dirty = True
+                if state_dirty:
+                    self.bus.publish("state", self.status())
+                return {"ok": True, "source": "http"}
+
+            # Backend HTTP failed (e.g. 502 Bad Gateway while ComfyUI crashed) -> fall back to kernel inspection
+            now = self.clock()
+            can_kernel = hasattr(self.colab, "inspect_runtime_logs") and (
+                force_kernel_on_fail or (now - self._last_kernel_diag_at >= 15.0)
+            )
+            if not can_kernel:
+                return {"ok": False, "source": "http_failed", "status": res.get("status", 0)}
+
+            self._last_kernel_diag_at = now
+            active_name = self.active_session_name or self.settings.colab_session_name
+            diag = await self.colab.inspect_runtime_logs(
+                active_name, self._comfy_log_offset, self._watchdog_log_offset
+            )
+            if not isinstance(diag, dict) or not diag.get("ok"):
+                return {"ok": False, "source": "kernel_failed"}
+
+            if isinstance(diag.get("comfy_off"), int):
+                self._comfy_log_offset = diag["comfy_off"]
+            if isinstance(diag.get("wd_off"), int):
+                self._watchdog_log_offset = diag["wd_off"]
+            for ln in diag.get("comfy_lines") or []:
+                self.publish_runtime_log("comfyui", ln)
+            for ln in diag.get("watchdog_lines") or []:
+                self.publish_runtime_log("watchdog", ln)
+            tel = diag.get("telemetry")
+            if isinstance(tel, dict) and tel:
+                self.runtime_telemetry = {**tel, "updated_at": round(now, 1)}
+                state_dirty = True
+
+            comfy_alive = bool(diag.get("comfy_alive", True))
+            crash = diag.get("last_crash")
+            if isinstance(crash, dict) and crash.get("ts"):
+                c_ts = float(crash.get("ts") or 0.0)
+                self.last_backend_crash = self._sanitize_crash_record(crash, recovered=comfy_alive)
+                state_dirty = True
+                if c_ts > self._last_reported_crash_ts:
+                    self._last_reported_crash_ts = c_ts
+            elif not comfy_alive:
+                synth_ts = round(now, 3)
+                avail_txt = (
+                    f"，当前可用系统内存 {self.runtime_telemetry['ram_avail_gb']} GB"
+                    if "ram_avail_gb" in self.runtime_telemetry
+                    else ""
+                )
+                reason = f"ComfyUI 进程已退出 (HTTP 502{avail_txt})"
+                if not self.last_backend_crash or self.last_backend_crash.get("recovered"):
+                    self.last_backend_crash = {
+                        "ts": synth_ts,
+                        "reason": reason,
+                        "recovered": False,
+                    }
+                    self.publish_runtime_log(
+                        "system",
+                        f"ERROR 检测到 ComfyUI 后端进程异常退出 ({reason})，正在等待守护进程自动重启…",
+                    )
+                    state_dirty = True
+
+            if state_dirty:
+                self.bus.publish("state", self.status())
+            return {"ok": True, "source": "kernel", "comfy_alive": comfy_alive}
 
     @staticmethod
     def _empty_hunt() -> dict[str, Any]:
@@ -554,6 +692,7 @@ class Session:
             self.standby_cu = 0.0
             self.woken_by = ""
             self.woken_by_ip = ""
+            self._reset_runtime_log_state()
         self.persist()
         self.bus.publish("state", self.status())
         if prev != st:
@@ -650,6 +789,8 @@ class Session:
             "default_view": self.settings.default_view,
             "models": {"on_demand": list(self.on_demand), "fetching": list(self.fetching),
                        "fetch_error": self.fetch_error},
+            "telemetry": dict(self.runtime_telemetry),
+            "last_crash": dict(self.last_backend_crash) if self.last_backend_crash else None,
         }
 
     def reload_profiles(self) -> dict[str, str]:
@@ -742,6 +883,7 @@ class Session:
                 await self._stop_locked("restart after failure")
             self._archive_logs()
             self.bus.clear_logs()
+            self._reset_runtime_log_state()
             self.log_file.unlink(missing_ok=True)
             self.stage_durations = {"allocating": {"start": self.clock(), "duration": None}}
             self.woken_by = by or ""
@@ -909,6 +1051,7 @@ class Session:
                     self.on_demand = []
                     self.fetching = []
                     self.fetch_error = ""
+                    self._reset_runtime_log_state()
                     self.boot_started = self.clock()
                     m.to(State.SWITCHING, f"in-place switch to {profile_id} by {by or ip}")
                     self.persist()
@@ -1083,6 +1226,7 @@ class Session:
         self.progress = {}
         self.parallel = {}
         self.on_demand, self.fetching = [], []
+        self._reset_runtime_log_state()
         if self._fetch_task and not self._fetch_task.done():
             self._fetch_task.cancel()
         self.persist()
@@ -1671,6 +1815,7 @@ class Session:
             asyncio.create_task(self.refresh_usage())
             plan = build_plan(profile, self.settings, self.workflows, actual_accelerator=allocated_gpu)
             self.on_demand, self.fetching, self.fetch_error = sorted(plan.get("on_demand") or {}), [], ""
+            self._reset_runtime_log_state()
             tgz = self._kit_tarball(plan)
             try:
                 await self.colab.upload(name, tgz, "/content/kit.tgz")
@@ -2022,6 +2167,7 @@ class Session:
             self.session_cu = self.standby_cu
             self.standby_cu = 0.0
             self.on_demand = promoted_on_demand
+            self._reset_runtime_log_state()
             self.machine.session_started = self.upgrade.get("allocated_at") or self.clock()
             self.machine.extends_used = 0
             self.machine.extra_session_s = 0.0

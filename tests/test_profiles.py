@@ -253,10 +253,18 @@ def test_h3_optional_shelf_declared_and_default_free():
                 assert not set(wf_ids) & shelf, (p.id, accel)
         assert p.wake_size_gb() == p.total_size_gb([p.app_default])  # shelf never inflates wake size
     assert img.wake_size_gb() == 44.9
-    assert vid.wake_size_gb() == 39.63
-    # the proven per-GPU fallback keeps working with the shelf present
+    assert vid.wake_size_gb() == 42.98
+    # the proven per-GPU fallback keeps working with the shelf present and ships dual INT8 decoders
     plan_l4 = build_plan(vid, s, actual_accelerator="L4")
-    assert {"dit-triprism-w6a8", "video-vae-int8"} <= {m["id"] for m in plan_l4["models"]}
+    assert {"dit-triprism-w6a8", "sol-vae-int8", "video-vae-int8"} <= {m["id"] for m in plan_l4["models"]}
+
+    # wan-ltx-video must not force --highvram on 24 GB L4
+    wan = load_profile(EXAMPLES_DIR / "wan-ltx-video")
+    assert "--highvram" not in wan.comfyui_args
+
+    # every minimax-h3-video workflow exposes vae_name in app_inputs for per-run multi-version selection
+    for wid, wf in vid.workflows.items():
+        assert any(len(inp) >= 2 and inp[1] == "vae_name" for inp in wf.app_inputs), wid
 
 
 def test_h3_shelf_alias_switch_activates_per_gpu():
@@ -321,10 +329,10 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         "minimax-h3-image-heretic-int8": ("MiniMax-H3-Image", "INT8", 61.28, {"dit-int8", "te-heretic-int8", "pe-27b", "h3-vae"}),
         "minimax-h3-image-heretic-nvfp4": ("MiniMax-H3-Image", "NVFP4", 53.42, {"dit-nvfp4", "te-heretic-int8", "pe-27b", "h3-vae"}),
         "minimax-h3-image-heretic-bf16": ("MiniMax-H3-Image", "BF16", 102.63, {"dit-bf16", "te-heretic-bf16", "pe-27b", "h3-vae"}),
-        "minimax-h3-video-w4a8": ("MiniMax-H3-Video", "W4A8", 29.55, {"dit-triprism-w4a8", "q3vl-nvfp4", "video-vae-int8", "audio-vae"}),
-        "minimax-h3-video-heretic-w4a8": ("MiniMax-H3-Video", "W4A8", 39.49, {"dit-triprism-w4a8", "te-heretic-int8", "video-vae-int8", "audio-vae"}),
-        "minimax-h3-video-heretic": ("MiniMax-H3-Video", "INT8", 49.57, {"dit-triprism-int8", "te-heretic-int8", "video-vae-fp16", "audio-vae"}),
-        "minimax-h3-video-heretic-bf16": ("MiniMax-H3-Video", "BF16", 72.99, {"dit-triprism-int8", "te-heretic-bf16", "video-vae-fp16", "audio-vae"}),
+        "minimax-h3-video-w4a8": ("MiniMax-H3-Video", "W4A8", 31.4, {"dit-triprism-w4a8", "q3vl-nvfp4", "sol-vae-int8", "video-vae-int8", "audio-vae"}),
+        "minimax-h3-video-heretic-w4a8": ("MiniMax-H3-Video", "W4A8", 41.34, {"dit-triprism-w4a8", "te-heretic-int8", "sol-vae-int8", "video-vae-int8", "audio-vae"}),
+        "minimax-h3-video-heretic": ("MiniMax-H3-Video", "INT8", 52.92, {"dit-triprism-int8", "te-heretic-int8", "sol-vae-fp16", "video-vae-fp16", "audio-vae"}),
+        "minimax-h3-video-heretic-bf16": ("MiniMax-H3-Video", "BF16", 76.34, {"dit-triprism-int8", "te-heretic-bf16", "sol-vae-fp16", "video-vae-fp16", "audio-vae"}),
         "moss-image-w4a8": ("MOSS-Image", "W4A8", 21.98, {"sft-bf16", "te-w4a8", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
         "moss-image-bf16-full": ("MOSS-Image", "BF16", 33.12, {"sft-bf16", "te-bf16", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
         "qwen-image-w4a8": ("Qwen-Image 2.1", "W4A8", 20.08, {"q21-turbo-int8", "q3vl-8b-w4a8", "pe-t2i-w4a8", "q21-vae"}),
@@ -337,18 +345,20 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         assert vp.wake_size_gb() == wake_gb
         plan = build_plan(vp, s, actual_accelerator=vp.accelerator)
         assert {m["id"] for m in plan["models"] if m["core"]} == expected_core_ids, vid
-        # Ensure zero self-alias loops in generated plan across primary and all fallback GPUs
+        # Ensure zero self-alias loops AND zero 2-hop alias chains across primary and all fallback GPUs
         for accel in (vp.accelerator, *vp.fallback_accelerators):
             fplan = build_plan(vp, s, actual_accelerator=accel)
             for src_fname, dst_fname in fplan["model_aliases"].items():
                 assert src_fname != dst_fname, (vid, accel, src_fname)
+                assert dst_fname not in fplan["model_aliases"], (vid, accel, src_fname, dst_fname)
 
-    # Verify minimax-h3-video-heretic on L4 fallback cleanly resolves video-vae-int8 (no fp16<->int8 cycle)
+    # Verify minimax-h3-video-heretic on L4 fallback cleanly resolves both INT8 decoders (no fp16<->int8 cycle)
     p_vid_heretic_l4 = build_plan(ok["minimax-h3-video-heretic"], s, actual_accelerator="L4")
     assert {m["id"] for m in p_vid_heretic_l4["models"]} == {
-        "dit-triprism-w6a8", "te-heretic-int8", "video-vae-int8", "audio-vae",
+        "dit-triprism-w6a8", "te-heretic-int8", "sol-vae-int8", "video-vae-int8", "audio-vae",
     }
     assert "minimax_h3_video_vae_int8_convrot.safetensors" not in p_vid_heretic_l4["model_aliases"]
+    assert p_vid_heretic_l4["model_aliases"]["minimax_h3_sol_vae_fp16.safetensors"] == "minimax_h3_sol_vae_int8_convrot.safetensors"
     assert p_vid_heretic_l4["model_aliases"]["minimax_h3_video_vae_fp16.safetensors"] == "minimax_h3_video_vae_int8_convrot.safetensors"
 
     # Verify alias targets on key variants rewrite upstream workflow loader filenames
@@ -362,10 +372,18 @@ def test_variants_expand_into_first_class_profiles_and_plans():
     assert p_moss_w4["model_aliases"]["qwen3.5_9b_int8_convrot.safetensors"] == "qwen3.5_9b_w4a8_gptq.safetensors"
     assert p_moss_w4["model_aliases"]["qwen3.5_9b_bf16.safetensors"] == "qwen3.5_9b_w4a8_gptq.safetensors"
 
-    # Verify minimax-h3-video-w4a8 stays on W4A8 on L4 (does not revert to w6a8)
+    # Verify minimax-h3-video-w4a8 stays on W4A8 on L4 (does not revert to w6a8) and retains both INT8 decoders even with custom GPU aliases
+    import dataclasses
     p_vid_w4 = build_plan(ok["minimax-h3-video-w4a8"], s, actual_accelerator="L4")
     assert "dit-triprism-w4a8" in {m["id"] for m in p_vid_w4["models"]}
     assert "dit-triprism-w6a8" not in {m["id"] for m in p_vid_w4["models"]}
+    assert "minimax_h3_video_vae_int8_convrot.safetensors" not in p_vid_w4["model_aliases"]
+    w4_custom = dataclasses.replace(ok["minimax-h3-video-w4a8"], model_aliases_by_gpu={
+        "L4": {"qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors": "te-heretic-int8"},
+    })
+    assert {"sol-vae-int8", "video-vae-int8", "te-heretic-int8"} <= {
+        m["id"] for m in build_plan(w4_custom, s, actual_accelerator="L4")["models"]
+    }
 
     # Verify invalid variant definitions are rejected by parse_profile
     d_dup = copy.deepcopy(raw("tiny"))

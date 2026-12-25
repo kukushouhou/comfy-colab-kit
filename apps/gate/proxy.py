@@ -135,6 +135,23 @@ class Proxy:
         except Exception as e:  # noqa: BLE001
             log.warning("heartbeat ping failed: %s", e)
 
+    async def pull_runtime_logs(self, comfy_off: int = 0, wd_off: int = 0) -> dict:
+        """Fetch incremental ComfyUI + watchdog logs and host RAM/VRAM telemetry via /kit/logs."""
+        if not self.backend:
+            return {"ok": False, "status": 0, "error": "no_backend"}
+        try:
+            c = await self.client()
+            h = service_headers(self.token_file)
+            h["Origin"] = self.backend
+            url = f"{self.backend}/kit/logs?comfy_off={int(comfy_off)}&wd_off={int(wd_off)}"
+            async with c.get(url, headers=h, timeout=aiohttp.ClientTimeout(total=6)) as r:
+                if r.status != 200:
+                    return {"ok": False, "status": r.status}
+                data = await r.json()
+                return data if isinstance(data, dict) else {"ok": False, "status": 500}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "status": 0, "error": str(e)}
+
     async def handle(self, req: web.Request) -> web.StreamResponse:
         self.on_activity()
         if req.headers.get("Upgrade", "").lower() == "websocket":

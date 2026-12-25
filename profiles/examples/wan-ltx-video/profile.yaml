@@ -13,7 +13,6 @@ comfyui:
   args:
   - --preview-method
   - auto
-  - --highvram
   - --reserve-vram
   - '0.2'
   settings: {}

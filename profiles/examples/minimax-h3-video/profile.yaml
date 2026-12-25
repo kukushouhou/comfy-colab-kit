@@ -40,6 +40,7 @@ model_aliases_by_gpu:
     Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors: dit-triprism-w6a8
     minimax_h3_ref2va_pruned_int8_convrot.safetensors: dit-triprism-w6a8
     minimax_h3_fl2va_pruned_int8_convrot.safetensors: dit-triprism-w6a8
+    minimax_h3_sol_vae_fp16.safetensors: sol-vae-int8
     minimax_h3_video_vae_int8_convrot.safetensors: video-vae-int8
     minimax_h3_video_vae_fp16.safetensors: video-vae-int8
 custom_nodes:
@@ -92,6 +93,19 @@ models:
   sha256: 35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6
   size_gb: 14.61
   core: true
+- id: sol-vae-fp16
+  dest: vae/minimax_h3_sol_vae_fp16.safetensors
+  url: hf://Comfy-Org/MiniMax-H3/vae/minimax_h3_sol_vae_fp16.safetensors
+  license: minimax-h3-community-license-agreement
+  sha256: 61eaab3d7ca1659f20bce4d02bbc5bd5e5af608c73328d30cda96c8dc4d033e0
+  size_gb: 3.35
+  core: true
+- id: sol-vae-int8
+  dest: vae/minimax_h3_sol_vae_int8_convrot.safetensors
+  url: hf://Comfy-Org/MiniMax-H3/vae/minimax_h3_sol_vae_int8_convrot.safetensors
+  license: minimax-h3-community-license-agreement
+  sha256: a742069ba173bc3aba64cf8d8289d073e0818f2753f2fc2768f0342645089682
+  size_gb: 1.85
 - id: video-vae-fp16
   dest: vae/minimax_h3_video_vae_fp16.safetensors
   url: hf://Comfy-Org/MiniMax-H3/vae/minimax_h3_video_vae_fp16.safetensors
@@ -278,9 +292,13 @@ workflows:
   models:
   - dit-triprism-int8
   - q3vl-nvfp4
+  - sol-vae-fp16
   - video-vae-fp16
   - audio-vae
   overrides:
+  - node: 119
+    widget_index: 0
+    value: minimax_h3_sol_vae_fp16.safetensors
   - node: 143
     widget_index: 0
     value: 8
@@ -327,6 +345,9 @@ workflows:
     - - 132
       - value
       - 视频时长秒数 (Duration Seconds)
+    - - 119
+      - vae_name
+      - 视频解码器 (Video Decoder)
     - - 129
       - noise_seed
       - 随机种子 (Seed)
@@ -342,9 +363,13 @@ workflows:
   models:
   - dit-triprism-int8
   - q3vl-nvfp4
+  - sol-vae-fp16
   - video-vae-fp16
   - audio-vae
   overrides:
+  - node: 105
+    widget_index: 7
+    value: minimax_h3_sol_vae_fp16.safetensors
   - node: 105
     widget_index: 9
     value: true
@@ -386,6 +411,9 @@ workflows:
       - value_1
       - 视频时长秒数 (Duration Seconds)
     - - 105
+      - vae_name
+      - 视频解码器 (Video Decoder)
+    - - 105
       - noise_seed
       - 随机种子 (Seed)
     outputs:
@@ -402,12 +430,16 @@ workflows:
   models:
   - dit-triprism-int8
   - q3vl-nvfp4
+  - sol-vae-fp16
   - video-vae-fp16
   - audio-vae
   - relayvsr-x2
   - relayvsr-vae
   - h3-latent-upscaler
   overrides:
+  - node: 105
+    widget_index: 7
+    value: minimax_h3_sol_vae_fp16.safetensors
   - node: 105
     widget_index: 9
     value: true
@@ -449,6 +481,9 @@ workflows:
       - value_1
       - 视频时长秒数 (Duration Seconds)
     - - 105
+      - vae_name
+      - 视频解码器 (Video Decoder)
+    - - 105
       - noise_seed
       - 随机种子 (Seed)
     outputs:
@@ -465,9 +500,13 @@ workflows:
   models:
   - dit-triprism-int8
   - q3vl-nvfp4
+  - sol-vae-fp16
   - video-vae-fp16
   - audio-vae
   overrides:
+  - node: 5
+    widget_index: 0
+    value: minimax_h3_sol_vae_fp16.safetensors
   - node: 1
     widget_index: 4
     value: 8
@@ -502,6 +541,9 @@ workflows:
     - - 1
       - context_length
       - Latent 动作上下文帧数 (Motion Context)
+    - - 5
+      - vae_name
+      - 视频解码器 (Video Decoder)
     - - 2
       - filename_prefix
       - 输出文件名前缀 (Output Prefix)
@@ -517,12 +559,16 @@ workflows:
   models:
   - dit-triprism-int8
   - q3vl-nvfp4
+  - sol-vae-fp16
   - video-vae-fp16
   - audio-vae
   - fun-controlnet-union
   - sdpose-wholebody
   - rtdetr-hgnet
   overrides:
+  - node: 119
+    widget_index: 0
+    value: minimax_h3_sol_vae_fp16.safetensors
   - node: 143
     widget_index: 0
     value: 8
@@ -569,6 +615,9 @@ workflows:
     - - 132
       - value
       - 视频时长秒数 (Duration Seconds)
+    - - 119
+      - vae_name
+      - 视频解码器 (Video Decoder)
     - - 129
       - noise_seed
       - 随机种子 (Seed)
@@ -585,9 +634,13 @@ workflows:
   models:
   - dit-triprism-int8
   - q3vl-nvfp4
+  - sol-vae-fp16
   - video-vae-fp16
   - audio-vae
   overrides:
+  - node: 140
+    widget_index: 7
+    value: minimax_h3_sol_vae_fp16.safetensors
   - node: 140
     widget_index: 9
     value: true
@@ -626,6 +679,9 @@ workflows:
       - value_1
       - 视频时长秒数 (Duration Seconds)
     - - 140
+      - vae_name
+      - 视频解码器 (Video Decoder)
+    - - 140
       - noise_seed
       - 随机种子 (Seed)
     outputs:
@@ -636,7 +692,7 @@ variants:
   title: MiniMax-H3-Video 省显存版
   short_title: 省显存版
   quant: W4A8
-  description: 4位混合量化 TriPRISM（保留完整控制网对齐）+ INT8 视频解码 · 适配 L4 24GB 快速启动
+  description: 4位混合量化 TriPRISM（保留完整控制网对齐）+ 双版本 INT8 视频解码 · 适配 L4 24GB 快速启动
   accelerator: L4
   high_mem: false
   fallback_accelerators:
@@ -644,13 +700,14 @@ variants:
   - G4
   models_map:
     dit-triprism-int8: dit-triprism-w4a8
+    sol-vae-fp16: sol-vae-int8
     video-vae-fp16: video-vae-int8
   model_aliases_by_gpu: {}
 - id: minimax-h3-video-heretic-w4a8
   title: MiniMax-H3-Video 低审查省显存版
   short_title: 低审查省显存版
   quant: W4A8
-  description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位混合量化 TriPRISM + INT8 视频解码 · 适配 L4 24GB
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位混合量化 TriPRISM + 双版本 INT8 视频解码 · 适配 L4 24GB
   accelerator: L4
   high_mem: false
   fallback_accelerators:
@@ -659,6 +716,7 @@ variants:
   models_map:
     dit-triprism-int8: dit-triprism-w4a8
     q3vl-nvfp4: te-heretic-int8
+    sol-vae-fp16: sol-vae-int8
     video-vae-fp16: video-vae-int8
   model_aliases_by_gpu: {}
 - id: minimax-h3-video-heretic

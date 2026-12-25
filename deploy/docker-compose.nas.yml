@@ -25,7 +25,7 @@ services:
       COLAB_FALLBACK_ACCELERATORS: "A100,G4,T4"
       DEFAULT_PROFILE: "qwen-image"
       DEFAULT_VIEW: "app"
-      MODEL_STORE: "ram"
+      MODEL_STORE: "disk"
       FAST_START: "true"
       IDLE_TIMEOUT_MIN: "20"
       DAILY_CU_BUDGET: "50"

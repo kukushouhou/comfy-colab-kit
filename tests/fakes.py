@@ -59,6 +59,26 @@ class FakeColab:
         self.calls.append("touch_heartbeat")
         return name in self.live
 
+    async def inspect_runtime_logs(self, name: str, comfy_off: int = 0, wd_off: int = 0) -> dict:
+        self.calls.append("inspect_runtime_logs")
+        if hasattr(self, "diag_payload") and isinstance(self.diag_payload, dict):
+            p = dict(self.diag_payload)
+            if comfy_off >= int(p.get("comfy_off") or 0):
+                p["comfy_lines"] = []
+            if wd_off >= int(p.get("wd_off") or 0):
+                p["watchdog_lines"] = []
+            return p
+        return {
+            "ok": name in self.live,
+            "comfy_alive": True,
+            "comfy_lines": [],
+            "comfy_off": comfy_off,
+            "watchdog_lines": [],
+            "wd_off": wd_off,
+            "telemetry": {},
+            "last_crash": None,
+        }
+
     async def wait_for_kernel(self, name: str, attempts: int = 5) -> bool:
         self.calls.append("wait_for_kernel")
         return True

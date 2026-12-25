@@ -2625,6 +2625,10 @@ class JobManager:
 
             # Step C: Poll /history/{comfy_pid}
             missing_from_queue_streak = 0
+            backend_down_streak = 0
+            max_down_polls = getattr(self, "max_backend_down_polls", None) or max(
+                3, int(round(12.0 / max(0.2, float(self.poll_interval_s or 2.0))))
+            )
             poll_count = 0
             while not self._stopped:
                 await asyncio.sleep(self.poll_interval_s)
@@ -2663,6 +2667,7 @@ class JobManager:
                         timeout=aiohttp.ClientTimeout(total=15),
                     ) as hr:
                         if hr.status == 200:
+                            backend_down_streak = 0
                             h_out = await hr.json()
                             if isinstance(h_out, dict) and comfy_pid in h_out:
                                 item = h_out[comfy_pid]
@@ -2769,15 +2774,50 @@ class JobManager:
                                     self.mark_db_dirty()
                                     self._publish_job_event(updated, "completed")
                                     return
+                        elif hr.status >= 500:
+                            backend_down_streak += 1
                 except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
                     if self.session.machine.state != State.READY or self._vm_epoch != start_epoch:
                         return
-                    # Transient tunnel hiccup or crashed VM; check queue/continue
+                    backend_down_streak += 1
                 except Exception as exc:  # noqa: BLE001
                     log.warning("history poll error for %s: %s", job_id, exc)
 
+                if backend_down_streak >= max_down_polls:
+                    if self.session.machine.state != State.READY or self._vm_epoch != start_epoch:
+                        return
+                    if hasattr(self.session, "pull_runtime_logs"):
+                        try:
+                            await self.session.pull_runtime_logs(self.proxy, force_kernel_on_fail=True)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    crash_info = getattr(self.session, "last_backend_crash", None) or {}
+                    crash_reason = str(crash_info.get("reason") or "").strip()
+                    reason_detail = f"（{crash_reason}）" if crash_reason else "（HTTP 502 后端不可达，常见于高分辨率长视频解码内存耗尽）"
+                    err_msg = (
+                        f"ComfyUI 后端进程在执行期间异常退出{reason_detail}，守护进程正在自动重启服务；"
+                        "可点击顶栏算力胶囊在「运行日志」中查看末尾报错。"
+                    )
+                    self._vm_uploaded_files.clear()
+                    fin = self.session.clock()
+                    el = round(max(0.0, fin - start_time), 3)
+                    cu = round((el / 3600.0) * self.session._cu_per_hour(), 6)
+                    if hasattr(self.session, "publish_runtime_log"):
+                        self.session.publish_runtime_log("system", f"ERROR 任务 {job_id[:8]} 已终止：{err_msg}")
+                    updated = self.db.update_job_status(
+                        job_id,
+                        "failed",
+                        error_message=err_msg,
+                        finished_at=fin,
+                        elapsed_s=el,
+                        est_cu=cu,
+                    )
+                    self.mark_db_dirty()
+                    self._publish_job_event(updated, "failed")
+                    return
+
                 # Periodically check /queue to detect silent VM crash/restart
-                if poll_count % 5 == 0:
+                if poll_count % 5 == 0 and backend_down_streak == 0:
                     try:
                         cur_client = await self.proxy.client()
                         async with cur_client.get(
@@ -2798,16 +2838,47 @@ class JobManager:
                                             headers=self._backend_headers(),
                                             timeout=aiohttp.ClientTimeout(total=8),
                                         ) as hr2:
-                                            h2 = await hr2.json() if hr2.status == 200 else {}
+                                            if hr2.status >= 500:
+                                                backend_down_streak += 1
+                                                continue
+                                            if hr2.status != 200:
+                                                continue
+                                            h2 = await hr2.json()
                                             if not isinstance(h2, dict) or comfy_pid not in h2:
+                                                if hasattr(self.session, "pull_runtime_logs"):
+                                                    try:
+                                                        await self.session.pull_runtime_logs(self.proxy, force_kernel_on_fail=True)
+                                                    except Exception:  # noqa: BLE001
+                                                        pass
                                                 self._vm_uploaded_files.clear()
-                                                updated = self.db.update_job_status(
-                                                    job_id,
-                                                    "interrupted",
-                                                    error_message="prompt vanished from ComfyUI queue/history (possible VM restart)",
-                                                )
-                                                self.mark_db_dirty()
-                                                self._publish_job_event(updated, "interrupted")
+                                                crash_info = getattr(self.session, "last_backend_crash", None) or {}
+                                                crash_ts = float(crash_info.get("ts") or 0.0)
+                                                if crash_ts >= start_time - 5.0:
+                                                    c_reason = str(crash_info.get("reason") or "后端进程重启").strip()
+                                                    fin = self.session.clock()
+                                                    el = round(max(0.0, fin - start_time), 3)
+                                                    cu = round((el / 3600.0) * self.session._cu_per_hour(), 6)
+                                                    updated = self.db.update_job_status(
+                                                        job_id,
+                                                        "failed",
+                                                        error_message=(
+                                                            f"ComfyUI 进程在执行期间崩溃并已自动重启（{c_reason}），原运行任务已终止；"
+                                                            "可在顶栏算力胶囊「运行日志」中查看报错详情。"
+                                                        ),
+                                                        finished_at=fin,
+                                                        elapsed_s=el,
+                                                        est_cu=cu,
+                                                    )
+                                                    self.mark_db_dirty()
+                                                    self._publish_job_event(updated, "failed")
+                                                else:
+                                                    updated = self.db.update_job_status(
+                                                        job_id,
+                                                        "interrupted",
+                                                        error_message="prompt vanished from ComfyUI queue/history (possible VM restart)",
+                                                    )
+                                                    self.mark_db_dirty()
+                                                    self._publish_job_event(updated, "interrupted")
                                                 return
                                 else:
                                     missing_from_queue_streak = 0

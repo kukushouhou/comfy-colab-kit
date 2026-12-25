@@ -371,7 +371,8 @@ def test_prepare_extender_latent_workflow(monkeypatch):
     assert by_id[1]["widgets_values"][4] == 8
     assert by_id[30]["widgets_values"][1] == 0.8
     assert by_id[4]["widgets_values"][0] == "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
-    assert by_id[5]["widgets_values"][0] == "minimax_h3_video_vae_fp16.safetensors"
+    assert by_id[5]["widgets_values"][0] == "minimax_h3_sol_vae_fp16.safetensors"
+    assert by_id[5]["title"] == "视频解码器 (Video Decoder)"
     assert by_id[3]["widgets_values"][0] == "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors"
     assert by_id[13]["mode"] == 4
     assert all("widgets" not in n for n in g["nodes"])
@@ -838,5 +839,440 @@ def test_verify_downloaded_models_rejects_missing_and_empty_files(tmp_path, monk
 
     with pytest.raises(RuntimeError, match="diffusion_models/missing.safetensors"):
         setup._verify_downloaded_models([{"id": "miss", "dest": "diffusion_models/missing.safetensors"}])
+
+
+def test_default_model_store_is_disk_across_configs():
+    import yaml
+    from gate.config import Settings
+
+    assert Settings().model_store == "disk"
+    assert Settings.from_env({}).model_store == "disk"
+
+    nas_cfg = yaml.safe_load((ROOT / "deploy/docker-compose.nas.yml").read_text(encoding="utf-8"))
+    assert nas_cfg["services"]["comfy-gate"]["environment"]["MODEL_STORE"] == "disk"
+
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "\nMODEL_STORE=disk\n" in env_example
+    assert "MODEL_STORE=ram" not in env_example
+
+
+def test_setup_model_store_ram_headroom_and_evacuation_rollback(tmp_path, monkeypatch):
+    import os
+    import shutil
+    from collections import namedtuple
+    from gate.config import Settings
+    from gate.plan import build_plan
+    from gate.profiles import load_all
+
+    ram_dir = tmp_path / "mnt_ram"
+    comfy_dir = tmp_path / "ComfyUI"
+    disk_hf = tmp_path / "disk_hf"
+    (comfy_dir / "models" / "vae").mkdir(parents=True)
+
+    monkeypatch.delenv("KIT_MODEL_STORE", raising=False)
+    monkeypatch.setattr(setup, "RAM_STORE_DIR", str(ram_dir))
+    monkeypatch.setattr(setup, "COMFY", str(comfy_dir))
+    monkeypatch.setattr(setup, "DISK_HF_TMP", str(disk_hf))
+    monkeypatch.setattr(setup, "HF_TMP", str(disk_hf))
+    monkeypatch.setattr(setup, "STORE_ROOT", None)
+
+    profs, errs = load_all(["profiles/examples/minimax-h3-video", "profiles/examples/flux-klein"], ROOT)
+    assert not errs
+
+    # 1. On an 83.5 GB RAM Colab A100 (~80 GB MemAvailable), even if model_store="ram" is manually requested,
+    #    40-50 GB video profiles (and 29.5 GB w4a8 video variant) MUST fall back to disk.
+    monkeypatch.setattr(setup, "mem_available", lambda: 80 * 1000 ** 3)
+    s_ram = Settings.from_env({"AUTH_DISABLED": "true", "MODEL_STORE": "ram"})
+    for vid in ("minimax-h3-video", "minimax-h3-video-w4a8", "minimax-h3-video-heretic"):
+        vplan = build_plan(profs[vid], s_ram, actual_accelerator="A100")
+        assert setup.setup_model_store(vplan) is None
+        assert setup.STORE_ROOT is None
+
+    # 2. A small ~12 GB profile IS admitted when 80 GB MemAvailable leaves >32 GB runtime reserve.
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(setup, "sh", lambda cmd, check=True, quiet=False, env=None: 0)
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: Usage(80 * 1000 ** 3, 0, 80 * 1000 ** 3))
+    small_plan = {"model_store": "ram", "models": [{"id": "m1", "dest": "vae/small.safetensors", "size_gb": 12.0}]}
+    chosen = setup.setup_model_store(small_plan)
+    assert chosen == str(ram_dir)
+    setup.point_models_to(chosen)
+    assert setup.STORE_ROOT == str(ram_dir)
+
+    # 3. Simulate a shared model left in /mnt/ram/models symlinked from COMFY/models;
+    #    when a subsequent hot-switch falls back to disk, evacuate_ram_models_to_disk reclaims tmpfs RAM,
+    #    and on mid-copy OSError it cleans up .evac and preserves the original symlink + RAM file intact.
+    ram_file = ram_dir / "models" / "vae" / "shared.safetensors"
+    ram_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = b"shared-vae-weights-payload"
+    ram_file.write_bytes(payload)
+    comfy_link = comfy_dir / "models" / "vae" / "shared.safetensors"
+    try:
+        os.symlink(str(ram_file), str(comfy_link))
+        has_symlink = True
+    except OSError:
+        # Windows without Developer Mode symlink privilege: write a regular file mismatch to test evacuation
+        has_symlink = False
+
+    orig_copyfile = shutil.copyfile
+
+    def _boom_copy(src, dst, *a, **kw):
+        Path(dst).write_bytes(b"partial")
+        raise OSError("simulated disk write error")
+
+    monkeypatch.setattr(shutil, "copyfile", _boom_copy)
+    assert setup.evacuate_ram_models_to_disk(str(ram_dir)) == 0
+    assert not Path(str(comfy_link) + ".evac").exists()
+    assert ram_file.exists() and ram_file.read_bytes() == payload
+    if has_symlink:
+        assert comfy_link.is_symlink() and comfy_link.read_bytes() == payload
+
+    # During live fetch_only=True, disk fallback MUST NOT evacuate live /mnt/ram/models while ComfyUI is running
+    monkeypatch.setattr(shutil, "copyfile", orig_copyfile)
+    monkeypatch.setattr(setup, "mem_available", lambda: 10 * 1000 ** 3)
+    fetch_plan = {"model_store": "ram", "fetch_only": True, "models": [{"id": "m2", "dest": "vae/extra.safetensors", "size_gb": 5.0}]}
+    assert setup.setup_model_store(fetch_plan) is None
+    assert ram_file.exists()
+
+    # On non-fetch switch / disk mode, evacuation moves the file to COMFY/models on disk, purges /mnt/ram/hf shards, and removes the RAM copy
+    stranded_shard = ram_dir / "hf" / "partial_model" / "chunk.part"
+    stranded_shard.parent.mkdir(parents=True, exist_ok=True)
+    stranded_shard.write_bytes(b"stranded")
+    node_cache = ram_dir / "hf" / "node_keep" / "marker"
+    node_cache.parent.mkdir(parents=True, exist_ok=True)
+    node_cache.write_bytes(b"keep")
+
+    switch_plan = {"model_store": "disk", "in_place_switch": True, "models": []}
+    assert setup.setup_model_store(switch_plan) is None
+    assert setup.STORE_ROOT is None and setup.HF_TMP == str(disk_hf)
+    assert not ram_file.exists()
+    assert not stranded_shard.parent.exists()
+    assert node_cache.exists()
+    assert comfy_link.is_file() and not comfy_link.is_symlink()
+    assert comfy_link.read_bytes() == payload
+
+
+def test_downloads_ram_target_falls_back_to_disk_tmp_when_runtime_ram_tight(tmp_path, monkeypatch):
+    import shutil
+    from collections import namedtuple
+
+    ram_dir = tmp_path / "mnt_ram"
+    comfy_dir = tmp_path / "ComfyUI"
+    disk_hf = tmp_path / "disk_hf"
+    (ram_dir / "models").mkdir(parents=True)
+    (ram_dir / "hf").mkdir(parents=True)
+
+    script = r"""
+import os, sys
+d = sys.argv[4]; os.makedirs(d, exist_ok=True)
+open(d + ".where", "w").write(d)
+p = os.path.join(d, "extra.bin"); open(p, "wb").write(b"ok" * 64); print(p)
+"""
+    monkeypatch.setattr(setup, "COMFY", str(comfy_dir))
+    monkeypatch.setattr(setup, "STORE_ROOT", str(ram_dir))
+    monkeypatch.setattr(setup, "DISK_HF_TMP", str(disk_hf))
+    monkeypatch.setattr(setup, "HF_TMP", str(ram_dir / "hf"))
+    monkeypatch.setattr(setup, "HF_DL_SCRIPT", script)
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    # tmpfs itself claims 20 GB free, yet physical MemAvailable dropped to 15 GB (< 32 GB runtime reserve)!
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: Usage(40 * 1000 ** 3, 20 * 1000 ** 3, 20 * 1000 ** 3))
+    monkeypatch.setattr(setup, "mem_available", lambda: 15 * 1000 ** 3)
+
+    models = [{"id": "extra", "dest": "vae/extra.bin", "url": "https://huggingface.co/o/r/resolve/main/extra.bin",
+               "size_gb": 1.0, "core": True}]
+    dl = setup.Downloads(models, 1, busy=lambda: False)
+    try:
+        # If a model ALREADY sits in /mnt/ram/models, _ram_target reuses it instead of re-downloading onto disk
+        pre_cached = ram_dir / "models" / "vae" / "cached.bin"
+        pre_cached.parent.mkdir(parents=True, exist_ok=True)
+        pre_cached.write_bytes(b"cached")
+        assert dl._ram_target({"id": "c", "dest": "vae/cached.bin", "size_gb": 10.0}) == f"{ram_dir}/models/vae/cached.bin"
+
+        assert dl._ram_target(models[0]) is None
+        dl.start()
+        dl.wait(["extra"])
+        # Must land directly on disk (not symlinked to ram_dir) AND stage via disk_hf (never ram_dir/hf)!
+        landed = comfy_dir / "models" / "vae" / "extra.bin"
+        assert landed.is_file() and not landed.is_symlink()
+        assert not (ram_dir / "models" / "vae" / "extra.bin").exists()
+        assert Path((disk_hf / "extra.where").read_text()) == disk_hf / "extra"
+        assert not (ram_dir / "hf" / "extra.where").exists()
+    finally:
+        dl.stop()
+
+
+def test_minimax_h3_video_dual_vae_prepare_across_top_and_subgraph_workflows(monkeypatch):
+    from gate.config import Settings
+    from gate.plan import build_plan
+    from gate.profiles import load_profile
+
+    profile = load_profile(ROOT / "profiles/examples/minimax-h3-video")
+    s = Settings.from_env({"AUTH_DISABLED": "true"})
+    all_wids = list(profile.workflows.keys())
+
+    for accel, expected_sol in (
+        ("A100", "minimax_h3_sol_vae_fp16.safetensors"),
+        ("L4", "minimax_h3_sol_vae_int8_convrot.safetensors"),
+    ):
+        plan = build_plan(profile, s, all_wids, actual_accelerator=accel)
+        monkeypatch.setattr(setup, "PLAN", plan)
+        for wf in plan["workflows"]:
+            g = setup.prepare_workflow(wf, wf["inline"].encode(), "app")
+            by_id = {n["id"]: n for n in g["nodes"]}
+            linear_inputs = g["extra"]["linearData"]["inputs"]
+            wid = wf["id"]
+            if wid in ("h3-r2v", "h3-controlnet", "h3-extender-latent"):
+                vae_nid = 5 if wid == "h3-extender-latent" else 119
+                vnode = by_id[vae_nid]
+                assert vnode["widgets_values"][0] == expected_sol, (wid, accel)
+                assert vnode["title"] == "视频解码器 (Video Decoder)", (wid, accel)
+                assert [vae_nid, "vae_name"] in linear_inputs, (wid, accel)
+                assert any(
+                    sl.get("widget", {}).get("name") == "vae_name"
+                    and sl.get("label") == "视频解码器 (Video Decoder)"
+                    and sl.get("type") == "COMBO"
+                    for sl in vnode.get("inputs", [])
+                ), (wid, accel)
+            else:
+                sg_nid = 140 if wid == "h3-t2v" else 105
+                snode = by_id[sg_nid]
+                assert snode["widgets_values"][7] == expected_sol, (wid, accel)
+                assert [sg_nid, "vae_name"] in linear_inputs, (wid, accel)
+                sg = g["definitions"]["subgraphs"][0]
+                vae_inp = next(inp for inp in sg["inputs"] if inp.get("name") == "vae_name")
+                assert vae_inp["label"] == "视频解码器 (Video Decoder)", (wid, accel)
+                inner_id = 119 if wid == "h3-t2v" else 11
+                inner_vae = next(sn for sn in sg["nodes"] if sn["id"] == inner_id)
+                assert inner_vae["widgets_values"][0] == expected_sol, (wid, accel)
+            # Audio VAE node must remain untouched
+            if wid in ("h3-r2v", "h3-controlnet"):
+                assert by_id[120]["widgets_values"][0] == "minimax_h3_audio_vae_fp32.safetensors"
+            elif wid == "h3-extender-latent":
+                assert by_id[6]["widgets_values"][0] == "minimax_h3_audio_vae_fp32.safetensors"
+            else:
+                sg_nid = 140 if wid == "h3-t2v" else 105
+                assert by_id[sg_nid]["widgets_values"][8] == "minimax_h3_audio_vae_fp32.safetensors"
+
+
+def test_studio_js_video_decoder_filtering_and_precision_snapping():
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+    # Extract the helper block between isVideoDecoderWidget and renderWorkflowTabs
+    start = studio_src.index("function isVideoDecoderWidget(w)")
+    end = studio_src.index("function renderWorkflowTabs()")
+    helpers_js = studio_src[start:end]
+
+    harness = f"""
+    const isZh = () => true;
+    const st = {{ enhancerPref: null }};
+    let mockProf = {{ id: "minimax-h3-video-w4a8", family: "MiniMax-H3-Video", quant: "W4A8", accelerator: "L4" }};
+    let mockGpu = "A100";
+    const activeProfileObj = () => mockProf;
+    const currentStatus = () => ({{ accelerator: mockGpu }});
+    {helpers_js}
+    // 1. Standard A100 directory containing audio_vae + relayvsr_vae + both FP16 video decoders
+    const rawA100 = [
+      "minimax_h3_audio_vae_fp32.safetensors",
+      "relayvsr_flash_vae_x2_fp32.safetensors",
+      "minimax_h3_video_vae_fp16.safetensors",
+      "minimax_h3_sol_vae_fp16.safetensors"
+    ];
+    const itemsA100 = buildVideoDecoderOptionItems(rawA100, "minimax_h3_sol_vae_fp16.safetensors");
+    if (itemsA100.length !== 2) throw new Error("Expected 2 video decoders, got " + itemsA100.length);
+    if (itemsA100[0].value !== "minimax_h3_sol_vae_fp16.safetensors") throw new Error("Sol-VAE must sort first");
+    if (itemsA100[0].shortLabel !== "高速解码 (Sol-VAE)" || itemsA100[0].badge !== "Sol-VAE · FP16") {{
+      throw new Error("Unexpected Sol label/badge: " + JSON.stringify(itemsA100[0]));
+    }}
+    if (itemsA100[1].shortLabel !== "原版精细解码" || itemsA100[1].badge !== "标准 VAE · FP16") {{
+      throw new Error("Unexpected Stock label/badge: " + JSON.stringify(itemsA100[1]));
+    }}
+
+    // 1b. Uninstalled external filename must NOT be injected into disk-backed rawValues
+    const itemsDropped = buildVideoDecoderOptionItems(rawA100, "minimax_h3_video_vae_int8_convrot.safetensors");
+    if (itemsDropped.some(x => x.value === "minimax_h3_video_vae_int8_convrot.safetensors")) {{
+      throw new Error("Uninstalled VAE filename leaked into options!");
+    }}
+    if (matchInstalledVideoDecoderValue("minimax_h3_video_vae_int8_convrot.safetensors", itemsDropped.map(x => x.value)) !== "minimax_h3_video_vae_fp16.safetensors") {{
+      throw new Error("Uninstalled stock INT8 did not snap to installed stock FP16");
+    }}
+
+    // 2. Post-hot-switch VM containing BOTH FP16 and INT8 decoders + custom user VAE
+    const rawMulti = [
+      ...rawA100,
+      "minimax_h3_sol_vae_int8_convrot.safetensors",
+      "minimax_h3_video_vae_int8_convrot.safetensors",
+      "custom_cinema_hdr_bf16.safetensors"
+    ];
+    const itemsMulti = buildVideoDecoderOptionItems(rawMulti, "minimax_h3_sol_vae_fp16.safetensors");
+    if (itemsMulti.length !== 5) throw new Error("Expected 5 items, got " + itemsMulti.length);
+    const shortSet = new Set(itemsMulti.map(x => x.shortLabel));
+    if (shortSet.size !== 5) throw new Error("Multi-precision shortLabels must be unique: " + JSON.stringify(itemsMulti));
+
+    // 3. Pre-bridge fallback precision respects W4A8 on A100 fallback AND BF16 on L4
+    const fbW4OnA100 = fallbackInputsFromProfile({{ app_inputs: [[119, "vae_name", "视频解码器 (Video Decoder)"]] }});
+    if (fbW4OnA100[0].value !== "minimax_h3_sol_vae_int8_convrot.safetensors") {{
+      throw new Error("W4A8 fallback on A100 must default to INT8 decoder, got " + fbW4OnA100[0].value);
+    }}
+    mockProf = {{ id: "minimax-h3-video-heretic-bf16", family: "MiniMax-H3-Video", quant: "BF16", accelerator: "G4" }};
+    mockGpu = "L4";
+    const fbBf16OnL4 = fallbackInputsFromProfile({{ app_inputs: [[119, "vae_name", "视频解码器 (Video Decoder)"]] }});
+    if (fbBf16OnL4[0].value !== "minimax_h3_sol_vae_fp16.safetensors") {{
+      throw new Error("BF16 variant must default to FP16 decoder, got " + fbBf16OnL4[0].value);
+    }}
+    mockProf = {{ id: "minimax-h3-video", family: "MiniMax-H3-Video", quant: "INT8", accelerator: "A100" }};
+    mockGpu = "L4";
+    const fbBaseOnL4 = fallbackInputsFromProfile({{ app_inputs: [[119, "vae_name", "视频解码器 (Video Decoder)"]] }});
+    if (fbBaseOnL4[0].value !== "minimax_h3_sol_vae_int8_convrot.safetensors") {{
+      throw new Error("Base profile fallen back to L4 (status.accelerator='L4') must default to INT8 decoder, got " + fbBaseOnL4[0].value);
+    }}
+
+    // 4. Audio VAE widget itself is never treated as video decoder widget
+    if (isVideoDecoderWidget({{ requestedName: "vae_name", label: "音频解码器 (Audio VAE)" }})) {{
+      throw new Error("Audio VAE widget misclassified");
+    }}
+    if (!isVideoDecoderWidget({{ requestedName: "vae_name", label: "视频解码器 (Video Decoder)" }})) {{
+      throw new Error("Video Decoder widget not recognized");
+    }}
+    console.log("JS_HARNESS_OK");
+    """
+    res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+    assert "JS_HARNESS_OK" in res.stdout
+
+
+def test_heartbeat_node_incremental_log_reader_and_watchdog_auto_revive(tmp_path, monkeypatch):
+    import json
+    import time
+
+    # 1. Extract _read_incremental_lines directly from HEARTBEAT_NODE
+    hb_src = setup.HEARTBEAT_NODE
+    fn_start = hb_src.index("def _read_incremental_lines")
+    fn_end = hb_src.index("@PromptServer.instance.routes.post")
+    ns = {"os": __import__("os"), "json": json, "time": time}
+    exec(compile(hb_src[fn_start:fn_end], "HEARTBEAT_NODE_HELPERS", "exec"), ns)
+    read_inc = ns["_read_incremental_lines"]
+
+    log_file = tmp_path / "comfyui.log"
+    log_file.write_bytes(b"Starting server\nSampling 1/8\rSampling 8/8\nPartial without newline")
+    lines1, off1 = read_inc(str(log_file), 0)
+    assert lines1 == ["Starting server", "Sampling 8/8"]
+    # Partial trailing line without \n must wait until newline lands
+    log_file.write_bytes(log_file.read_bytes() + b" finished\nVAE Decode done\n")
+    lines2, off2 = read_inc(str(log_file), off1)
+    assert lines2 == ["Partial without newline finished", "VAE Decode done"]
+    assert off2 == log_file.stat().st_size
+
+    # File truncation/rotation recovery when off > current file size
+    log_file.write_bytes(b"Fresh boot line\n")
+    lines3, off3 = read_inc(str(log_file), off2)
+    assert lines3 == ["Fresh boot line"] and off3 == log_file.stat().st_size
+
+    # 2. Test watchdog check_and_revive_comfyui: switch mutex, OOM diagnosis, append-preserve, and 3-in-5m rate limit
+    switch_lock = tmp_path / ".kit_switching"
+    crash_file = tmp_path / ".kit_last_crash.json"
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    comfy_log = log_dir / "comfyui.log"
+    comfy_log.write_text(
+        "Traceback (most recent call last):\nRuntimeError: DefaultCPUAllocator: can't allocate memory: 11612585984 bytes\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(setup, "SWITCH_LOCK_FILE", str(switch_lock))
+    monkeypatch.setattr(setup, "LAST_CRASH_FILE", str(crash_file))
+    monkeypatch.setattr(setup, "LOG", str(log_dir))
+    monkeypatch.setattr(setup, "mem_available", lambda: 1 * 1024 ** 3)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    revives: list[float] = []
+    # 2a. Switch lock active -> never interferes
+    switch_lock.write_text("1")
+    assert setup.check_and_revive_comfyui(revives) == "switching"
+    switch_lock.unlink()
+
+    # 2b. Process alive -> no-op
+    monkeypatch.setattr(setup, "_comfy_proc_alive", lambda: True)
+    assert setup.check_and_revive_comfyui(revives) == "alive"
+
+    # 2c. Process died with OOM -> diagnoses OOM, preserves pre-crash traceback, revives ComfyUI
+    spawned = []
+    up_state = {"ok": False}
+    monkeypatch.setattr(setup, "_comfy_proc_alive", lambda: False)
+    monkeypatch.setattr(setup, "up", lambda: up_state["ok"])
+
+    def _fake_launch(append_log=False):
+        spawned.append(append_log)
+        if append_log:
+            with open(comfy_log, "a", encoding="utf-8") as fh:
+                fh.write("--- restarted ---\n")
+        up_state["ok"] = True
+
+    monkeypatch.setattr(setup, "_launch_comfy_background", _fake_launch)
+    fake_now = [1000.0]
+    assert setup.check_and_revive_comfyui(revives, now_fn=lambda: fake_now[0]) == "revived"
+    assert spawned == [True]
+    assert "DefaultCPUAllocator" in comfy_log.read_text(encoding="utf-8")
+    crash_meta = json.loads(crash_file.read_text(encoding="utf-8"))
+    assert "系统内存耗尽" in crash_meta["reason"] and crash_meta["revive_attempt"] == 1
+
+    # 2d. 2nd & 3rd crashes within 300s revive, 4th crash within 300s hits rate_limited (prevents infinite spin)
+    for t_val in (1050.0, 1100.0):
+        up_state["ok"] = False
+        fake_now[0] = t_val
+        assert setup.check_and_revive_comfyui(revives, now_fn=lambda: fake_now[0]) == "revived"
+    up_state["ok"] = False
+    fake_now[0] = 1150.0
+    assert setup.check_and_revive_comfyui(revives, now_fn=lambda: fake_now[0]) == "rate_limited"
+    assert len(spawned) == 3
+
+
+def test_studio_js_runtime_log_parser_and_filters():
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+    p_start = studio_src.index("function parseRuntimeLogEntry(")
+    p_end = studio_src.index("function appendRuntimeLogLine(")
+    f_start = studio_src.index("function filterRuntimeLogs(")
+    f_end = studio_src.index("function renderSessionLogSectionInPlace(")
+
+    harness = f"""
+    const isZh = () => true;
+    const st = {{ _logSeq: 0, sessLogFilter: "all", sessLogQuery: "" }};
+    {studio_src[p_start:p_end]}
+    {studio_src[f_start:f_end]}
+
+    const e1 = parseRuntimeLogEntry("[21:49:10] [comfyui] Sampling 8/8 [100%]", true);
+    const e2 = parseRuntimeLogEntry("[21:49:45] [watchdog] ERROR ComfyUI 进程异常退出 (SIGKILL)", true);
+    const e3 = parseRuntimeLogEntry("[21:49:46] [comfyui] RuntimeError: DefaultCPUAllocator: can't allocate memory", true);
+    const e4 = parseRuntimeLogEntry("KIT_STAGE bootstrap done 1.2", false);
+    if (e1.src !== "comfyui" || e1.lvl !== "INFO" || e1.ts !== "21:49:10") throw new Error("Bad e1: " + JSON.stringify(e1));
+    if (e2.src !== "watchdog" || e2.lvl !== "ERROR") throw new Error("Bad e2: " + JSON.stringify(e2));
+    if (e3.src !== "comfyui" || e3.lvl !== "ERROR") throw new Error("Bad e3: " + JSON.stringify(e3));
+    if (e4.src !== "system" || e4.ts !== "启动") throw new Error("Bad e4: " + JSON.stringify(e4));
+
+    const all = [e1, e2, e3, e4];
+    st.sessLogFilter = "err";
+    if (filterRuntimeLogs(all).length !== 2) throw new Error("Expected 2 error entries");
+    st.sessLogFilter = "comfyui";
+    if (filterRuntimeLogs(all).length !== 2) throw new Error("Expected 2 comfyui entries");
+    st.sessLogFilter = "all";
+    st.sessLogQuery = "allocator";
+    if (filterRuntimeLogs(all).length !== 1) throw new Error("Expected 1 search match");
+    console.log("LOG_PARSER_OK");
+    """
+    res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+    assert "LOG_PARSER_OK" in res.stdout
+
+
+
+
 
 

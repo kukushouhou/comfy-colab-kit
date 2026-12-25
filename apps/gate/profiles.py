@@ -500,15 +500,18 @@ def parse_profile(data: dict, path: Path) -> Profile:
             if smoke is not None else None
         )
         # Build variant model_aliases: remap existing aliases + alias replaced base filenames -> new models
+        mapped_target_fnames = {models[new_mid].dest.rsplit("/", 1)[-1]: new_mid for new_mid in mmap.values()}
         valiases: dict[str, str] = {}
         for fname, mid in base_profile.model_aliases.items():
+            if fname in mapped_target_fnames:
+                continue
             target_mid = mmap.get(mid, mid)
             if fname != models[target_mid].dest.rsplit("/", 1)[-1]:
                 valiases[fname] = target_mid
         for old_mid, new_mid in mmap.items():
             old_fname = models[old_mid].dest.rsplit("/", 1)[-1]
             new_fname = models[new_mid].dest.rsplit("/", 1)[-1]
-            if old_fname != new_fname:
+            if old_fname != new_fname and old_fname not in mapped_target_fnames:
                 valiases[old_fname] = new_mid
         # Variant model_aliases_by_gpu: explicit override (including {}) replaces base; omitted remaps base
         if "model_aliases_by_gpu" in vraw:

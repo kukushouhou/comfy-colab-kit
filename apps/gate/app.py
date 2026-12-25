@@ -1464,6 +1464,18 @@ async def events(request: web.Request) -> web.StreamResponse:
     return resp
 
 
+async def logs_pull_route(request: web.Request) -> web.Response:
+    """POST /_gate/logs/pull: immediately fetch incremental VM runtime logs & telemetry into session.bus."""
+    s: Session = request.app[SESSION]
+    res = await s.pull_runtime_logs(request.app[PROXY], force_kernel_on_fail=True)
+    return web.json_response({
+        **res,
+        "telemetry": s.runtime_telemetry,
+        "last_crash": s.last_backend_crash,
+        "total_logs": s.bus.total_logs,
+    })
+
+
 async def healthz(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "state": request.app[SESSION].machine.state.value})
 
@@ -1495,6 +1507,7 @@ async def wake_page(request: web.Request) -> web.Response:
         "profiles": profiles_data,
         "projects": proj_data,
         "logs": list(s.bus.logs),
+        "total_logs": s.bus.total_logs,
     }).replace("</script>", "<\\/script>")
     tag = f'<script id="init-data">window.__INIT__ = {init_json};</script>'
     if "</head>" in html:
@@ -2609,13 +2622,25 @@ async def background(app: web.Application) -> None:
     s, proxy, settings, jm = app[SESSION], app[PROXY], app[SETTINGS], app[JOBS]
     sweep_every = max(1, settings.auto_stop.orphan_sweep_min) * 60
     last_sweep = 0.0
+    last_full_tick = 0.0
     loop = asyncio.get_running_loop()
     consecutive_probe_failures = 0
     last_hb = 0.0
     hb_task = None
     while True:
-        await asyncio.sleep(30)
+        await asyncio.sleep(5)
         try:
+            now_l = loop.time()
+            # Stream runtime ComfyUI & watchdog logs every 5s whenever a client is connected or work is running
+            if s.machine.state == State.READY and (
+                s.open_clients > 0 or s.queue_busy or jm.has_active_work_for(s.machine.profile)
+            ):
+                await s.pull_runtime_logs(proxy, force_kernel_on_fail=False)
+
+            if now_l - last_full_tick < 30:
+                continue
+            last_full_tick = now_l
+
             if s.machine.state == State.READY:
                 # Touch the Colab kernel regularly: the setup script returns after boot so the
                 # kernel is free for execs, and an exec every ~90 s is what keeps the runtime
@@ -2633,6 +2658,7 @@ async def background(app: web.Application) -> None:
                 probe_ok = await proxy.probe()
                 if not probe_ok:
                     consecutive_probe_failures += 1
+                    await s.pull_runtime_logs(proxy, force_kernel_on_fail=(consecutive_probe_failures == 1))
                     if consecutive_probe_failures >= 3:
                         log.warning("backend probe failed %d times; reconciling with colab", consecutive_probe_failures)
                         await s.reconcile()
@@ -2771,6 +2797,7 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/healthz", healthz)
     r.add_get("/_gate/status", status)
     r.add_get("/_gate/events", events)
+    r.add_post("/_gate/logs/pull", logs_pull_route)
     r.add_get("/_gate/profiles", profiles_route)
     r.add_post("/_gate/wake", wake)
     r.add_post("/_gate/wake/queue", wake_queue_route)

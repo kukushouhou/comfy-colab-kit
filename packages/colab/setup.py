@@ -321,8 +321,12 @@ except Exception as e:
 print(out, flush=True)
 """
 HF_DL_SCRIPT = DL_SCRIPT
-HF_TMP = "/content/hf"
+DISK_HF_TMP = "/content/hf"
+HF_TMP = DISK_HF_TMP
+RAM_STORE_DIR = "/mnt/ram"
 STORE_ROOT = None   # set to a RAM tmpfs root when the RAM model store is active
+MIN_RUNTIME_RAM_FLOOR_BYTES = 12 * 1000 ** 3
+RUNTIME_DECODE_HEADROOM_BYTES = 20 * 1000 ** 3
 STALL_S = int(os.environ.get("KIT_STALL_S", "30"))
 RETRYABLE = re.compile(r"429|Too Many|\b5\d\d\b|timed out|Timeout|Connection|reset by peer")
 
@@ -339,30 +343,152 @@ def mem_available():
     return 0
 
 
+def runtime_ram_reserve_bytes(total_model_bytes):
+    """RAM that must remain free AFTER tmpfs weights are stored: 1x model footprint for CPU
+    offloading (minimum 12 GB) plus 20 GB for Python/CUDA host memory and video decode buffers."""
+    return max(int(total_model_bytes), MIN_RUNTIME_RAM_FLOOR_BYTES) + RUNTIME_DECODE_HEADROOM_BYTES
+
+
+def _purge_hf_staging_dir(hf_dir):
+    if not os.path.isdir(hf_dir):
+        return
+    try:
+        entries = os.listdir(hf_dir)
+    except OSError:
+        return
+    for entry in entries:
+        if entry.startswith("node_"):
+            continue
+        epath = os.path.join(hf_dir, entry)
+        try:
+            if os.path.isdir(epath) and not os.path.islink(epath):
+                shutil.rmtree(epath, ignore_errors=True)
+            else:
+                os.unlink(epath)
+        except OSError:
+            pass
+
+
+def evacuate_ram_models_to_disk(root=None):
+    """Move any weights still sitting in /mnt/ram/models back to COMFY/models on disk (and purge
+    stranded /mnt/ram/hf staging shards) so tmpfs RAM is reclaimed when falling back to disk mode."""
+    root = root or RAM_STORE_DIR
+    _purge_hf_staging_dir(f"{root}/hf")
+    ram_models = f"{root}/models"
+    if not os.path.isdir(ram_models) or not os.path.isdir(COMFY):
+        return 0
+    if os.path.islink(f"{COMFY}/models") or _path_is_under(os.path.realpath(f"{COMFY}/models"), root):
+        return 0
+    reclaimed = 0
+    for dirpath, _, filenames in os.walk(ram_models):
+        for fname in filenames:
+            src_file = os.path.join(dirpath, fname)
+            if os.path.islink(src_file) or not os.path.isfile(src_file):
+                continue
+            rel = os.path.relpath(src_file, ram_models).replace("\\", "/")
+            dst_file = f"{COMFY}/models/{rel}"
+            tmp_dst = dst_file + ".evac"
+            try:
+                sz = os.path.getsize(src_file)
+                dst_dir = os.path.dirname(dst_file)
+                os.makedirs(dst_dir, exist_ok=True)
+                if _path_is_under(os.path.realpath(dst_dir), root):
+                    continue
+                if os.path.exists(dst_file) and not os.path.islink(dst_file) and os.path.samefile(src_file, dst_file):
+                    continue
+                # If disk already holds a separate real file (not the same inode as src_file), drop the RAM copy
+                if (
+                    os.path.isfile(dst_file)
+                    and not os.path.islink(dst_file)
+                    and os.path.getsize(dst_file) == sz
+                ):
+                    os.unlink(src_file)
+                    reclaimed += sz
+                    continue
+                disk_free = shutil.disk_usage(dst_dir).free
+                if disk_free <= sz + (2 * 1000 ** 3):
+                    continue
+                shutil.copyfile(src_file, tmp_dst)
+                if os.path.getsize(tmp_dst) != sz:
+                    raise OSError("short evacuated copy")
+                os.replace(tmp_dst, dst_file)
+                os.unlink(src_file)
+                reclaimed += sz
+            except OSError:
+                try:
+                    if os.path.lexists(tmp_dst):
+                        os.unlink(tmp_dst)
+                except OSError:
+                    pass
+    if reclaimed > 0:
+        print(f"  model store: evacuated {reclaimed / 1e9:.2f} GB from {root} to disk to free system RAM", flush=True)
+    return reclaimed
+
+
+def _path_is_under(path, root):
+    if not path or not root:
+        return False
+    rp = os.path.normcase(os.path.realpath(root)).replace("\\", "/").rstrip("/") + "/"
+    pp = os.path.normcase(os.path.realpath(path)).replace("\\", "/")
+    return pp.startswith(rp)
+
+
+def _reset_store_globals_to_disk():
+    global HF_TMP, STORE_ROOT
+    STORE_ROOT = None
+    HF_TMP = DISK_HF_TMP
+
+
 def setup_model_store(plan):
     """Optionally keep the model files in a RAM-backed tmpfs instead of on the VM disk.
 
-    Measured on the Colab L4: sequential disk writes top out at ~292 MB/s while /dev/shm does
-    ~2.4 GB/s, so a RAM store turns the download stage from disk-bound into network-bound
-    (the 24.9 GB default profile lands ~45 s instead of ~68 s) and lets ComfyUI boot faster.
-    It costs ~25 GB of RAM, so it is opt-in and falls back to disk whenever RAM is too tight.
+    Default is "disk". When "ram" is explicitly requested, only admit the profile into tmpfs if
+    free RAM covers both the tmpfs storage delta (1.15x) AND full runtime execution headroom
+    (>= 1x total model footprint for CPU weight offloading + 20 GB for high-res video decoding).
     """
-    mode = os.environ.get("KIT_MODEL_STORE", PLAN.get("model_store", "disk"))
+    raw_mode = None
+    if isinstance(plan, dict) and plan.get("model_store"):
+        raw_mode = plan.get("model_store")
+    if raw_mode is None or not str(raw_mode).strip():
+        raw_mode = os.environ.get("KIT_MODEL_STORE")
+    if raw_mode is None or not str(raw_mode).strip():
+        raw_mode = PLAN.get("model_store", "disk")
+    mode = str(raw_mode or "disk").strip().lower()
+    is_fetch = bool(isinstance(plan, dict) and plan.get("fetch_only"))
+    root = RAM_STORE_DIR
     if mode != "ram":
+        _reset_store_globals_to_disk()
+        if not is_fetch:
+            evacuate_ram_models_to_disk(root)
         return None
-    total = sum(int((m.get("size_gb") or 0) * 1e9) for m in plan["models"])
+    models = (plan.get("models") if isinstance(plan, dict) else None) or []
+    total = sum(int((m.get("size_gb") or 0) * 1e9) for m in models)
+    needed_delta = sum(
+        int((m.get("size_gb") or 0) * 1e9)
+        for m in models
+        if not os.path.exists(f"{root}/models/{m['dest']}")
+    )
     avail = mem_available()
-    need = int(total * 1.15) + (4 * 1000 ** 3)  # models + slack for torch/offload
+    reserve = runtime_ram_reserve_bytes(total)
+    need = int(needed_delta * 1.15) + reserve
     if avail < need:
-        print(f"  model store: RAM {avail / 1e9:.0f} GB free < {need / 1e9:.0f} GB needed -> disk", flush=True)
+        print(
+            f"  model store: RAM {avail / 1e9:.1f} GB free < {need / 1e9:.1f} GB needed "
+            f"({needed_delta / 1e9:.1f} GB new tmpfs + {reserve / 1e9:.1f} GB runtime reserve) -> disk",
+            flush=True,
+        )
+        _reset_store_globals_to_disk()
+        if not is_fetch:
+            evacuate_ram_models_to_disk(root)
         return None
-    root = "/mnt/ram"
     os.makedirs(root, exist_ok=True)
-    size_mb = int((total * 1.1 + 2 * 1000 ** 3) // (1024 * 1024))
-    if root not in open("/proc/mounts").read():
+    size_mb = int((total * 1.15 + 2 * 1000 ** 3) // (1024 * 1024))
+    mounts_txt = open("/proc/mounts").read() if os.path.exists("/proc/mounts") else ""
+    if root not in mounts_txt:
         rc = sh(f"mount -t tmpfs -o size={size_mb}M,mode=0755 tmpfs {root}", check=False, quiet=True)
         if rc:
             print("  model store: tmpfs mount failed -> disk", flush=True)
+            _reset_store_globals_to_disk()
             return None
     else:
         # Colab containers disallow `mount -o remount` on an already-mounted tmpfs.
@@ -371,14 +497,12 @@ def setup_model_store(plan):
             ram_free = shutil.disk_usage(root).free
         except OSError:
             ram_free = 0
-        needed_delta = sum(
-            int((m.get("size_gb") or 0) * 1e9)
-            for m in plan["models"]
-            if not os.path.exists(f"{root}/models/{m['dest']}")
-        )
-        min_free = int(needed_delta * 1.1) + (1 * 1000 ** 3)
+        min_free = int(needed_delta * 1.15) + (1 * 1000 ** 3)
         if ram_free < min_free:
             print(f"  model store: existing {root} free {ram_free / 1e9:.1f} GB < {min_free / 1e9:.1f} GB needed -> disk", flush=True)
+            _reset_store_globals_to_disk()
+            if not is_fetch:
+                evacuate_ram_models_to_disk(root)
             return None
         try:
             probe = f"{root}/.kit_rw_probe"
@@ -387,6 +511,9 @@ def setup_model_store(plan):
             os.unlink(probe)
         except OSError:
             print(f"  model store: existing {root} is not writable -> disk", flush=True)
+            _reset_store_globals_to_disk()
+            if not is_fetch:
+                evacuate_ram_models_to_disk(root)
             return None
     os.makedirs(f"{root}/models", exist_ok=True)
     actual_gb = shutil.disk_usage(root).total / (1024 ** 3)
@@ -508,18 +635,27 @@ class Downloads:
         if self._stopped.is_set():
             return
         src = next(x for x in self.models if x["id"] == first_id)
-        src_target = self._ram_target(src) or f"{COMFY}/models/{src['dest']}"
+        ram_cand = f"{STORE_ROOT}/models/{src['dest']}" if STORE_ROOT else ""
+        src_target = ram_cand if (ram_cand and os.path.exists(ram_cand)) else f"{COMFY}/models/{src['dest']}"
         dst = f"{COMFY}/models/{m['dest']}"
         if not os.path.isdir(COMFY):
             with self.lock:
                 self.pending_links.append((src_target, dst))
         else:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(dst) and not os.path.exists(dst):
+                os.unlink(dst)
             if not (os.path.islink(dst) or os.path.exists(dst)):
+                disk_src = f"{COMFY}/models/{src['dest']}"
                 if os.path.exists(src_target):
                     os.symlink(src_target, dst)
-                elif os.path.exists(f"{COMFY}/models/{src['dest']}"):
-                    os.link(f"{COMFY}/models/{src['dest']}", dst)
+                elif os.path.exists(disk_src):
+                    os.link(disk_src, dst)
+                else:
+                    err = f"duplicate-sha source missing for {m['dest']} (expected {src_target})"
+                    with self.lock:
+                        self.errors.append(f"{m['id']}: {err}")
+                    raise RuntimeError(err)
         self._finish(m)
 
     def _pauser(self):
@@ -539,7 +675,8 @@ class Downloads:
             print(f"  background downloads {'paused: prompt running' if want else 'resumed'}", flush=True)
 
     def _hf(self, m, repo, rev, fname, dst):
-        tmp = f"{HF_TMP}/{m['id']}"
+        use_disk_tmp = bool(STORE_ROOT and _path_is_under(HF_TMP, STORE_ROOT) and not _path_is_under(dst, STORE_ROOT))
+        tmp = f"{DISK_HF_TMP if use_disk_tmp else HF_TMP}/{m['id']}"
         pausable = not m.get("core")
         attempt = 0
         while not self._stopped.is_set():
@@ -621,17 +758,22 @@ class Downloads:
         shutil.rmtree(tmp, ignore_errors=True)
 
     def _ram_target(self, m):
-        """Where this file should really live: the RAM store when it fits, the disk otherwise."""
+        """Where this file should really live: the RAM store when both tmpfs space and runtime RAM reserve fit, disk otherwise."""
         if not STORE_ROOT:
             return None
+        cand = f"{STORE_ROOT}/models/{m['dest']}"
+        if os.path.exists(cand):
+            return cand
         try:
             free = shutil.disk_usage(STORE_ROOT).free
         except OSError:
             return None
         need = int((m.get("size_gb") or 0) * 1e9 * 1.15) + 1 * 1000 ** 3
-        if free > need:
-            return f"{STORE_ROOT}/models/{m['dest']}"
-        return None
+        if free <= need:
+            return None
+        if mem_available() < need + runtime_ram_reserve_bytes(self.total):
+            return None
+        return cand
 
     def _link(self, target, dst):
         if not os.path.isdir(COMFY):
@@ -660,6 +802,8 @@ class Downloads:
         dst = f"{COMFY}/models/{m['dest']}"
         target = self._ram_target(m) or dst
         os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.islink(target) and not os.path.exists(target):
+            os.unlink(target)
         if os.path.exists(target):
             if target != dst:
                 self._link(target, dst)
@@ -805,7 +949,7 @@ def _slot_type_for(wname, node=None):
         return "BOOLEAN"
     if wname in ("denoise", "fps", "frame_rate", "cfg", "megapixels", "resize_type.megapixels", "strength"):
         return "FLOAT"
-    if wname in ("choice", "aspect_ratio", "file"):
+    if wname in ("choice", "aspect_ratio", "file", "vae_name"):
         return "COMBO"
     # Ambiguous generic names (e.g. "value", "value_1") depend on the backing Primitive / Math node
     if isinstance(node, dict):
@@ -931,6 +1075,9 @@ def decorate_app_nodes(g, wf):
         elif wname in ("aspect_ratio", "megapixels"):
             default_label = "画幅比例 (Aspect Ratio)" if wname == "aspect_ratio" else "分辨率百万像素 (Megapixels)"
             new_title = "分辨率选择 (Resolution)"
+        elif wname == "vae_name":
+            default_label = "视频解码器 (Video Decoder)"
+            new_title = "视频解码器 (Video Decoder)"
 
         label = custom_label or default_label
         if custom_label and wname not in ("width", "height", "batch_size", "length", "aspect_ratio", "megapixels"):
@@ -939,7 +1086,7 @@ def decorate_app_nodes(g, wf):
         generic_titles = {"", "none", "prompt", "cliptextencode", "clip text encode (positive prompt)",
                           "clip text encode (negative prompt)", "clip text encode ( negative prompt)",
                           "primitivestringmultiline", "primitiveint", "emptyflux2latentimage", "emptysd3latentimage",
-                          "randomnoise", "basicscheduler", "loadimage", "customcombo",
+                          "randomnoise", "basicscheduler", "loadimage", "customcombo", "vaeloader", "load vae",
                           "emptyhunyuanlatentvideo", "wan22imagetovideolatent", "emptyltxvlatentvideo", "ltxvimgtovideo",
                           "createvideo", "ksampler", "samplercustom", "图像尺寸 (image size)"}
         if not is_subgraph and new_title and (not curr_title or curr_lower in generic_titles):
@@ -1152,6 +1299,32 @@ def _attach_continuation_color_transfer(g, wf):
     return wf
 
 
+def _sync_subgraph_override(g, node, widx, new_val):
+    """Mirror a top-level SubgraphNode widget override onto its single-widget inner target node."""
+    ntype = str(node.get("type") or "")
+    if not re.fullmatch(r"[0-9a-f-]{36}", ntype):
+        return
+    wvals = node.get("widgets_values") or []
+    for sg in (g.get("definitions") or {}).get("subgraphs") or []:
+        if sg.get("id") != ntype:
+            continue
+        widget_inputs = [
+            inp for inp in (sg.get("inputs") or [])
+            if inp.get("type") in ("STRING", "INT", "FLOAT", "BOOLEAN", "COMBO")
+        ]
+        if len(widget_inputs) != len(wvals) or widx >= len(widget_inputs):
+            return
+        link_ids = set(widget_inputs[widx].get("linkIds") or [])
+        if not link_ids:
+            return
+        inner_by_id = {sn.get("id"): sn for sn in (sg.get("nodes") or [])}
+        for lk in sg.get("links") or []:
+            if isinstance(lk, dict) and lk.get("id") in link_ids:
+                target = inner_by_id.get(lk.get("target_id"))
+                if target and isinstance(target.get("widgets_values"), list) and len(target["widgets_values"]) == 1:
+                    target["widgets_values"][0] = new_val
+
+
 def prepare_workflow(wf, data, default_view):
     """Apply declared filename overrides and ComfyUI App-mode metadata; graph otherwise untouched."""
     g = png_workflow(data) if wf["format"] == "png" else json.loads(data)
@@ -1161,6 +1334,7 @@ def prepare_workflow(wf, data, default_view):
         if not n or len(n.get("widgets_values") or []) <= o["widget_index"]:
             raise RuntimeError(f"{wf['id']}: override target {o} not found (upstream workflow changed?)")
         n["widgets_values"][o["widget_index"]] = o["value"]
+        _sync_subgraph_override(g, n, o["widget_index"], o["value"])
     remap_models(g, PLAN.get("model_aliases") or {})
     _bypass_uninstalled_loras(g, wf)
     wf = _attach_controlnet_ref_image(g, wf)
@@ -1248,6 +1422,80 @@ from server import PromptServer
 HB = "/content/kit_heartbeat"
 KIT = "/content/ComfyUI/user/default/kit.json"
 COMFY = "/content/ComfyUI"
+LOG_DIR = "/content/kit_logs"
+LAST_CRASH = "/content/.kit_last_crash.json"
+
+
+def _read_incremental_lines(path, raw_off, max_chunk=32768):
+    if not os.path.isfile(path):
+        return [], 0
+    try:
+        sz = os.path.getsize(path)
+    except OSError:
+        return [], 0
+    try:
+        off = int(raw_off)
+    except (TypeError, ValueError):
+        off = -1
+    if off < 0 or off > sz:
+        off = max(0, sz - 16384)
+    if off >= sz:
+        return [], sz
+    read_start = max(off, sz - max_chunk)
+    try:
+        with open(path, "rb") as f:
+            f.seek(read_start)
+            chunk = f.read(sz - read_start)
+    except OSError:
+        return [], off
+    if not chunk:
+        return [], read_start
+    last_nl = chunk.rfind(b"\\n")
+    if last_nl < 0:
+        if len(chunk) < 4096:
+            return [], read_start
+        consumed = chunk
+        next_off = read_start + len(chunk)
+    else:
+        consumed = chunk[: last_nl + 1]
+        next_off = read_start + last_nl + 1
+    text = consumed.decode("utf-8", errors="replace")
+    lines = []
+    for raw_line in text.split("\\n"):
+        seg = raw_line.rstrip("\\r").rsplit("\\r", 1)[-1].rstrip()
+        if seg:
+            lines.append(seg[:1200])
+    return lines[-160:], next_off
+
+
+def _collect_telemetry():
+    out = {}
+    try:
+        mem = {}
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in ("MemTotal:", "MemAvailable:"):
+                    mem[parts[0][:-1]] = int(parts[1]) * 1024
+        tot = mem.get("MemTotal", 0)
+        avail = mem.get("MemAvailable", 0)
+        if tot > 0:
+            out["ram_total_gb"] = round(tot / (1024 ** 3), 2)
+            out["ram_avail_gb"] = round(avail / (1024 ** 3), 2)
+            out["ram_used_gb"] = round(max(0, tot - avail) / (1024 ** 3), 2)
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free_b, total_b = torch.cuda.mem_get_info()
+            if total_b > 0:
+                out["vram_total_gb"] = round(total_b / (1024 ** 3), 2)
+                out["vram_used_gb"] = round(max(0, total_b - free_b) / (1024 ** 3), 2)
+    except Exception:
+        pass
+    return out
+
 
 @PromptServer.instance.routes.post("/kit/heartbeat")
 @PromptServer.instance.routes.get("/kit/heartbeat")
@@ -1265,6 +1513,33 @@ async def _hb(request):
     except Exception:
         pass
     return web.json_response({"ok": True})
+
+
+@PromptServer.instance.routes.get("/kit/logs")
+async def _kit_logs(request):
+    try:
+        open(HB, "w").write(str(time.time()))
+    except Exception:
+        pass
+    c_off_raw = request.query.get("comfy_off", "0")
+    w_off_raw = request.query.get("wd_off", "0")
+    comfy_lines, next_c_off = _read_incremental_lines(f"{LOG_DIR}/comfyui.log", c_off_raw)
+    wd_lines, next_w_off = _read_incremental_lines(f"{LOG_DIR}/watchdog.log", w_off_raw)
+    last_crash = None
+    if os.path.isfile(LAST_CRASH):
+        try:
+            last_crash = json.loads(open(LAST_CRASH, "r", encoding="utf-8", errors="replace").read())
+        except Exception:
+            last_crash = None
+    return web.json_response({
+        "ok": True,
+        "comfy_lines": comfy_lines,
+        "comfy_off": next_c_off,
+        "watchdog_lines": wd_lines,
+        "wd_off": next_w_off,
+        "telemetry": _collect_telemetry(),
+        "last_crash": last_crash,
+    })
 
 @web.middleware
 async def _touch_hb_mw(request, handler):
@@ -1447,14 +1722,29 @@ def start_tunnel(force_activate=False):
             fail("cloudflared failed to stay running after tunnel activation")
 
 
+def _active_plan():
+    p = os.environ.get("KIT_PLAN", _PLAN_PATH)
+    if p and os.path.isfile(p):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and loaded.get("comfyui"):
+                return loaded
+        except Exception:
+            pass
+    return PLAN
+
+
 def comfy_cmd():
+    plan_now = _active_plan()
+    comfy_cfg = plan_now.get("comfyui") or {}
     args = ["python", "main.py", "--listen", "127.0.0.1", "--port", str(PORT), "--disable-auto-launch"]
-    emp = PLAN["comfyui"].get("extra_model_paths")
+    emp = comfy_cfg.get("extra_model_paths")
     if emp:
         path = f"{COMFY}/extra_model_paths.kit.yaml"
         json.dump(emp, open(path, "w"))  # JSON is valid YAML
         args += ["--extra-model-paths-config", path]
-    args += list(PLAN["comfyui"].get("args") or [])
+    args += list(comfy_cfg.get("args") or [])
     return args
 
 
@@ -1472,6 +1762,135 @@ def _is_comfy_busy() -> bool:
 
 
 WATCHDOG_PID_FILE = "/content/.kit_watchdog.pid"
+SWITCH_LOCK_FILE = "/content/.kit_switching"
+LAST_CRASH_FILE = "/content/.kit_last_crash.json"
+WATCHDOG_POLL_S = 10
+MAX_COMFY_REVIVES_IN_WINDOW = 3
+COMFY_REVIVE_WINDOW_S = 300
+
+
+def _comfy_proc_alive() -> bool:
+    return os.system("pgrep -f 'main.py --listen' > /dev/null 2>&1") == 0
+
+
+def _tail_log_lines(path: str, max_lines: int = 20) -> list[str]:
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            sz = f.tell()
+            f.seek(max(0, sz - 16384))
+            raw = f.read().decode("utf-8", errors="replace")
+        out = []
+        for ln in raw.split("\n"):
+            s = ln.rstrip("\r").rsplit("\r", 1)[-1].strip()
+            if s:
+                out.append(s[:600])
+        return out[-max_lines:]
+    except OSError:
+        return []
+
+
+def _diagnose_comfy_crash(log_path: str) -> tuple[str, list[str]]:
+    tail = _tail_log_lines(log_path, max_lines=20)
+    joined = "\n".join(tail).lower()
+    dmesg_oom = False
+    try:
+        res = subprocess.run(
+            ["bash", "-lc", "dmesg -T 2>/dev/null | grep -iE 'oom|killed process|out of memory' | tail -3"],
+            capture_output=True, timeout=3, check=False,
+        )
+        dmesg_txt = (res.stdout or b"").decode("utf-8", errors="replace").lower()
+        if dmesg_txt and any(k in dmesg_txt for k in ("killed process", "out of memory", "oom")):
+            dmesg_oom = True
+    except Exception:
+        pass
+    avail_gb = round(mem_available() / (1024 ** 3), 2)
+    if "cuda out of memory" in joined or "torch.outofmemoryerror" in joined:
+        reason = "GPU 显存耗尽 (CUDA Out of Memory)"
+    elif dmesg_oom or "can't allocate memory" in joined or "defaultcpuallocator" in joined or "memoryerror" in joined:
+        reason = "主机系统内存耗尽被终止 (Linux OOM / MemoryError)"
+    elif "traceback (most recent call last)" in joined or "segmentation fault" in joined:
+        reason = "Python 运行异常或扩展崩溃退出"
+    else:
+        reason = f"进程被系统强制终止 (疑似主机内存峰值耗尽 SIGKILL，当前剩余可用内存 {avail_gb} GB)"
+    return reason, tail[-8:]
+
+
+def _launch_comfy_background(append_log: bool = False):
+    cfg = (_active_plan().get("comfyui")) or {}
+    cenv = {**os.environ, **{k: str(v) for k, v in (cfg.get("env") or {}).items()}}
+    cenv.pop("CF_TUNNEL_TOKEN", None)
+    cenv.pop("HF_TOKEN", None)
+    os.makedirs(LOG, exist_ok=True)
+    mode = "a" if append_log else "w"
+    log_fh = open(f"{LOG}/comfyui.log", mode, encoding="utf-8", errors="replace")
+    if append_log:
+        log_fh.write(f"\n--- [watchdog] restarting ComfyUI at {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+        log_fh.flush()
+    return subprocess.Popen(
+        comfy_cmd(), cwd=COMFY, env=cenv, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
+    )
+
+
+def check_and_revive_comfyui(revive_timestamps: list[float], now_fn=time.time) -> str:
+    """Check if ComfyUI died outside an in-place switch; diagnose and auto-revive with rate limiting."""
+    if os.path.exists(SWITCH_LOCK_FILE):
+        return "switching"
+    if _comfy_proc_alive() or up():
+        return "alive"
+    now = float(now_fn())
+    reason, tail = _diagnose_comfy_crash(f"{LOG}/comfyui.log")
+    avail_gb = round(mem_available() / (1024 ** 3), 2)
+    revive_timestamps[:] = [t for t in revive_timestamps if now - t < COMFY_REVIVE_WINDOW_S]
+    attempt = len(revive_timestamps) + 1
+    crash_record = {
+        "ts": round(now, 3),
+        "reason": reason,
+        "mem_avail_gb": avail_gb,
+        "revive_attempt": attempt,
+        "tail": tail,
+    }
+    try:
+        tmp_c = f"{LAST_CRASH_FILE}.tmp"
+        with open(tmp_c, "w", encoding="utf-8") as f:
+            json.dump(crash_record, f, ensure_ascii=False)
+        os.replace(tmp_c, LAST_CRASH_FILE)
+    except OSError:
+        pass
+
+    if len(revive_timestamps) >= MAX_COMFY_REVIVES_IN_WINDOW:
+        print(
+            f"[watchdog] ERROR ComfyUI 5分钟内连续异常退出已达 {MAX_COMFY_REVIVES_IN_WINDOW} 次 ({reason})，"
+            "已停止自动拉起以防死循环，请检查工作流配置或手动重启实例",
+            flush=True,
+        )
+        return "rate_limited"
+
+    revive_timestamps.append(now)
+    print(
+        f"[watchdog] ERROR ComfyUI 进程异常退出 ({reason}，当前可用系统内存 {avail_gb} GB)，"
+        f"正在自动重启恢复服务 (第 {attempt}/{MAX_COMFY_REVIVES_IN_WINDOW} 次)…",
+        flush=True,
+    )
+    t_rev = now_fn()
+    try:
+        _launch_comfy_background(append_log=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[watchdog] ERROR 自动启动 ComfyUI 进程失败: {exc!r}", flush=True)
+        return "spawn_failed"
+
+    for _ in range(45):
+        if os.path.exists(SWITCH_LOCK_FILE):
+            return "switching"
+        if up():
+            dt = round(max(0.1, float(now_fn()) - float(t_rev)), 1)
+            print(f"[watchdog] INFO ComfyUI 自动重启成功，服务已恢复就绪 (耗时 {dt}s)", flush=True)
+            return "revived"
+        time.sleep(1)
+    print("[watchdog] WARN ComfyUI 自动重启已发起，等待端口 8188 完成初始化…", flush=True)
+    return "booting"
 
 
 def _watchdog_running():
@@ -1483,16 +1902,36 @@ def _watchdog_running():
         return False
 
 
-def spawn_watchdog():
-    """Run the gate-loss watchdog in its own process.
+def stop_watchdog():
+    try:
+        if os.path.isfile(WATCHDOG_PID_FILE):
+            pid = int(open(WATCHDOG_PID_FILE).read().strip())
+            if pid != os.getpid():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            os.unlink(WATCHDOG_PID_FILE)
+    except Exception:
+        pass
+
+
+def spawn_watchdog(restart: bool = False) -> bool:
+    """Run the gate-loss & auto-revive watchdog in its own process.
 
     The watchdog has to outlive setup.py: setup.py returns as soon as ComfyUI is ready so the
     Jupyter kernel stays free for follow-up execs (the gate's heartbeat and the on-demand fetch
     both need the kernel). A separate process keeps the cost guard alive.
     """
-    if _watchdog_running():
-        return
-    env = {**os.environ, "KIT_WATCHDOG_ONLY": "1", "KIT_T0": str(T0)}
+    if restart:
+        stop_watchdog()
+    elif _watchdog_running():
+        return True
+    os.makedirs(LOG, exist_ok=True)
+    # Preserve original session T0 across in-place switches
+    prev_t0 = os.environ.get("KIT_T0")
+    t0_str = str(prev_t0) if prev_t0 else str(T0)
+    env = {**os.environ, "KIT_WATCHDOG_ONLY": "1", "KIT_T0": t0_str}
     try:
         p = subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=env,
                              stdout=open(f"{LOG}/watchdog.log", "w"), stderr=subprocess.STDOUT,
@@ -1501,8 +1940,10 @@ def spawn_watchdog():
             open(WATCHDOG_PID_FILE, "w").write(str(p.pid))
         except OSError:
             pass
+        return True
     except Exception as e:  # noqa: BLE001
         print(f"[watchdog] spawn failed: {e!r}", flush=True)
+        return False
 
 
 def watchdog():
@@ -1511,13 +1952,18 @@ def watchdog():
     t0 = float(os.environ.get("KIT_T0", T0))
     open(HB_FILE, "w").write(str(time.time()))
     consecutive_overdue = 0
+    last_hb_eval = time.time()
+    revive_timestamps: list[float] = []
     while True:
-        time.sleep(60)
+        time.sleep(WATCHDOG_POLL_S)
         # Revive cloudflared if process died (only once tunnel activation is enabled)
         tunnel_active = (not PLAN.get("defer_tunnel")) or os.path.exists("/content/.tunnel_enabled")
         if tunnel_active and os.path.exists("/content/.cf_token") and os.system("pgrep -f 'cloudflared tunnel' > /dev/null") != 0:
-            print("[watchdog] cloudflared died; restarting tunnel", flush=True)
+            print("[watchdog] WARN cloudflared died; restarting tunnel", flush=True)
             start_tunnel()
+
+        # Diagnose & auto-revive ComfyUI if main.py exited unexpectedly (e.g. Linux OOM SIGKILL)
+        check_and_revive_comfyui(revive_timestamps)
 
         try:
             if os.path.exists("/content/.max_session_s"):
@@ -1527,30 +1973,36 @@ def watchdog():
         except Exception:
             pass
 
-        if time.time() - t0 > max_s:
-            print("[watchdog] session over limit; releasing VM", flush=True)
+        now = time.time()
+        if now - t0 > max_s:
+            print("[watchdog] INFO session over limit; releasing VM", flush=True)
             break
+
+        # Evaluate gate heartbeat loss on a 60s cadence so 2-phase verification timing is unchanged
+        if now - last_hb_eval < 60:
+            continue
+        last_hb_eval = now
 
         try:
             last = float(open(HB_FILE).read())
         except Exception:
-            last = time.time()
+            last = now
 
         # Gate heartbeat check with two-phase verification (2 次检测)
-        if time.time() - last > lost:
+        if now - last > lost:
             # Check 1: If ComfyUI is generating images, do not release
             if _is_comfy_busy():
-                print("[watchdog] gate heartbeat overdue but ComfyUI is generating; extending lease", flush=True)
+                print("[watchdog] INFO gate heartbeat overdue but ComfyUI is generating; extending lease", flush=True)
                 open(HB_FILE, "w").write(str(time.time()))
                 consecutive_overdue = 0
                 continue
 
             consecutive_overdue += 1
-            print(f"[watchdog] gate heartbeat overdue check ({consecutive_overdue}/2)", flush=True)
+            print(f"[watchdog] WARN gate heartbeat overdue check ({consecutive_overdue}/2)", flush=True)
             if consecutive_overdue < 2:
                 continue
 
-            print("[watchdog] gate lost confirmed after 2 consecutive checks; releasing VM", flush=True)
+            print("[watchdog] ERROR gate lost confirmed after 2 consecutive checks; releasing VM", flush=True)
             break
         else:
             consecutive_overdue = 0
@@ -1645,8 +2097,8 @@ def _prune_unused_models(keep_dests, extra_roots=None):
             candidates.append(r)
     if STORE_ROOT and os.path.isdir(f"{STORE_ROOT}/models"):
         candidates.append(f"{STORE_ROOT}/models")
-    if os.path.isdir("/mnt/ram/models"):
-        candidates.append("/mnt/ram/models")
+    if os.path.isdir(f"{RAM_STORE_DIR}/models"):
+        candidates.append(f"{RAM_STORE_DIR}/models")
     comfy_models = f"{COMFY}/models"
     if os.path.isdir(comfy_models):
         candidates.append(comfy_models)
@@ -1681,24 +2133,8 @@ def _prune_unused_models(keep_dests, extra_roots=None):
     if removed_bytes > 0:
         print(f"  pruned {removed_bytes / 1e9:.2f} GB of unused model weights before switch", flush=True)
     if not extra_roots:
-        for hf_dir in ("/mnt/ram/hf", "/content/hf"):
-            if not os.path.isdir(hf_dir):
-                continue
-            try:
-                entries = os.listdir(hf_dir)
-            except OSError:
-                continue
-            for entry in entries:
-                if entry.startswith("node_"):
-                    continue
-                epath = os.path.join(hf_dir, entry)
-                try:
-                    if os.path.isdir(epath) and not os.path.islink(epath):
-                        shutil.rmtree(epath, ignore_errors=True)
-                    else:
-                        os.unlink(epath)
-                except OSError:
-                    pass
+        for hf_dir in (f"{RAM_STORE_DIR}/hf", DISK_HF_TMP):
+            _purge_hf_staging_dir(hf_dir)
 
 
 def _verify_downloaded_models(models):
@@ -1737,7 +2173,16 @@ def main():
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"  # tqdm bars flood the wake-page log
 
     with Stage("bootstrap"):
+        try:
+            os.unlink(LAST_CRASH_FILE)
+        except FileNotFoundError:
+            pass
+        try:
+            open(SWITCH_LOCK_FILE, "w").write(str(time.time()))
+        except OSError:
+            pass
         if is_switch:
+            stop_watchdog()
             print(f"In-place profile switch -> {PLAN.get('profile')}: stopping current ComfyUI …", flush=True)
             _stop_comfyui_for_switch()
             _prune_unused_models({m["dest"] for m in PLAN.get("models") or []})
@@ -1819,11 +2264,7 @@ def main():
     # can show it as a concurrent step instead of a serial one
     print("KIT_PARALLEL booting start", flush=True)
     t_comfy = time.time()
-    cenv = {**os.environ, **{k: str(v) for k, v in (cfg.get("env") or {}).items()}}
-    cenv.pop("CF_TUNNEL_TOKEN", None)
-    cenv.pop("HF_TOKEN", None)
-    subprocess.Popen(comfy_cmd(), cwd=COMFY, env=cenv, stdout=open(f"{LOG}/comfyui.log", "w"),
-                     stderr=subprocess.STDOUT, start_new_session=True)
+    _launch_comfy_background(append_log=False)
     ts("download_wait")
     with Stage("download"):
         required_models = [m for m in PLAN["models"] if m.get("core")] if PLAN.get("fast_start", True) else list(PLAN["models"])
@@ -1840,16 +2281,20 @@ def main():
             sh(f"tail -40 {LOG}/comfyui.log", check=False)
             raise RuntimeError("ComfyUI did not start")
         sh(f"grep -iE 'IMPORT FAILED|Traceback' {LOG}/comfyui.log | tail -10", check=False, quiet=True)
+    try:
+        os.unlink(SWITCH_LOCK_FILE)
+    except FileNotFoundError:
+        pass
     # report the real boot time (it ran in parallel with the download, not after it)
     TIMES["comfy_boot"] = round(time.time() - t_comfy, 1)
     print(f"KIT_PARALLEL booting done {TIMES['comfy_boot']}", flush=True)
-    if not any(t.name == "kit_watchdog" for t in threading.enumerate()):
-        threading.Thread(target=watchdog, name="kit_watchdog", daemon=True).start()
     if PLAN.get("smoke"):
         with Stage("smoke"):
             smoke()
     ts("ready")
-    spawn_watchdog()
+    if not spawn_watchdog(restart=is_switch):
+        if not any(t.name == "kit_watchdog" for t in threading.enumerate()):
+            threading.Thread(target=watchdog, name="kit_watchdog", daemon=True).start()
     print("KIT_READY " + json.dumps({"total_s": round(time.time() - T0), "stages": TIMES,
                                      "background_downloads": len(PLAN["models"]) - dl.files_done,
                                      "keepalive": "gate-heartbeat"}), flush=True)
@@ -1873,3 +2318,8 @@ if __name__ == "__main__":
             main()
         except KitAbort:
             pass
+        finally:
+            try:
+                os.unlink(SWITCH_LOCK_FILE)
+            except FileNotFoundError:
+                pass

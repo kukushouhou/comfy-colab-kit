@@ -422,21 +422,24 @@ def test_minimax_h3_video_per_gpu_vae_and_megapixels():
 
     plan_a100 = build_plan(p, s, actual_accelerator="A100")
     a100_models = {m["id"] for m in plan_a100["models"]}
-    assert "video-vae-fp16" in a100_models and "video-vae-int8" not in a100_models
+    assert {"sol-vae-fp16", "video-vae-fp16"} <= a100_models
+    assert not ({"sol-vae-int8", "video-vae-int8"} & a100_models)
     assert plan_a100["model_aliases"]["minimax_h3_video_vae_int8_convrot.safetensors"] == "minimax_h3_video_vae_fp16.safetensors"
     assert plan_a100["model_aliases"]["qwen3vl_32b_minimax_h3_int4_convrot.safetensors"] == "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
     for wid in ("h3-r2v", "h3-i2v", "h3-extend", "h3-extender-latent", "h3-controlnet"):
         assert _wf_mp(plan_a100, wid) == 0.8
 
     plan_g4 = build_plan(p, s, actual_accelerator="G4")
-    assert "video-vae-fp16" in {m["id"] for m in plan_g4["models"]}
+    assert {"sol-vae-fp16", "video-vae-fp16"} <= {m["id"] for m in plan_g4["models"]}
     for wid in ("h3-r2v", "h3-i2v", "h3-extend", "h3-extender-latent", "h3-controlnet"):
         assert _wf_mp(plan_g4, wid) == 0.9
 
     plan_l4 = build_plan(p, s, actual_accelerator="L4")
     l4_models = {m["id"] for m in plan_l4["models"]}
-    assert "video-vae-int8" in l4_models and "video-vae-fp16" not in l4_models
+    assert {"sol-vae-int8", "video-vae-int8"} <= l4_models
+    assert not ({"sol-vae-fp16", "video-vae-fp16"} & l4_models)
     assert "dit-triprism-w6a8" in l4_models and "dit-triprism-int8" not in l4_models
+    assert plan_l4["model_aliases"]["minimax_h3_sol_vae_fp16.safetensors"] == "minimax_h3_sol_vae_int8_convrot.safetensors"
     assert plan_l4["model_aliases"]["minimax_h3_video_vae_fp16.safetensors"] == "minimax_h3_video_vae_int8_convrot.safetensors"
     for wid in ("h3-r2v", "h3-i2v", "h3-extend", "h3-extender-latent", "h3-controlnet"):
         assert _wf_mp(plan_l4, wid) == 0.4

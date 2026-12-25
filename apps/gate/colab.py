@@ -49,6 +49,7 @@ class ColabRunner(Protocol):
         return False
 
     async def touch_heartbeat(self, name: str) -> bool: ...
+    async def inspect_runtime_logs(self, name: str, comfy_off: int = 0, wd_off: int = 0) -> dict[str, Any]: ...
 
 
 class ColabCLI:
@@ -221,6 +222,65 @@ class ColabCLI:
         except Exception as e:
             log.warning("touch_heartbeat via colab exec failed: %s", e)
             return False
+
+    async def inspect_runtime_logs(self, name: str, comfy_off: int = 0, wd_off: int = 0) -> dict[str, Any]:
+        """Fallback kernel inspection used when ComfyUI HTTP (:8188 / tunnel) returns 502 or is unreachable."""
+        code = f"""
+import json, os, time
+alive = os.system("pgrep -f 'main.py --listen' > /dev/null 2>&1") == 0
+def _inc(p, off, proc_alive=True):
+    if not os.path.isfile(p): return [], 0
+    try:
+        sz = os.path.getsize(p)
+        off = max(0, sz - 16384) if (off < 0 or off > sz) else off
+        if off >= sz: return [], sz
+        st = max(off, sz - 32768)
+        with open(p, 'rb') as f:
+            f.seek(st); ch = f.read(sz - st)
+    except OSError:
+        return [], max(0, off)
+    if not ch: return [], st
+    nl = ch.rfind(b'\\n')
+    if nl < 0:
+        if proc_alive and len(ch) < 4096: return [], st
+        consumed, next_off = ch, st + len(ch)
+    else:
+        consumed, next_off = ch[:nl+1], st + nl + 1
+    txt = consumed.decode('utf-8', errors='replace')
+    return [ln.rstrip('\\r').rsplit('\\r', 1)[-1].rstrip()[:1200] for ln in txt.split('\\n') if ln.strip()][-120:], next_off
+c_lines, c_off = _inc('/content/kit_logs/comfyui.log', {int(comfy_off)}, alive)
+w_lines, w_off = _inc('/content/kit_logs/watchdog.log', {int(wd_off)}, True)
+crash = None
+if os.path.isfile('/content/.kit_last_crash.json'):
+    try: crash = json.loads(open('/content/.kit_last_crash.json', encoding='utf-8', errors='replace').read())
+    except Exception: crash = None
+tel = {{}}
+try:
+    m = {{}}
+    for ln in open('/proc/meminfo'):
+        ps = ln.split()
+        if len(ps) >= 2 and ps[0] in ('MemTotal:', 'MemAvailable:'): m[ps[0][:-1]] = int(ps[1]) * 1024
+    if m.get('MemTotal'):
+        tel['ram_total_gb'] = round(m['MemTotal'] / (1024**3), 2)
+        tel['ram_avail_gb'] = round(m.get('MemAvailable', 0) / (1024**3), 2)
+        tel['ram_used_gb'] = round(max(0, m['MemTotal'] - m.get('MemAvailable', 0)) / (1024**3), 2)
+except Exception: pass
+try: open('/content/kit_heartbeat', 'w').write(str(time.time()))
+except Exception: pass
+print('KIT_DIAG_JSON ' + json.dumps({{'ok': True, 'comfy_alive': alive, 'comfy_lines': c_lines, 'comfy_off': c_off, 'watchdog_lines': w_lines, 'wd_off': w_off, 'telemetry': tel, 'last_crash': crash}}))
+"""
+        try:
+            out = await self.exec_quick(name, code, timeout_s=20)
+            for ln in reversed((out or "").splitlines()):
+                s = ln.strip()
+                if s.startswith("KIT_DIAG_JSON "):
+                    parsed = json.loads(s[len("KIT_DIAG_JSON "):])
+                    if isinstance(parsed, dict):
+                        return parsed
+        except Exception as e:  # noqa: BLE001
+            log.warning("inspect_runtime_logs(%s) failed: %s", name, e)
+            return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": "no_diag_payload"}
 
 
 _FATAL_AUTH_PHRASES = (

@@ -54,6 +54,16 @@
     upgGpuProfiles: loadSavedMap("kit.upg_gpu_profiles"),
     cascadeCtx: null,
     sessOpen: false,
+    sessTab: "overview", // 'overview' | 'logs'
+    sessLogFilter: "all", // 'all' | 'err' | 'comfyui' | 'watchdog'
+    sessLogQuery: "",
+    sessLogWrap: true,
+    sessLogPullBusy: false,
+    runtimeLogs: [],
+    unseenLogErrors: 0,
+    _logSeq: 0,
+    _prevSessionState: "",
+    _prevSessionStarted: null,
     sessExtVal: "45",
     sessExtUnit: "min",
     sessExtBusy: false,
@@ -1067,6 +1077,225 @@
     }
   }
 
+  function parseRuntimeLogEntry(rawLine, isLive = false) {
+    const raw = String(rawLine ?? "").replace(/\r$/, "");
+    if (!raw.trim()) return null;
+    let rest = raw.trim();
+    let ts = "";
+    let src = "system";
+
+    const tsMatch = rest.match(/^\[(\d{2}:\d{2}:\d{2})\]\s*(.*)$/);
+    if (tsMatch) {
+      ts = tsMatch[1];
+      rest = tsMatch[2];
+    } else if (isLive) {
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      ts = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    } else {
+      ts = isZh() ? "启动" : "Boot";
+    }
+
+    const srcMatch = rest.match(/^\[(comfyui|watchdog|system|upgrade)\]\s*(.*)$/i);
+    if (srcMatch) {
+      const tag = srcMatch[1].toLowerCase();
+      src = tag === "upgrade" ? "system" : tag;
+      rest = srcMatch[2];
+    }
+
+    let lvl = "INFO";
+    const lvlPrefix = rest.match(/^(ERROR|WARN|WARNING|INFO)\b[:\s-]*(.*)$/i);
+    if (lvlPrefix) {
+      const p = lvlPrefix[1].toUpperCase();
+      lvl = p === "ERROR" ? "ERROR" : (p.startsWith("WARN") ? "WARN" : "INFO");
+      if (lvlPrefix[2]) rest = lvlPrefix[2];
+    } else if (
+      /\b(Traceback \(most recent call last\)|RuntimeError:|OutOfMemoryError|CUDA out of memory|MemoryError|DefaultCPUAllocator|SIGKILL|KIT_FAILED|IMPORT FAILED|Segmentation fault)\b/i.test(rest)
+      || /^(boot error:|switch error:|stop error:)/i.test(rest)
+    ) {
+      lvl = "ERROR";
+    } else if (/\b(WARNING|WARN)\b/i.test(rest)) {
+      lvl = "WARN";
+    }
+
+    st._logSeq += 1;
+    return {
+      id: st._logSeq,
+      ts,
+      src,
+      lvl,
+      msg: rest,
+    };
+  }
+
+  function appendRuntimeLogLine(rawLine, isLive = false) {
+    const entry = parseRuntimeLogEntry(rawLine, isLive);
+    if (!entry) return;
+    st.runtimeLogs.push(entry);
+    if (st.runtimeLogs.length > 600) {
+      st.runtimeLogs.splice(0, st.runtimeLogs.length - 600);
+    }
+    if (isLive && entry.lvl === "ERROR" && !(st.sessOpen && st.sessTab === "logs")) {
+      st.unseenLogErrors += 1;
+      const hGpu = $("h-gpu");
+      if (hGpu && currentStatus()) updateSessionHeaderPill(hGpu, currentStatus());
+    }
+    const pop = $("sess-popover");
+    if (st.sessOpen && pop && !pop.hidden) {
+      renderSessionLogSectionInPlace(pop);
+    }
+  }
+
+  function formatTelemetrySummary(s) {
+    const tel = s?.telemetry || {};
+    const parts = [];
+    if (tel.ram_used_gb != null && tel.ram_total_gb != null) {
+      parts.push(`RAM ${Number(tel.ram_used_gb).toFixed(1)}/${Number(tel.ram_total_gb).toFixed(1)}G`);
+    }
+    if (tel.vram_used_gb != null && tel.vram_total_gb != null) {
+      parts.push(`VRAM ${Number(tel.vram_used_gb).toFixed(1)}/${Number(tel.vram_total_gb).toFixed(0)}G`);
+    }
+    return parts.join(" · ");
+  }
+
+  async function pullLiveRuntimeLogs(forceRender = false) {
+    if (st.sessLogPullBusy || currentStatus()?.state !== "ready") return;
+    st.sessLogPullBusy = true;
+    const pop = $("sess-popover");
+    const refBtn = pop ? pop.querySelector("#sess-log-refresh-btn") : null;
+    if (refBtn) refBtn.disabled = true;
+    try {
+      const res = await gateApi("/_gate/logs/pull", { method: "POST" });
+      if (typeof S !== "undefined" && S && res) {
+        if (res.telemetry) S.telemetry = res.telemetry;
+        if ("last_crash" in res) S.last_crash = res.last_crash;
+      }
+    } catch (_) {
+      /* ignore transient pull error */
+    } finally {
+      st.sessLogPullBusy = false;
+      const pNow = $("sess-popover");
+      const rBtn = pNow ? pNow.querySelector("#sess-log-refresh-btn") : null;
+      if (rBtn) rBtn.disabled = false;
+      if (pNow && !pNow.hidden && currentStatus()) {
+        if (forceRender) renderSessionPopoverBody(pNow, currentStatus(), true);
+        else renderSessionLogSectionInPlace(pNow);
+      }
+    }
+  }
+
+  function openSessionPopoverLogs(defaultFilter = "") {
+    closeCascadeMenu();
+    if (typeof window.closeAllMenus === "function") window.closeAllMenus();
+    if (st.upgOpen) {
+      st.upgOpen = false;
+      const upgPop = $("upg-popover");
+      if (upgPop) upgPop.hidden = true;
+    }
+    st.sessOpen = true;
+    st.sessTab = "logs";
+    st.unseenLogErrors = 0;
+    if (defaultFilter) st.sessLogFilter = defaultFilter;
+    syncHeaderAndViewport();
+    const pop = $("sess-popover");
+    if (pop && currentStatus()) {
+      renderSessionPopoverBody(pop, currentStatus(), true);
+      positionSessionPopover();
+    }
+    pullLiveRuntimeLogs(false);
+  }
+
+  function filterRuntimeLogs(entries) {
+    const q = (st.sessLogQuery || "").trim().toLowerCase();
+    return entries.filter((r) => {
+      if (st.sessLogFilter === "err" && r.lvl !== "ERROR" && r.lvl !== "WARN") return false;
+      if (st.sessLogFilter === "comfyui" && r.src !== "comfyui") return false;
+      if (st.sessLogFilter === "watchdog" && r.src !== "watchdog" && r.src !== "system") return false;
+      if (q && !`${r.ts} ${r.src} ${r.lvl} ${r.msg}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+
+  function renderSessionLogSectionInPlace(pop) {
+    if (!pop) return;
+    const s = currentStatus();
+    const allLogs = st.runtimeLogs;
+    const errTotal = allLogs.filter((r) => r.lvl === "ERROR" || r.lvl === "WARN").length;
+
+    const badgeEl = pop.querySelector("#sess-log-err-badge");
+    if (badgeEl) {
+      if (errTotal > 0) {
+        badgeEl.textContent = String(errTotal);
+        badgeEl.hidden = false;
+      } else {
+        badgeEl.hidden = true;
+      }
+    }
+    const memEl = pop.querySelector("#sess-mem-pill");
+    if (memEl) {
+      memEl.textContent = formatTelemetrySummary(s);
+    }
+
+    const crashEl = pop.querySelector("#sess-crash-strip");
+    if (crashEl) {
+      const lc = s?.last_crash;
+      if (lc && lc.reason) {
+        const recTxt = lc.recovered
+          ? (isZh() ? "，守护进程已自动重新拉起服务。" : "; watchdog revived ComfyUI.")
+          : (isZh() ? "，守护进程正在自动重启服务…" : "; watchdog is restarting ComfyUI…");
+        crashEl.textContent = (isZh() ? `最近异常：${lc.reason}` : `Recent crash: ${lc.reason}`) + recTxt;
+        crashEl.hidden = false;
+      } else {
+        crashEl.hidden = true;
+      }
+    }
+
+    const fltWrap = pop.querySelector("#sess-log-filters");
+    if (fltWrap) {
+      const defs = [
+        { id: "all", label: isZh() ? "全部" : "All", cnt: allLogs.length },
+        { id: "err", label: isZh() ? "错误与告警" : "Errors", cnt: errTotal },
+        { id: "comfyui", label: "ComfyUI", cnt: allLogs.filter((r) => r.src === "comfyui").length },
+        { id: "watchdog", label: isZh() ? "守护与系统" : "System", cnt: allLogs.filter((r) => r.src !== "comfyui").length },
+      ];
+      fltWrap.innerHTML = defs.map((f) =>
+        `<button type="button" class="sess-log-flt ${st.sessLogFilter === f.id ? "active" : ""}" data-sess-log-flt="${f.id}">${esc(f.label)} (${f.cnt})</button>`
+      ).join("");
+      fltWrap.querySelectorAll("[data-sess-log-flt]").forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          st.sessLogFilter = btn.dataset.sessLogFlt;
+          renderSessionLogSectionInPlace(pop);
+        };
+      });
+    }
+
+    const scrollBox = pop.querySelector("#sess-log-scroll");
+    const tbody = pop.querySelector("#sess-log-tbody");
+    if (!tbody || !scrollBox) return;
+
+    const wasNearBottom = (scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight) <= 40 || scrollBox.scrollHeight === 0;
+    const filtered = filterRuntimeLogs(allLogs);
+    const wrapCls = st.sessLogWrap ? "wrap" : "nowrap";
+    tbody.innerHTML = filtered.length
+      ? filtered.map((r) => {
+          const lvlCls = r.lvl === "ERROR" ? "lvl-err" : (r.lvl === "WARN" ? "lvl-warn" : "");
+          return `
+            <tr class="${r.lvl === "ERROR" ? "is-err" : ""}">
+              <td class="sess-log-ts">${esc(r.ts)}</td>
+              <td class="sess-log-src">${esc(r.src)}</td>
+              <td class="sess-log-lvl ${lvlCls}">${esc(r.lvl)}</td>
+              <td class="sess-log-msg ${wrapCls} ${r.lvl === "ERROR" ? "msg-err" : ""}">${esc(r.msg)}</td>
+            </tr>
+          `;
+        }).join("")
+      : `<tr><td colspan="4" class="sess-log-empty">${esc(isZh() ? "暂无匹配的运行日志" : "No matching runtime logs")}</td></tr>`;
+
+    if (wasNearBottom && st.sessTab === "logs") {
+      scrollBox.scrollTop = scrollBox.scrollHeight;
+    }
+  }
+
   // ── Top-Bar Interactive Session & Compute Details Popover (#h-gpu -> #sess-popover) ──
   function fmtHumanDurationMin(mins) {
     const m = Math.max(0, Math.round(mins));
@@ -1115,6 +1344,7 @@
     const pop = $("sess-popover");
     const trig = $("h-gpu");
     if (!pop || pop.hidden || !trig) return;
+    pop.classList.toggle("logs-wide", st.sessTab === "logs");
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     if (vw <= 640) {
       const hdr = document.querySelector(".site-header");
@@ -1126,7 +1356,8 @@
       return;
     }
     const rect = trig.getBoundingClientRect();
-    const popW = Math.min(436, vw - 24);
+    const targetW = st.sessTab === "logs" ? 580 : 436;
+    const popW = Math.min(targetW, vw - 24);
     const clampedLeft = Math.max(12, Math.min(rect.left, vw - popW - 12));
     pop.style.width = `${Math.round(popW)}px`;
     pop.style.left = `${Math.round(clampedLeft)}px`;
@@ -1140,6 +1371,7 @@
     const remSec = calcLiveSessionRemainingSec(s);
     const remMins = remSec != null ? Math.max(0, Math.floor(remSec / 60)) : null;
     const isWarn = Boolean(s.warn || (remMins != null && remMins <= 10));
+    const hasErrAlert = Boolean(st.unseenLogErrors > 0 || (s.last_crash && !s.last_crash.recovered));
     const parts = [];
     if (s.accelerator) parts.push(s.accelerator);
     if (!compactMobile && s.cu && s.cu.per_hour != null) {
@@ -1150,11 +1382,12 @@
       parts.push(compactMobile ? `${remMins}m` : (isZh() ? `剩余 ${remMins}m` : `${remMins}m left`));
     }
     hGpu.classList.toggle("open", Boolean(st.sessOpen));
-    hGpu.classList.toggle("warn-ending", isWarn);
+    hGpu.classList.toggle("warn-ending", isWarn && !hasErrAlert);
+    hGpu.classList.toggle("err-alert", hasErrAlert);
     hGpu.setAttribute("aria-expanded", String(Boolean(st.sessOpen)));
-    hGpu.title = isZh() ? "点击查看实例详情、抢高配卡与加时关机" : "Session details, GPU upgrade & stop";
+    hGpu.title = isZh() ? "点击查看实例详情、运行日志、抢高配卡与加时关机" : "Session details, runtime logs, GPU upgrade & stop";
     if (parts.length) {
-      hGpu.innerHTML = `<span class="sess-live-dot"></span><span>${esc(parts.join(" · "))}</span><span class="gpu-stat-chev">${st.sessOpen ? "▴" : "▾"}</span>`;
+      hGpu.innerHTML = `<span class="sess-live-dot ${hasErrAlert ? "is-err-dot" : ""}"></span><span>${esc(parts.join(" · "))}</span><span class="gpu-stat-chev">${st.sessOpen ? "▴" : "▾"}</span>`;
       hGpu.style.display = "inline-flex";
     } else {
       hGpu.style.display = "none";
@@ -1292,16 +1525,21 @@
     );
 
     const structKey = [
-      gpu, vram, Boolean(s.high_mem), prof.id, prof.title, prof.quant,
+      st.sessTab, gpu, vram, Boolean(s.high_mem), prof.id, prof.title, prof.quant,
       standbyGpu, Boolean(cu), canExtendAny, canSwitch, canStop, canUpgrade, upgState, st.sessExtBusy,
       st.sessExtMsg, st.sessStopConfirm, st.sessSwitchTarget, st.sessSwitchLoading,
       st.sessSwitchBusy, st.sessSwitchErr, Boolean(st.sessSwitchPreview),
       isWarn, busyQueue, isZh() ? "zh" : "en",
     ].join("|");
 
-    // If user is typing in custom input and structure hasn't changed, update live numbers in-place without losing focus!
+    // If user is typing in custom/search input and structure hasn't changed, update live numbers in-place without losing focus!
     const activeEl = document.activeElement;
-    const focusInsideCustom = Boolean(activeEl && (activeEl.id === "sess-custom-inp" || activeEl.id === "sess-custom-unit"));
+    const focusInsideCustom = Boolean(
+      activeEl && (activeEl.id === "sess-custom-inp" || activeEl.id === "sess-custom-unit" || activeEl.id === "sess-log-search-inp")
+    );
+    const savedFocusId = (!forceRebuild && focusInsideCustom) ? activeEl.id : "";
+    const savedSelStart = savedFocusId && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+    const savedSelEnd = savedFocusId && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
     if (!forceRebuild && pop.dataset.structKey === structKey && (focusInsideCustom || pop.children.length > 0)) {
       const elSub = pop.querySelector("#sess-time-sub");
       if (elSub) {
@@ -1331,6 +1569,8 @@
       }
       const elBar = pop.querySelector("#sess-rem-bar");
       if (elBar) elBar.style.width = `${remPct}%`;
+      const elMem = pop.querySelector("#sess-mem-pill");
+      if (elMem) elMem.textContent = formatTelemetrySummary(s);
       return;
     }
 
@@ -1385,11 +1625,15 @@
     if (closeMin) policyParts.push(isZh() ? `关网页 ${closeMin}m 休眠` : `Tab close ${closeMin}m`);
     if (busyQueue) policyParts.push(isZh() ? "任务运行中暂不休眠" : "Active job exempt");
 
+    const hasPopErrDot = Boolean(st.unseenLogErrors > 0 || (s.last_crash && !s.last_crash.recovered));
+    const errLogTotal = st.runtimeLogs.filter((r) => r.lvl === "ERROR" || r.lvl === "WARN").length;
+    const memSummaryTxt = formatTelemetrySummary(s);
+
     pop.innerHTML = `
       <div class="sess-top">
         <div style="min-width:0">
           <div class="sess-gpu-line">
-            <span class="sess-gpu-dot"></span>
+            <span class="sess-gpu-dot ${hasPopErrDot ? "is-err-dot" : ""}"></span>
             <span class="sess-gpu-title">${esc(vram ? `${gpu} · ${vram}` : gpu)}</span>
             ${s.high_mem ? `<span class="sess-hm-tag">${isZh() ? "高内存" : "High-RAM"}</span>` : ""}
           </div>
@@ -1416,6 +1660,20 @@
         </div>
       </div>
 
+      <div class="sess-tab-row">
+        <div class="sess-tab-seg" role="tablist">
+          <button type="button" class="sess-tab-btn ${st.sessTab !== "logs" ? "active" : ""}" id="sess-pop-tab-overview" role="tab" aria-selected="${st.sessTab !== "logs"}">
+            ${isZh() ? "实例与算力" : "Instance"}
+          </button>
+          <button type="button" class="sess-tab-btn ${st.sessTab === "logs" ? "active" : ""}" id="sess-pop-tab-logs" role="tab" aria-selected="${st.sessTab === "logs"}">
+            <span>${isZh() ? "运行日志" : "Logs"}</span>
+            <span class="sess-tab-err-cnt" id="sess-log-err-badge" ${errLogTotal > 0 ? "" : "hidden"}>${errLogTotal}</span>
+          </button>
+        </div>
+        <span class="sess-mem-pill" id="sess-mem-pill" title="${esc(memSummaryTxt)}">${esc(memSummaryTxt)}</span>
+      </div>
+
+      <div class="sess-pane" id="sess-pane-overview" ${st.sessTab === "logs" ? "hidden" : ""}>
       <div class="sess-prof-box">
         <div class="sess-prof-meta">
           <span>${isZh() ? "当前模型" : "Active Model"}</span>
@@ -1485,6 +1743,40 @@
           ${extendControlsHtml}
         </div>
       ` : ""}
+      </div>
+
+      <div class="sess-pane" id="sess-pane-logs" ${st.sessTab === "logs" ? "" : "hidden"}>
+        <div class="sess-crash-strip" id="sess-crash-strip" hidden></div>
+        <div class="sess-log-toolbar">
+          <div class="sess-log-filters" id="sess-log-filters"></div>
+          <div class="sess-log-tools">
+            <label class="sess-log-chk">
+              <input type="checkbox" id="sess-log-wrap-chk" ${st.sessLogWrap ? "checked" : ""}>
+              <span>${isZh() ? "换行" : "Wrap"}</span>
+            </label>
+            <button type="button" class="sess-log-act" id="sess-log-refresh-btn" ${st.sessLogPullBusy ? "disabled" : ""}>
+              ${isZh() ? "刷新" : "Refresh"}
+            </button>
+            <button type="button" class="sess-log-act" id="sess-log-copy-btn">
+              ${isZh() ? "复制" : "Copy"}
+            </button>
+          </div>
+        </div>
+        <input type="search" class="sess-log-search" id="sess-log-search-inp" value="${esc(st.sessLogQuery)}" placeholder="${esc(isZh() ? "搜索日志、节点名、Traceback 或内存关键字…" : "Filter logs, node, traceback…")}" autocomplete="off">
+        <div class="sess-log-scroll" id="sess-log-scroll">
+          <table class="sess-log-table">
+            <thead>
+              <tr>
+                <th>${isZh() ? "时间" : "Time"}</th>
+                <th>${isZh() ? "来源" : "Source"}</th>
+                <th>${isZh() ? "级别" : "Level"}</th>
+                <th>${isZh() ? "内容" : "Message"}</th>
+              </tr>
+            </thead>
+            <tbody id="sess-log-tbody"></tbody>
+          </table>
+        </div>
+      </div>
 
       <div class="sess-foot">
         <span style="min-width:0">${esc(policyParts.join(" · "))}</span>
@@ -1499,6 +1791,67 @@
     `;
 
     const openUpgBtn = pop.querySelector("#sess-open-upg-btn");
+    const tabOvBtn = pop.querySelector("#sess-pop-tab-overview");
+    if (tabOvBtn) {
+      tabOvBtn.onclick = (e) => {
+        e.stopPropagation();
+        if (st.sessTab === "overview") return;
+        st.sessTab = "overview";
+        renderSessionPopoverBody(pop, s, true);
+        positionSessionPopover();
+      };
+    }
+    const tabLgBtn = pop.querySelector("#sess-pop-tab-logs");
+    if (tabLgBtn) {
+      tabLgBtn.onclick = (e) => {
+        e.stopPropagation();
+        st.sessTab = "logs";
+        st.unseenLogErrors = 0;
+        const hGpu = $("h-gpu");
+        if (hGpu) updateSessionHeaderPill(hGpu, s);
+        renderSessionPopoverBody(pop, s, true);
+        positionSessionPopover();
+        pullLiveRuntimeLogs(false);
+      };
+    }
+    const wrapChk = pop.querySelector("#sess-log-wrap-chk");
+    if (wrapChk) {
+      wrapChk.onchange = () => {
+        st.sessLogWrap = wrapChk.checked;
+        renderSessionLogSectionInPlace(pop);
+      };
+    }
+    const logSearchInp = pop.querySelector("#sess-log-search-inp");
+    if (logSearchInp) {
+      logSearchInp.oninput = () => {
+        st.sessLogQuery = logSearchInp.value;
+        renderSessionLogSectionInPlace(pop);
+      };
+    }
+    const logRefreshBtn = pop.querySelector("#sess-log-refresh-btn");
+    if (logRefreshBtn) {
+      logRefreshBtn.onclick = (e) => {
+        e.stopPropagation();
+        pullLiveRuntimeLogs(false);
+      };
+    }
+    const logCopyBtn = pop.querySelector("#sess-log-copy-btn");
+    if (logCopyBtn) {
+      logCopyBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const text = filterRuntimeLogs(st.runtimeLogs)
+          .map((r) => `[${r.ts}] [${r.src}] [${r.lvl}] ${r.msg}`)
+          .join("\n");
+        try {
+          await navigator.clipboard.writeText(text);
+          logCopyBtn.textContent = isZh() ? "已复制" : "Copied";
+          setTimeout(() => {
+            if (logCopyBtn.isConnected) logCopyBtn.textContent = isZh() ? "复制" : "Copy";
+          }, 1200);
+        } catch (_) { /* ignore */ }
+      };
+    }
+    renderSessionLogSectionInPlace(pop);
     if (openUpgBtn) {
       openUpgBtn.onclick = (e) => {
         e.stopPropagation();
@@ -1602,6 +1955,15 @@
           alert(err.message);
         }
       };
+    }
+    if (savedFocusId) {
+      const nextFocusEl = pop.querySelector(`#${savedFocusId}`);
+      if (nextFocusEl) {
+        nextFocusEl.focus();
+        if (savedSelStart !== null && savedSelEnd !== null && typeof nextFocusEl.setSelectionRange === "function") {
+          try { nextFocusEl.setSelectionRange(savedSelStart, savedSelEnd); } catch (_) { /* ignore */ }
+        }
+      }
     }
   }
 
@@ -2149,8 +2511,120 @@
     return currentProfiles().find((p) => p.id === pid) || currentProfiles()[0] || null;
   }
 
+  function isVideoDecoderWidget(w) {
+    if (!w) return false;
+    const req = String(w.requestedName || w.widgetName || "");
+    const act = String(w.widgetName || "");
+    if (req !== "vae_name" && act !== "vae_name") return false;
+    return !/音频|audio/i.test(String(w.label || ""));
+  }
+
+  function detectPrecisionTag(fname) {
+    const s = String(fname || "").toLowerCase();
+    if (s.includes("int8")) return "INT8";
+    if (s.includes("nvfp4") || s.includes("int4") || s.includes("w4a8")) return "INT4";
+    if (s.includes("fp8")) return "FP8";
+    if (s.includes("bf16")) return "BF16";
+    if (s.includes("fp16")) return "FP16";
+    if (s.includes("fp32")) return "FP32";
+    return "";
+  }
+
+  function buildVideoDecoderOptionItems(rawValues, curValue) {
+    const rawList = (Array.isArray(rawValues) ? rawValues : [])
+      .map((x) => String(x || "").trim())
+      .filter(Boolean);
+    const curStr = String(curValue || "").trim();
+    const curInRaw = rawList.includes(curStr);
+    const seen = new Set();
+    const filtered = [];
+    for (const fname of rawList) {
+      if (seen.has(fname)) continue;
+      const isNonVideoVae = /(?:^|[\\/])(minimax_h3_audio_vae|audio[_-]?vae|relayvsr[_-]?flash[_-]?vae)/i.test(fname);
+      if (isNonVideoVae && fname !== curStr) continue;
+      seen.add(fname);
+      filtered.push(fname);
+    }
+    if (curStr && !seen.has(curStr) && (rawList.length === 0 || curInRaw)) {
+      filtered.unshift(curStr);
+    }
+    const rankOf = (f) => {
+      const lo = f.toLowerCase();
+      if (lo.includes("minimax_h3_sol_vae")) return 0;
+      if (lo.includes("minimax_h3_video_vae")) return 1;
+      return 2;
+    };
+    filtered.sort((a, b) => rankOf(a) - rankOf(b));
+
+    const solCount = filtered.filter((f) => /minimax_h3_sol_vae/i.test(f)).length;
+    const stockCount = filtered.filter((f) => /minimax_h3_video_vae/i.test(f)).length;
+    const multiPrec = solCount > 1 || stockCount > 1;
+
+    return filtered.map((fname) => {
+      const base = fname.split(/[\\/]/).pop() || fname;
+      const stem = base.replace(/\.(safetensors|pt|ckpt|bin)$/i, "");
+      const prec = detectPrecisionTag(base);
+      const isSol = /minimax_h3_sol_vae/i.test(base);
+      const isStock = /minimax_h3_video_vae/i.test(base);
+      if (isSol) {
+        const suffix = prec ? ` (${prec})` : "";
+        return {
+          value: fname,
+          shortLabel: isZh()
+            ? (multiPrec ? `高速解码 Sol-VAE${suffix}` : "高速解码 (Sol-VAE)")
+            : (multiPrec ? `Fast Sol-VAE${suffix}` : "Fast (Sol-VAE)"),
+          fullLabel: isZh()
+            ? `高速解码 Sol-VAE${suffix} — ViT 分块加速`
+            : `Fast Sol-VAE${suffix} — ViT Tiled Decoder`,
+          badge: prec ? `Sol-VAE · ${prec}` : "Sol-VAE",
+        };
+      }
+      if (isStock) {
+        const suffix = prec ? ` (${prec})` : "";
+        return {
+          value: fname,
+          shortLabel: isZh()
+            ? (multiPrec ? `原版精细解码${suffix}` : "原版精细解码")
+            : (multiPrec ? `Standard VAE${suffix}` : "Standard VAE"),
+          fullLabel: isZh()
+            ? `原版精细解码${suffix} — 标准因果 3D 卷积`
+            : `Standard Video VAE${suffix} — Causal 3D Conv`,
+          badge: prec ? `${isZh() ? "标准 VAE" : "Std VAE"} · ${prec}` : (isZh() ? "标准 VAE" : "Std VAE"),
+        };
+      }
+      return {
+        value: fname,
+        shortLabel: stem,
+        fullLabel: base,
+        badge: prec ? `${isZh() ? "自定义" : "Custom"} · ${prec}` : (isZh() ? "自定义 VAE" : "Custom VAE"),
+      };
+    });
+  }
+
+  function matchInstalledVideoDecoderValue(desiredVal, availableVals) {
+    const want = String(desiredVal || "").trim();
+    if (!want || !Array.isArray(availableVals) || availableVals.length === 0) return want;
+    if (availableVals.includes(want)) return want;
+    if (/minimax_h3_sol_vae/i.test(want)) {
+      const altSol = availableVals.find((v) => /minimax_h3_sol_vae/i.test(v));
+      if (altSol) return altSol;
+    }
+    if (/minimax_h3_video_vae/i.test(want)) {
+      const altStock = availableVals.find((v) => /minimax_h3_video_vae/i.test(v));
+      if (altStock) return altStock;
+    }
+    return availableVals[0];
+  }
+
   function fallbackInputsFromProfile(wf) {
     const raw = Array.isArray(wf?.app_inputs) ? wf.app_inputs : [];
+    const prof = activeProfileObj();
+    const curSt = currentStatus();
+    const statusGpu = String(curSt?.accelerator || curSt?.gpu || "").toUpperCase();
+    const isH3Video = /minimax[-_ ]?h3[-_ ]?video/i.test(`${prof?.id || ""} ${prof?.family || ""}`);
+    const isFixedInt8Prof = /w4a8/i.test(String(prof?.id || "")) || String(prof?.quant || "").toUpperCase() === "W4A8";
+    const isFixedFp16Prof = /bf16/i.test(String(prof?.id || "")) || String(prof?.quant || "").toUpperCase() === "BF16";
+    const preferInt8Vae = isFixedInt8Prof || (!isFixedFp16Prof && (statusGpu === "L4" || (!statusGpu && String(prof?.accelerator || "").toUpperCase() === "L4")));
     return raw.map((spec) => {
       const [nodeId, widgetName, customLbl] = spec;
       const isMp = widgetName === "megapixels" || String(widgetName || "").endsWith(".megapixels");
@@ -2159,7 +2633,18 @@
       let options = {};
       if (widgetName === "image") kind = "image";
       else if (widgetName === "file") kind = "video";
-      else if (widgetName === "switch" || widgetName === "switch_1" || /增强|enhancer|自定义/i.test(customLbl || "")) {
+      else if (widgetName === "vae_name") {
+        kind = "combo";
+        if (isH3Video) {
+          const vals = preferInt8Vae
+            ? ["minimax_h3_sol_vae_int8_convrot.safetensors", "minimax_h3_video_vae_int8_convrot.safetensors"]
+            : ["minimax_h3_sol_vae_fp16.safetensors", "minimax_h3_video_vae_fp16.safetensors"];
+          defaultVal = vals[0];
+          options = { values: vals };
+        } else {
+          options = { values: [] };
+        }
+      } else if (widgetName === "switch" || widgetName === "switch_1" || /增强|enhancer|自定义/i.test(customLbl || "")) {
         kind = "boolean";
         const rawLbl = String(customLbl || "");
         const isEnh = !/自定义|尺寸|size|\bslg\b/i.test(rawLbl) && (/增强|enhancer|refine|\bpe\b/i.test(rawLbl) || (widgetName === "switch" && (!rawLbl || rawLbl.toLowerCase() === "switch")));
@@ -2289,7 +2774,11 @@
     for (const w of st.widgets) {
       const editKey = `${wf.id}:${w.nodeId}:${w.requestedName || w.widgetName}`;
       if (Object.prototype.hasOwnProperty.call(st.preBridgeEdits, editKey)) {
-        w.value = st.preBridgeEdits[editKey];
+        let nextVal = st.preBridgeEdits[editKey];
+        if (isBridgeReady && isVideoDecoderWidget(w) && Array.isArray(w.options?.values) && w.options.values.length > 0) {
+          nextVal = matchInstalledVideoDecoderValue(nextVal, w.options.values);
+        }
+        w.value = nextVal;
         if (isBridgeReady && writeWidgetToBridge(bridge, w, w.value)) {
           delete st.preBridgeEdits[editKey];
         }
@@ -2299,6 +2788,16 @@
         }
         if (isBridgeReady) {
           writeWidgetToBridge(bridge, w, st.enhancerPref);
+        }
+      }
+      if (isVideoDecoderWidget(w) && Array.isArray(w.options?.values)) {
+        const items = buildVideoDecoderOptionItems(w.options.values, w.value);
+        const validVals = items.map((it) => it.value);
+        w.options.values = validVals;
+        w.options.decoderItems = items;
+        if (validVals.length > 0 && !validVals.includes(String(w.value || ""))) {
+          w.value = matchInstalledVideoDecoderValue(w.value, validVals);
+          if (isBridgeReady) writeWidgetToBridge(bridge, w, w.value);
         }
       }
     }
@@ -2811,6 +3310,39 @@
             </div>
           </div>
         `);
+      } else if (isVideoDecoderWidget(w) && Array.isArray(w.options.values) && w.options.values.length > 0) {
+        const items = Array.isArray(w.options.decoderItems) && w.options.decoderItems.length > 0
+          ? w.options.decoderItems
+          : buildVideoDecoderOptionItems(w.options.values, w.value);
+        const curItem = items.find((it) => String(it.value) === String(w.value)) || items[0];
+        const usePills = items.length <= 3 && items.every((it) => String(it.shortLabel || "").length <= 20);
+        if (usePills) {
+          const pills = items.map((it) =>
+            `<button type="button" class="easy-choice-pill ${String(w.value) === String(it.value) ? "active" : ""}" data-combo-key="${esc(wkey)}" data-val="${esc(it.value)}" title="${esc(it.value)}">${esc(it.shortLabel)}</button>`
+          ).join("");
+          htmlParts.push(`
+            <div class="easy-field">
+              <div class="easy-field-head">
+                <span class="easy-lbl">${esc(w.label)}</span>
+                ${curItem?.badge ? `<span style="font:600 11.5px var(--mono);color:var(--y)">${esc(curItem.badge)}</span>` : ""}
+              </div>
+              <div class="easy-pill-choices">${pills}</div>
+            </div>
+          `);
+        } else {
+          const opts = items.map((it) =>
+            `<option value="${esc(it.value)}" ${String(w.value) === String(it.value) ? "selected" : ""}>${esc(it.fullLabel)}</option>`
+          ).join("");
+          htmlParts.push(`
+            <div class="easy-field">
+              <div class="easy-field-head">
+                <label class="easy-lbl">${esc(w.label)}</label>
+                ${curItem?.badge ? `<span style="font:600 11.5px var(--mono);color:var(--y)">${esc(curItem.badge)}</span>` : ""}
+              </div>
+              <select class="easy-select" data-select-key="${esc(wkey)}" title="${esc(curItem?.value || "")}">${opts}</select>
+            </div>
+          `);
+        }
       } else if (w.kind === "combo" && Array.isArray(w.options.values)) {
         const vals = w.options.values;
         const shortPills = vals.length <= 7 && vals.every((v) => String(v).length <= 16);
@@ -3012,7 +3544,7 @@
     formEl.querySelectorAll("[data-select-key]").forEach((sel) => {
       sel.onchange = () => {
         const w = findByKey(sel.dataset.selectKey);
-        if (w) setWidgetVal(w, sel.value, false);
+        if (w) setWidgetVal(w, sel.value, isVideoDecoderWidget(w));
       };
     });
 
@@ -3673,10 +4205,20 @@
               <button type="button" class="${isEnhErr ? "arch-btn" : "easy-err-primary-btn"}" id="easy-err-plain-retry">
                 ${isEnhErr ? (isZh() ? "直接重试" : "Retry As-Is") : (isZh() ? "按原参数重试" : "Re-run")}
               </button>
+              <button type="button" class="arch-btn" id="easy-err-open-logs">
+                ${isZh() ? "查看运行日志" : "Runtime Logs"}
+              </button>
             </div>
           </div>
         </div>
       `;
+      const openLogsBtn = $("easy-err-open-logs");
+      if (openLogsBtn) {
+        openLogsBtn.onclick = () => {
+          const hasErrLogs = st.runtimeLogs.some((r) => r.lvl === "ERROR" || r.lvl === "WARN");
+          openSessionPopoverLogs(hasErrLogs ? "err" : "all");
+        };
+      }
       const disRetryBtn = $("easy-err-disable-retry");
       if (disRetryBtn) {
         disRetryBtn.onclick = async () => {
@@ -4533,8 +5075,18 @@
           if (upgPop) upgPop.hidden = true;
         }
         st.sessOpen = !st.sessOpen;
+        if (st.sessOpen && st.sessTab === "logs") {
+          st.unseenLogErrors = 0;
+          pullLiveRuntimeLogs(false);
+        }
         syncHeaderAndViewport();
       };
+    }
+
+    if (window.__INIT__ && Array.isArray(window.__INIT__.logs) && !st.runtimeLogs.length) {
+      for (const l of window.__INIT__.logs) {
+        appendRuntimeLogLine(l, false);
+      }
     }
 
     const upgTrig = $("upg-trigger-btn");
@@ -4808,6 +5360,26 @@
     },
     onRender(serverNow) {
       const s = currentStatus();
+      if (s?.state) {
+        const prevSt = st._prevSessionState;
+        if (s.state !== prevSt) {
+          if (s.state === "sleeping") {
+            st.unseenLogErrors = 0;
+          } else if (prevSt === "sleeping" || prevSt === "failed") {
+            st.runtimeLogs = [];
+            st.unseenLogErrors = 0;
+          } else if (s.state === "switching") {
+            st.unseenLogErrors = 0;
+          }
+          st._prevSessionState = s.state;
+        }
+        if (s.session_started != null && st._prevSessionStarted != null && s.session_started !== st._prevSessionStarted) {
+          st.unseenLogErrors = 0;
+        }
+        if (s.session_started != null || s.state === "sleeping") {
+          st._prevSessionStarted = s.session_started ?? null;
+        }
+      }
       if (serverNow) {
         _serverClockOffset = serverNow - (Date.now() / 1000);
       } else if (s?.server_time) {
@@ -4915,6 +5487,10 @@
     onNotifyEvent(payload) {
       triggerBrowserNotify(payload);
     },
+    onLogLine(line, isLive = true) {
+      appendRuntimeLogLine(line, isLive);
+    },
+    openSessionPopoverLogs,
     setMode,
   };
 
