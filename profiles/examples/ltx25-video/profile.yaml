@@ -1,0 +1,266 @@
+# LTX-2.5 (22B Audio-Video, Gemma 4) profile for Colab A100 / G4 / H100.
+# Official Comfy-Org templates (MIT, vendored unchanged); ungated public weights from comfyicu/LTX-2.5, ChrisColeTech & Comfy-Org.
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: ltx25-video
+family: LTX-2.5
+title: LTX-2.5 蒸馏版
+short_title: 蒸馏版
+quant: INT8
+description: 220亿原生有声视频 · Gemma 4 12B 编码 + 2x空间超分 · 文生/首帧/首尾帧 · 至少 40GB 显存
+accelerator: A100
+high_mem: true
+fallback_accelerators:
+- G4
+- H100
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: f40a4fb
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '1.0'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.59.15
+models:
+- id: ltx25-distilled-int8
+  dest: diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors
+  url: hf://comfyicu/LTX-2.5/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors
+  license: LTX-2.5 Community License (Lightricks)
+  sha256: c4279eeff115cbeaca494bd2183e7d768c38fe85a184dc6afbb7159157c44334
+  size_gb: 20.03
+  core: true
+- id: ltx25-gemma4-12b-int8
+  dest: text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors
+  url: hf://comfyicu/LTX-2.5/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors
+  license: Gemma Terms of Use (Google)
+  sha256: 09a89e084de1a149c3de60cfe9dfd3e5161967eb09eea39e806fcdeffdd568de
+  size_gb: 14.32
+  core: true
+- id: gemma4-e2b-int8
+  dest: text_encoders/gemma4_e2b_it_int8_convrot.safetensors
+  url: hf://Comfy-Org/gemma-4/text_encoders/gemma4_e2b_it_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: efeca0fcad2f863e5ed0a75e3af952b72bc963604c1dda6d20aee87a32b17566
+  size_gb: 4.84
+  core: true
+- id: ltx25-video-vae
+  dest: vae/ltx-2.5-video-vae-bf16.safetensors
+  url: hf://comfyicu/LTX-2.5/vae/ltx-2.5-video-vae-bf16.safetensors
+  license: LTX-2.5 Community License (Lightricks)
+  sha256: 847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3
+  size_gb: 1.37
+  core: true
+- id: ltx25-audio-vae
+  dest: vae/ltx-2.5-audio-vae-bf16.safetensors
+  url: hf://comfyicu/LTX-2.5/vae/ltx-2.5-audio-vae-bf16.safetensors
+  license: LTX-2.5 Community License (Lightricks)
+  sha256: c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5
+  size_gb: 0.34
+  core: true
+- id: ltx25-spatial-upscaler
+  dest: latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors
+  url: hf://comfyicu/LTX-2.5/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors
+  license: LTX-2.5 Community License (Lightricks)
+  sha256: eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8
+  size_gb: 0.93
+  core: true
+- id: ltx25-uncensored-int8
+  dest: diffusion_models/ltx25_uncensored_v1.1-int8.safetensors
+  url: hf://ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8/split/diffusion_models/ltx25_uncensored_v1.1-int8.safetensors
+  license: LTX-2.5 Community License (Community Fine-tune)
+  sha256: 1b717ed9396d441e70341c581aef19ad9041707ee05faf4fe1546a23c6be52d2
+  size_gb: 20.0
+- id: ltx25-gemma4-12b-uncensored-int8
+  dest: text_encoders/gemma4_12b_ltx25_uncensored-int8.safetensors
+  url: hf://ChrisColeTech/LTX-2.5-uncensored-v1.1-FP8/split/text_encoders/gemma4_12b_ltx25_uncensored-int8.safetensors
+  license: Gemma Terms of Use (Community Fine-tune)
+  sha256: 61e0ada28e8e016e5c5bbd7a830b0c4ed4a574a203e0d7d347db6474b77d00c9
+  size_gb: 12.25
+- id: ltx25-distilled-nvfp4
+  dest: diffusion_models/ltx-2.5-22b-distilled-transformer-nvfp4.safetensors
+  url: hf://comfyicu/LTX-2.5/diffusion_models/ltx-2.5-22b-distilled-transformer-nvfp4.safetensors
+  license: LTX-2.5 Community License (Lightricks)
+  sha256: 82d44eb8c9b5b9030724161018a43eff65d40c14efa9ccd0cdf3371557c024d4
+  size_gb: 17.44
+- id: ltx25-distilled-bf16
+  dest: diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors
+  url: hf://comfyicu/LTX-2.5/diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors
+  license: LTX-2.5 Community License (Lightricks)
+  sha256: 31eb3cad89b9e54e99dd3baf286f70825ac4f6c660a70d9184d895be76d7bff4
+  size_gb: 39.13
+- id: ltx25-gemma4-12b-bf16
+  dest: text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors
+  url: hf://comfyicu/LTX-2.5/text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors
+  license: Gemma Terms of Use (Google)
+  sha256: 1c647a94c0e902fb87f9a403cbca36a8b6d8e5867094442df1b41ae557cfd1c6
+  size_gb: 24.46
+workflows:
+- id: ltx25-t2v
+  title: 文生有声视频（LTX-2.5 22B 蒸馏 · 2x 超分）
+  short_title: 文生有声视频
+  source: https://huggingface.co/comfyicu/LTX-2.5
+  license: MIT template; weights LTX-2.5 Community License (Lightricks)
+  file: workflows/official_video_ltx2_5_t2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_ltx2_5_t2v.json
+  upstream_sha256: 5c8f2f73f1895dbb270f9f8a7dc96d44cf2d2093440f7c43c502db19ab68ad88
+  models:
+  - ltx25-distilled-int8
+  - ltx25-gemma4-12b-int8
+  - gemma4-e2b-int8
+  - ltx25-video-vae
+  - ltx25-audio-vae
+  - ltx25-spatial-upscaler
+  app:
+    inputs:
+    - - 405
+      - text
+      - 提示词
+    - - 405
+      - value
+      - 提示词自动扩写 (Prompt Enhance)
+    - - 405
+      - value_1
+      - 视频时长秒数 (Duration Seconds)
+    - - 405
+      - value_2
+      - 视频宽度 (Width)
+    - - 405
+      - value_3
+      - 视频高度 (Height)
+    - - 405
+      - value_4
+      - 帧率 (FPS)
+    - - 405
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 75
+- id: ltx25-i2v
+  title: 首帧有声视频（LTX-2.5 22B 蒸馏 · 2x 超分）
+  short_title: 首帧有声视频
+  source: https://huggingface.co/comfyicu/LTX-2.5
+  license: MIT template; weights LTX-2.5 Community License (Lightricks)
+  file: workflows/official_video_ltx2_5_i2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_ltx2_5_i2v.json
+  upstream_sha256: 5bff34b6edcf4173309425e4dd70ca1ddbb107298c922d143e0c9ae3459e371f
+  models:
+  - ltx25-distilled-int8
+  - ltx25-gemma4-12b-int8
+  - gemma4-e2b-int8
+  - ltx25-video-vae
+  - ltx25-audio-vae
+  - ltx25-spatial-upscaler
+  app:
+    inputs:
+    - - 395
+      - image
+      - 起始帧参考图 (Start Image)
+    - - 398
+      - value
+      - 提示词
+    - - 398
+      - value_1
+      - 提示词自动扩写 (Prompt Enhance)
+    - - 398
+      - value_2
+      - 视频时长秒数 (Duration Seconds)
+    - - 398
+      - value_3
+      - 视频宽度 (Width)
+    - - 398
+      - value_4
+      - 视频高度 (Height)
+    - - 398
+      - value_5
+      - 帧率 (FPS)
+    - - 398
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 75
+- id: ltx25-flf2v
+  title: 首尾帧有声视频（LTX-2.5 22B 蒸馏）
+  short_title: 首尾帧有声视频
+  source: https://huggingface.co/comfyicu/LTX-2.5
+  license: MIT template; weights LTX-2.5 Community License (Lightricks)
+  file: workflows/official_video_ltx2_5_flf2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_ltx2_5_flf2v.json
+  upstream_sha256: b6b0c5648ebe35612bd802a85b80e6c9dfac6e12fd0c96c9ad5e027fce952598
+  models:
+  - ltx25-distilled-int8
+  - ltx25-gemma4-12b-int8
+  - gemma4-e2b-int8
+  - ltx25-video-vae
+  - ltx25-audio-vae
+  app:
+    inputs:
+    - - 31
+      - image
+      - 首帧参考图 (Start Image)
+    - - 39
+      - image
+      - 尾帧参考图 (End Image)
+    - - 251
+      - value
+      - 提示词
+    - - 251
+      - value_1
+      - 提示词自动扩写 (Prompt Enhance)
+    - - 251
+      - value_2
+      - 视频时长秒数 (Duration Seconds)
+    - - 251
+      - value_3
+      - 视频宽度 (Width)
+    - - 251
+      - value_4
+      - 视频高度 (Height)
+    - - 251
+      - value_5
+      - 帧率 (FPS)
+    - - 251
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 68
+app_default: ltx25-t2v
+variants:
+- id: ltx25-video-heretic
+  title: LTX-2.5 低审查版
+  short_title: 低审查版
+  quant: INT8
+  description: 社区低审查微调 22B INT8 底模 + 低审查 Gemma 4 12B 编码器 · 原生有声视频 · 至少 40GB 显存
+  models_map:
+    ltx25-distilled-int8: ltx25-uncensored-int8
+    ltx25-gemma4-12b-int8: ltx25-gemma4-12b-uncensored-int8
+- id: ltx25-video-nvfp4
+  title: LTX-2.5 G4 极速版
+  short_title: G4 极速版
+  quant: NVFP4
+  description: G4 原生 NVFP4 硬件加速 22B 蒸馏底模 + Gemma 4 12B（仅限 G4 运行）· 至少 96GB 显存
+  accelerator: G4
+  high_mem: false
+  fallback_accelerators: []
+  models_map:
+    ltx25-distilled-int8: ltx25-distilled-nvfp4
+- id: ltx25-video-bf16
+  title: LTX-2.5 满血全精度版
+  short_title: 满血全精度版
+  quant: BF16
+  description: 无损 BF16 22B 蒸馏底模 + 无损 BF16 Gemma 4 12B 文本编码器 · 最高画质 · 至少 80GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    ltx25-distilled-int8: ltx25-distilled-bf16
+    ltx25-gemma4-12b-int8: ltx25-gemma4-12b-bf16
