@@ -3072,6 +3072,8 @@ dialog.notify-dialog::backdrop {
   top: var(--header-h);
   left: 0;
   right: 0;
+  box-sizing: border-box;
+  width: 100%;
   z-index: 140;
   background: var(--popover);
   border-bottom: 1px solid rgba(249, 171, 0, 0.45);
