@@ -5,7 +5,7 @@ id: flux-klein
 family: FLUX.2 Klein
 title: FLUX.2 Klein 4B
 quant: FP8
-description: 40亿轻量 · 4步蒸馏极速与20步基础版 · 文生图/改图 · 附 FLUX.1 Schnell
+description: 40亿轻量 · 4步蒸馏极速与20步基础版 · 文生图/改图 · 附 FLUX.1 Schnell · 至少 16GB 显存
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI

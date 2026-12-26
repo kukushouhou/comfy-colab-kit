@@ -6,7 +6,7 @@ family: Wan
 title: Wan 2.2 14B 加速版
 short_title: 14B 加速版
 quant: FP8
-description: A14B 双专家 FP8 + 4步加速 LoRA · 文生/图生/首尾帧视频 + Wan-Animate 2 动作迁移
+description: A14B 双专家 FP8 + 4步加速 LoRA · 文生/图生/首尾帧视频 + Wan-Animate 2 动作迁移 · 至少 24GB 显存
 accelerator: A100
 high_mem: true
 fallback_accelerators:
@@ -325,7 +325,7 @@ variants:
   title: Wan 2.2 14B 满血高精版
   short_title: 14B 满血高精版
   quant: FP16
-  description: 无损 FP16 双专家 + 无损 BF16 Wan-Animate 2 + 无损 UMT5 FP16 · 推荐 A100 / G4 / H100
+  description: 无损 FP16 双专家 + 无损 BF16 Wan-Animate 2 + 无损 UMT5 FP16 · 至少 48GB 显存
   accelerator: A100
   high_mem: true
   fallback_accelerators:

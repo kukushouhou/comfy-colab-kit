@@ -6,7 +6,7 @@ family: MOSS-Image
 title: MOSS-Image 标准版
 short_title: 标准版
 quant: BF16
-description: 16位高精底模 + 抗色带 DeBand · 4~25步多档 · 海报排版与图生图
+description: 16位高精底模 + 抗色带 DeBand · 4~25步多档 · 海报排版与图生图 · 至少 24GB 显存
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
@@ -453,7 +453,7 @@ variants:
   title: MOSS-Image 省显存版
   short_title: 省显存版
   quant: W4A8
-  description: 16位底模 + 4位量化 Qwen3.5 9B 文本编码器（启动少下 2.9 GB）· 适合 L4 快速启动
+  description: 16位底模 + 4位量化 Qwen3.5 9B 文本编码器（启动少下 2.9 GB）· 快速启动 · 至少 24GB 显存
   accelerator: L4
   models_map:
     te-int8: te-w4a8
@@ -461,7 +461,7 @@ variants:
   title: MOSS-Image 满血全精度版
   short_title: 满血全精度版
   quant: BF16
-  description: 无损 BF16 底模 + 无损 BF16 9B 文本编码器 · 最高理解精度，推荐 A100 / G4 / H100
+  description: 无损 BF16 底模 + 无损 BF16 9B 文本编码器 · 最高理解精度 · 至少 40GB 显存
   accelerator: A100
   fallback_accelerators:
   - G4

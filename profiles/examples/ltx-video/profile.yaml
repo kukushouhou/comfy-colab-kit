@@ -6,12 +6,12 @@ family: LTX-Video
 title: LTX-2.3 标准版
 short_title: 2.3 标准版
 quant: FP8
-description: 220亿原生有声视频 · 蒸馏加速 + 2x空间超分 · 文生/首帧/首尾帧/图音驱动 · 附 2B 轻量版
+description: 220亿原生有声视频 · 蒸馏加速 + 2x空间超分 · 文生/首帧/首尾帧/图音驱动 · 附 2B 轻量版 · 至少 40GB 显存
 accelerator: A100
 high_mem: true
 fallback_accelerators:
 - G4
-- L4
+- H100
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
   commit: f40a4fb
@@ -358,14 +358,14 @@ variants:
   title: LTX-2.3 低审查版
   short_title: 2.3 低审查版
   quant: FP8
-  description: Heretic 低审查 Gemma 3 提示词 LoRA + 22B FP8 原生有声底模 · 推荐 A100 / G4（支持回退 L4）
+  description: Heretic 低审查 Gemma 3 提示词 LoRA + 22B FP8 原生有声底模 · 至少 40GB 显存
   models_map:
     gemma-abliterated-lora: gemma-heretic-lora
 - id: ltx-video-bf16
   title: LTX-2.3 满血全精度版
   short_title: 2.3 满血全精度版
   quant: BF16
-  description: 无损 BF16 22B 原生有声底模 + 无损 BF16 Gemma 3 12B 文本编码器 · 最高画质，仅限 A100 / G4 / H100
+  description: 无损 BF16 22B 原生有声底模 + 无损 BF16 Gemma 3 12B 文本编码器 · 最高画质 · 至少 80GB 显存
   accelerator: A100
   high_mem: true
   fallback_accelerators:

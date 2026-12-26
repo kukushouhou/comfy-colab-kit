@@ -6,7 +6,7 @@ family: HunyuanVideo 1.5
 title: HunyuanVideo 1.5 720p 标准版
 short_title: 720p 标准版
 quant: FP16
-description: 83亿中量级高语义遵循 · Qwen2.5-VL 7B + ByT5 双编码 · 720p 文生/首帧图生无声视频
+description: 83亿中量级高语义遵循 · Qwen2.5-VL 7B + ByT5 双编码 · 720p 文生/首帧图生无声视频 · 至少 24GB 显存
 accelerator: A100
 high_mem: true
 fallback_accelerators:
@@ -167,7 +167,7 @@ variants:
   title: HunyuanVideo 1.5 省显存加速版
   short_title: 省显存加速版
   quant: FP8
-  description: FP8 量化 + CFG 蒸馏加速（启动少下 7.75 GB）· 专为 L4 24GB 省显存快速启动优化
+  description: FP8 量化 + CFG 蒸馏加速（启动少下 7.75 GB）· 快速启动 · 至少 24GB 显存
   accelerator: L4
   high_mem: false
   fallback_accelerators:

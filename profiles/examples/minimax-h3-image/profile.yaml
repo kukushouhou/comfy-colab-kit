@@ -8,7 +8,7 @@ family: MiniMax-H3-Image
 title: MiniMax-H3-Image 省显存版
 short_title: 省显存版
 quant: W4A8
-description: 4位量化省显存 · 视觉理解 Qwen3-VL 32B · 文生图与多图编辑
+description: 4位量化省显存 · 视觉理解 Qwen3-VL 32B · 文生图与多图编辑 · 至少 24GB 显存
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
@@ -251,7 +251,7 @@ variants:
   title: MiniMax-H3-Image 高画质版
   short_title: 高画质版
   quant: INT8
-  description: 8位高精度底模 + 官方 27B 强效提示词扩写 · 推荐 A100 / G4 / H100 大显存实例
+  description: 8位高精度底模 + 官方 27B 强效提示词扩写 · 至少 48GB 显存
   accelerator: A100
   high_mem: true
   fallback_accelerators:
@@ -264,7 +264,7 @@ variants:
   title: MiniMax-H3-Image G4 极速版
   short_title: G4 极速版
   quant: NVFP4
-  description: 专为 G4 (96GB) 显卡原生 NVFP4 硬件加速 + 27B 提示词扩写（仅限 G4 运行）
+  description: G4 原生 NVFP4 硬件加速 + 27B 提示词扩写（仅限 G4 运行）· 至少 96GB 显存
   accelerator: G4
   fallback_accelerators: []
   models_map:
@@ -274,7 +274,7 @@ variants:
   title: MiniMax-H3-Image 满血全精度版
   short_title: 满血全精度版
   quant: BF16
-  description: 无损 BF16 底模与 32B 视觉编码器 + 27B 扩写 · 最高画质，仅限 A100 / G4 / H100
+  description: 无损 BF16 底模与 32B 视觉编码器 + 27B 扩写 · 最高画质 · 至少 80GB 显存
   accelerator: G4
   high_mem: true
   fallback_accelerators:
@@ -288,7 +288,7 @@ variants:
   title: MiniMax-H3-Image 低审查省显存版
   short_title: 低审查省显存版
   quant: W4A8
-  description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位省显存底模 · 适配 L4 24GB 零爆显存
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位省显存底模 · 零爆显存 · 至少 24GB 显存
   accelerator: L4
   fallback_accelerators:
   - A100
@@ -299,7 +299,7 @@ variants:
   title: MiniMax-H3-Image 低审查高画质版
   short_title: 低审查高画质版
   quant: INT8
-  description: Ultra-Heretic 低审查 32B 视觉编码器 + 8位高精度底模 + 27B 扩写 · 推荐 A100 / G4 / H100
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + 8位高精度底模 + 27B 扩写 · 至少 48GB 显存
   accelerator: A100
   high_mem: true
   fallback_accelerators:
@@ -313,7 +313,7 @@ variants:
   title: MiniMax-H3-Image 低审查 G4 极速版
   short_title: 低审查 G4 极速版
   quant: NVFP4
-  description: Ultra-Heretic 低审查 32B 视觉编码器 + G4 (96GB) 原生 NVFP4 加速 + 27B 扩写（仅限 G4 运行）
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + G4 原生 NVFP4 加速 + 27B 扩写（仅限 G4 运行）· 至少 96GB 显存
   accelerator: G4
   fallback_accelerators: []
   models_map:
@@ -324,7 +324,7 @@ variants:
   title: MiniMax-H3-Image 低审查满血版
   short_title: 低审查满血版
   quant: BF16
-  description: 无损 BF16 底模 + Ultra-Heretic 低审查 BF16 编码器 + 27B 扩写 · 仅限 A100 / G4 / H100
+  description: 无损 BF16 底模 + Ultra-Heretic 低审查 BF16 编码器 + 27B 扩写 · 至少 80GB 显存
   accelerator: G4
   high_mem: true
   fallback_accelerators:

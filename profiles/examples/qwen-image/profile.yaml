@@ -6,7 +6,7 @@ family: Qwen-Image 2.1
 title: Qwen-Image 2.1 标准版
 short_title: 标准版
 quant: INT8
-description: 默认 Turbo 极速 / 可切标准高画质 · 文生图与改图
+description: 默认 Turbo 极速 / 可切标准高画质 · 文生图与改图 · 至少 24GB 显存
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
@@ -240,7 +240,7 @@ variants:
   title: Qwen-Image 2.1 省显存版
   short_title: 省显存版
   quant: W4A8
-  description: 4位量化视觉编码器与提示词扩写（启动少下 6.7 GB）· 适合 L4 快速启动
+  description: 4位量化视觉编码器与提示词扩写（启动少下 6.7 GB）· 快速启动 · 至少 24GB 显存
   accelerator: L4
   models_map:
     q3vl-te: q3vl-8b-w4a8
@@ -250,7 +250,7 @@ variants:
   title: Qwen-Image 2.1 高精编码版
   short_title: 高精编码版
   quant: BF16
-  description: 无损 BF16 Qwen3-VL 8B 主编码器 · 更强文字排版与细节理解，推荐 A100 / G4 / L4
+  description: 无损 BF16 Qwen3-VL 8B 主编码器 · 更强文字排版与细节理解 · 至少 24GB 显存
   accelerator: A100
   fallback_accelerators:
   - G4

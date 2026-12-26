@@ -6,7 +6,7 @@ family: Wan
 title: Wan 2.2 5B 轻量版
 short_title: 5B 轻量版
 quant: FP16
-description: 50亿轻量快速 · 附 Wan 2.1 1.3B · 文生/图生无声视频
+description: 50亿轻量快速 · 附 Wan 2.1 1.3B · 文生/图生无声视频 · 至少 24GB 显存
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI

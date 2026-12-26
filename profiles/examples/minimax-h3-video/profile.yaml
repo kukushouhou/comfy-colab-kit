@@ -8,7 +8,7 @@ short_title: 写实加速版
 quant: INT8
 tags:
 - 偏写实
-description: 8步加速写实融合 · 双声道有声 · 主体参考 Ref2V / 首帧 I2V / 姿态控制 / 续接
+description: 8步加速写实融合 · 双声道有声 · 主体参考 Ref2V / 首帧 I2V / 姿态控制 / 续接 · 至少 24GB 显存
 accelerator: A100
 high_mem: true
 fallback_accelerators:
@@ -694,7 +694,7 @@ variants:
   title: MiniMax-H3-Video 省显存版
   short_title: 省显存版
   quant: W4A8
-  description: 4位混合量化 TriPRISM（保留完整控制网对齐）+ 双版本 INT8 视频解码 · 适配 L4 24GB 快速启动
+  description: 4位混合量化 TriPRISM（保留完整控制网对齐）+ 双版本 INT8 视频解码 · 快速启动 · 至少 24GB 显存
   accelerator: L4
   high_mem: false
   fallback_accelerators:
@@ -709,7 +709,7 @@ variants:
   title: MiniMax-H3-Video 低审查省显存版
   short_title: 低审查省显存版
   quant: W4A8
-  description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位混合量化 TriPRISM + 双版本 INT8 视频解码 · 适配 L4 24GB
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + 4位混合量化 TriPRISM + 双版本 INT8 视频解码 · 至少 24GB 显存
   accelerator: L4
   high_mem: false
   fallback_accelerators:
@@ -725,7 +725,7 @@ variants:
   title: MiniMax-H3-Video 低审查版
   short_title: 低审查版
   quant: INT8
-  description: Ultra-Heretic 低审查 32B 视觉编码器 + TriPRISM 8步写实融合 · 推荐 A100 / G4（自动回退 L4）
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + TriPRISM 8步写实融合（低显存自动降级量化）· 至少 24GB 显存
   accelerator: A100
   high_mem: true
   fallback_accelerators:
@@ -737,7 +737,7 @@ variants:
   title: MiniMax-H3-Video 低审查高精版
   short_title: 低审查高精版
   quant: BF16
-  description: Ultra-Heretic 无损 BF16 32B 编码器 + TriPRISM INT8 + BF16 控制网 · 仅限 A100 / G4 / H100
+  description: Ultra-Heretic 无损 BF16 32B 编码器 + TriPRISM INT8 + BF16 控制网 · 至少 80GB 显存
   accelerator: G4
   high_mem: true
   fallback_accelerators:
