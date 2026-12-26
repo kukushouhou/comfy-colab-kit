@@ -5145,7 +5145,7 @@
           const refBtnHtml = refImgSlot ? `
             <button type="button" class="easy-ratio-btn ${followRef ? "active" : ""}" data-dim-ratio="ref">
               <span class="easy-ratio-shape" style="width:12px;height:12px;border-style:dashed"></span>
-              <span class="easy-ratio-name">${isZh() ? "跟随原图" : "Match Image"}</span>
+              <span class="easy-ratio-name">${isZh() ? "原图比例" : "Image Ratio"}</span>
               <span class="easy-ratio-code">${isZh() ? "不裁剪" : "no crop"}</span>
             </button>
           ` : "";
