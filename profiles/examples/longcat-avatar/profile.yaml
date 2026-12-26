@@ -3,14 +3,13 @@
 # weights from Comfy-Org/LongCat-Video-Avatar (MIT / Apache-2.0), meituan-longcat (MIT), and seanghay/uvr_models (MIT).
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: longcat-avatar
-family: LongCat-Avatar
+family: LongCat-Avatar 1.6
 title: LongCat-Video-Avatar 1.6
-short_title: 1.6 加速版
+short_title: 加速版
 quant: INT8
 tags:
 - 数字人
-- 有声
-description: 音频驱动数字人/口播长视频 · 8步双LoRA蒸馏 · 参考图+配音精准口型同步
+description: 音频驱动数字人/口播长视频 · 8步双LoRA蒸馏 · 参考图+配音精准口型同步 · 至少 24GB 显存
 accelerator: A100
 high_mem: true
 fallback_accelerators:
