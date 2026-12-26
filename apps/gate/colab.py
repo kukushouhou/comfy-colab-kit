@@ -53,7 +53,13 @@ class ColabRunner(Protocol):
     async def touch_heartbeat(self, name: str) -> bool: ...
     async def inspect_runtime_logs(self, name: str, comfy_off: int = 0, wd_off: int = 0) -> dict[str, Any]: ...
     async def adopt_unassigned(
-        self, name: str, candidates: list[str] | None = None, allow_any_gpu: bool = True
+        self,
+        name: str,
+        candidates: list[str] | None = None,
+        allow_any_gpu: bool = True,
+        *,
+        dry_run: bool = False,
+        ignore_target_local: bool = False,
     ) -> dict[str, Any] | None: ...
 
 
@@ -290,19 +296,31 @@ class ColabCLI:
         return sys.executable
 
     async def adopt_unassigned(
-        self, name: str, candidates: list[str] | None = None, allow_any_gpu: bool = True
+        self,
+        name: str,
+        candidates: list[str] | None = None,
+        allow_any_gpu: bool = True,
+        *,
+        dry_run: bool = False,
+        ignore_target_local: bool = False,
     ) -> dict[str, Any] | None:
-        """Claim an active unassigned (`[?]`) Colab GPU runtime (e.g. connected in Colab Web UI or
-        orphaned by a late edge timeout) into `colab_cli`'s local `StateStore` under `name`.
+        """Inspect or claim an active unassigned (`[?]`) Colab GPU runtime (e.g. connected in Colab Web UI
+        or orphaned by a late edge timeout) into `colab_cli`'s local `StateStore` under `name`.
 
-        Intentional graceful degradation: this is an opportunistic adoption probe alongside standard
+        When `dry_run=True`, performs a read-only check without modifying `StateStore` (`sessions.json`).
+        When `ignore_target_local=True`, excludes any live endpoint already bound to `name` in `StateStore`
+        (used in `State.FAILED` so a failed CLI VM is never misidentified as a newly connected Web GPU).
+
+        Intentional graceful degradation: this is an opportunistic probe alongside standard
         `colab new` hunting; if `colab_cli` internals or transient network calls fail here, we log and
-        return `None` so primary allocation hunting is never blocked.
+        return `None` so primary allocation hunting and the sleep home page are never blocked.
         """
         payload = json.dumps({
             "name": name,
             "candidates": [str(c).strip().upper() for c in (candidates or []) if str(c).strip()],
             "allow_any_gpu": bool(allow_any_gpu),
+            "dry_run": bool(dry_run),
+            "ignore_target_local": bool(ignore_target_local),
         })
         script = (
             "import json, sys\n"
@@ -312,12 +330,14 @@ class ColabCLI:
             "target_name = str(cfg['name'])\n"
             "cands = [str(c).strip().upper() for c in (cfg.get('candidates') or []) if str(c).strip()]\n"
             "allow_any = bool(cfg.get('allow_any_gpu', True))\n"
+            "dry_run = bool(cfg.get('dry_run', False))\n"
+            "ignore_target_local = bool(cfg.get('ignore_target_local', False))\n"
             "local_sessions = state.store.list()\n"
             "assignments = state.client.list_assignments()\n"
             "live_by_ep = {a.endpoint: a for a in assignments}\n"
             "bound_other_eps = {\n"
             "    s.endpoint for s_name, s in local_sessions.items()\n"
-            "    if s_name != target_name and s.endpoint in live_by_ep\n"
+            "    if (ignore_target_local or s_name != target_name) and s.endpoint in live_by_ep\n"
             "}\n"
             "gpu_pool = []\n"
             "for a in assignments:\n"
@@ -332,7 +352,7 @@ class ColabCLI:
             "        continue\n"
             "    gpu_pool.append((acc_val, a))\n"
             "chosen, chosen_acc = None, ''\n"
-            "cur_local = local_sessions.get(target_name)\n"
+            "cur_local = None if ignore_target_local else local_sessions.get(target_name)\n"
             "if cur_local is not None:\n"
             "    for acc_val, a in gpu_pool:\n"
             "        if a.endpoint == cur_local.endpoint:\n"
@@ -349,26 +369,28 @@ class ColabCLI:
             "if chosen is None and allow_any and gpu_pool:\n"
             "    chosen_acc, chosen = gpu_pool[0]\n"
             "if chosen is None:\n"
-            "    print('KIT_ADOPT_JSON ' + json.dumps({'adopted': False}))\n"
+            "    print('KIT_ADOPT_JSON ' + json.dumps({'adopted': False, 'available': False}))\n"
             "    sys.exit(0)\n"
             "shape_name = getattr(chosen.machine_shape, 'name', None) or str(chosen.machine_shape or 'STANDARD')\n"
             "var_name = getattr(chosen.variant, 'name', None) or 'GPU'\n"
-            "info = chosen.runtime_proxy_info\n"
-            "sess = SessionState(\n"
-            "    name=target_name,\n"
-            "    token=info.token,\n"
-            "    url=info.url,\n"
-            "    endpoint=chosen.endpoint,\n"
-            "    token_expires_at=info.expires_at() if hasattr(info, 'expires_at') else None,\n"
-            "    variant=str(var_name).upper(),\n"
-            "    accelerator=chosen_acc,\n"
-            "    machine_shape=str(shape_name).upper(),\n"
-            ")\n"
-            "# Intentional trade-off: rely on StateStore's built-in filelock without extra cross-process\n"
-            "# lock coupling against `colab new`; Colab's per-account GPU cap already serializes dual GPU grants.\n"
-            "state.store.add(sess)\n"
+            "if not dry_run:\n"
+            "    info = chosen.runtime_proxy_info\n"
+            "    sess = SessionState(\n"
+            "        name=target_name,\n"
+            "        token=info.token,\n"
+            "        url=info.url,\n"
+            "        endpoint=chosen.endpoint,\n"
+            "        token_expires_at=info.expires_at() if hasattr(info, 'expires_at') else None,\n"
+            "        variant=str(var_name).upper(),\n"
+            "        accelerator=chosen_acc,\n"
+            "        machine_shape=str(shape_name).upper(),\n"
+            "    )\n"
+            "    # Intentional trade-off: rely on StateStore's built-in filelock without extra cross-process\n"
+            "    # lock coupling against `colab new`; Colab's per-account GPU cap already serializes dual GPU grants.\n"
+            "    state.store.add(sess)\n"
             "print('KIT_ADOPT_JSON ' + json.dumps({\n"
-            "    'adopted': True,\n"
+            "    'adopted': not dry_run,\n"
+            "    'available': True,\n"
             "    'accelerator': chosen_acc,\n"
             "    'high_mem': str(shape_name).upper() == 'HIGH_RAM',\n"
             "    'endpoint': chosen.endpoint,\n"
@@ -417,7 +439,7 @@ class ColabCLI:
             if s.startswith("KIT_ADOPT_JSON "):
                 try:
                     parsed = json.loads(s[len("KIT_ADOPT_JSON "):])
-                    if isinstance(parsed, dict) and parsed.get("adopted"):
+                    if isinstance(parsed, dict) and (parsed.get("adopted") or (dry_run and parsed.get("available"))):
                         return parsed
                 except ValueError:
                     pass

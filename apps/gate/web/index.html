@@ -577,7 +577,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.10">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.12">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -810,7 +810,10 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
   <div class="wake-grid" id="wake-grid">
     <div class="wake-left">
       <div id="pick">
-        <label for="prof-trigger" id="plabel-txt">Profile</label>
+        <div class="pick-label-row">
+          <label for="prof-trigger" id="plabel-txt">Profile</label>
+          <span class="gpu-cu-pill" id="pick-web-cu-pill" hidden></span>
+        </div>
         <div class="custom-select" id="custom-select">
           <button type="button" class="sel-trigger" id="prof-trigger" aria-haspopup="listbox" aria-expanded="false">
             <div class="sel-info">
@@ -839,6 +842,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
           <div class="gpu-queue-list" id="gpu-queue-list"></div>
         </div>
       </div>
+      <div class="sleep-web-banner" id="sleep-web-banner" hidden></div>
       <button class="star" id="wake">
         <span>
           <span id="wicon">
@@ -847,6 +851,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
           <span id="wtext">Wake</span>
         </span>
       </button>
+      <div class="sleep-web-actions" id="sleep-web-actions" hidden></div>
       <button class="ghost" id="stop" hidden>Stop · release GPU</button>
       <div class="err" id="err" role="alert"></div>
     </div>
@@ -2683,6 +2688,7 @@ async function loadProfiles(){
 
 $("wake").onclick=async()=>{
  if($("wake").disabled)return;
+ if(window.kitStudio&&typeof window.kitStudio.handlePrimaryWakeClick==="function"&&window.kitStudio.handlePrimaryWakeClick())return;
  $("err").textContent="";$("wake").disabled=true;
  $("wicon").innerHTML=SVG_SPIN;$("wtext").textContent=t("starting_btn");
  const accels=window.kitStudio?window.kitStudio.getEnabledAccelerators(selectedProfileId):[];
@@ -4910,6 +4916,6 @@ checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
 setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
 </script>
-<script src="/_gate/static/studio.js?v=0.10.10"></script>
+<script src="/_gate/static/studio.js?v=0.10.12"></script>
 </body>
 </html>

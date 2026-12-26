@@ -174,6 +174,7 @@ class Session:
         self._had_ambiguous_alloc: bool = False
         self._adopt_lock = asyncio.Lock()
         self._adopted_vm_result: tuple[str, bool, str] | None = None
+        self._web_probe_task: asyncio.Task | None = None
         self.hunt: dict[str, Any] = self._empty_hunt()
         self.hunt_history: deque[dict[str, Any]] = deque(maxlen=80)
         self._upgrade_seq: int = 0
@@ -894,7 +895,9 @@ class Session:
                    workflows: list[str] | None = None, accelerator: str | None = None,
                    accelerators: list[str] | None = None,
                    loop_until_allocated: bool | None = None,
-                   gpu_profiles: dict[str, str] | None = None) -> WakeResult:
+                   gpu_profiles: dict[str, str] | None = None,
+                   *,
+                   pre_adopted_vm: tuple[str, bool, str] | None = None) -> WakeResult:
         req_accel, req_list = self._normalize_accelerators(accelerator, accelerators)
         async with self.lock:
             if self.machine.state in (State.SLEEPING, State.FAILED):
@@ -911,7 +914,7 @@ class Session:
                                          self.ledger.month(), self.ledger.balance)
             if not ok:
                 return WakeResult(False, m.state.value, m.profile, refused=why)
-            if m.state == State.FAILED:
+            if m.state == State.FAILED and pre_adopted_vm is None:
                 await self._stop_locked("restart after failure")
             self._archive_logs()
             self.bus.clear_logs()
@@ -925,7 +928,7 @@ class Session:
             self.session_cu = 0.0
             self.standby_cu = 0.0
             self._had_ambiguous_alloc = False
-            self._adopted_vm_result = None
+            self._adopted_vm_result = pre_adopted_vm
             self.live_consumption_rate = None
             self._last_accrual = self.clock()
             self._hunt_loop = (
@@ -991,16 +994,224 @@ class Session:
             self.bus.publish("state", self.status())
             return self.status()
 
-    async def adopt_now(self) -> dict[str, Any]:
-        """Immediately probe the Colab account for an unassigned (browser-connected) GPU VM and adopt it."""
+    async def inspect_web_gpu(self) -> dict[str, Any]:
+        """Read-only check for an unassigned browser-connected Colab GPU while sleeping/failed.
+
+        Coalesces concurrent tab polls into a single in-flight probe so multiple open browser
+        tabs or rapid focus events never spawn duplicate `colab_cli` subprocesses.
+        """
+        if self.machine.state not in (State.SLEEPING, State.FAILED):
+            return {
+                "available": False,
+                "accelerator": "",
+                "high_mem": False,
+                "vram": "",
+                "endpoint": "",
+            }
+        if self._web_probe_task is not None and not self._web_probe_task.done():
+            return await asyncio.shield(self._web_probe_task)
+
+        async def _do_probe() -> dict[str, Any]:
+            name = self.active_session_name or self.settings.colab_session_name
+            exclude_own = bool(
+                self.machine.state == State.FAILED
+                or self.active_accelerator
+                or self._had_ambiguous_alloc
+            )
+            hit = await self._probe_unassigned_gpu(
+                name, [], allow_any_gpu=True, dry_run=True, ignore_target_local=exclude_own
+            )
+            if hit is None or self.machine.state not in (State.SLEEPING, State.FAILED):
+                return {
+                    "available": False,
+                    "accelerator": "",
+                    "high_mem": False,
+                    "vram": "",
+                    "endpoint": "",
+                }
+            gpu, hm, ep = hit
+            vram = self.gpu_specs.get(gpu) or DEFAULT_GPU_VRAM.get(gpu, "")
+            return {
+                "available": True,
+                "accelerator": gpu,
+                "high_mem": hm,
+                "vram": vram,
+                "endpoint": ep,
+            }
+
+        task = asyncio.create_task(_do_probe())
+        self._web_probe_task = task
+
+        def _clear_when_done(done_task: asyncio.Task) -> None:
+            if self._web_probe_task is done_task:
+                self._web_probe_task = None
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_clear_when_done)
+        return await asyncio.shield(task)
+
+    async def adopt_now(
+        self,
+        *,
+        profile_id: str | None = None,
+        by: str = "",
+        ip: str = "",
+        workflows: list[str] | None = None,
+        gpu_profiles: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Immediately probe the Colab account for an unassigned (browser-connected) GPU VM and adopt it.
+
+        Works directly from `State.SLEEPING` / `State.FAILED` (adopting & starting setup in one step,
+        or returning `adopted=False` cleanly without entering a background hunt loop when no browser GPU
+        is connected) as well as mid-hunt during `State.ALLOCATING`.
+        """
         _boot_transitional = (
             State.INSTALLING, State.DOWNLOADING, State.BOOTING, State.SMOKE_TESTING,
         )
-        if self.machine.state != State.ALLOCATING:
-            if self.active_accelerator and self.machine.state in _boot_transitional:
+        cur_state = self.machine.state
+        if cur_state in (State.SLEEPING, State.FAILED):
+            self.reload_profiles()
+            pid = (profile_id or "").strip() or self.settings.default_profile
+            if pid not in self.profiles:
+                raise KeyError(pid)
+            norm_gpu_profs = self._normalize_gpu_profiles(gpu_profiles)
+            ok, why = stopper.admit_wake(
+                self.settings.auto_stop,
+                self.clock(),
+                self.ledger.today(),
+                self.ledger.month(),
+                self.ledger.balance,
+            )
+            if not ok:
+                return {"adopted": False, "woke": False, "refused": why, "accelerator": "", "message": f"算力预算受限：{why}"}
+            name = self.active_session_name or self.settings.colab_session_name
+            cands = self._resolve_wake_candidates(self.profiles[pid], None, None)
+            # In State.FAILED, verify a genuinely unassigned Web GPU exists BEFORE stopping the old failed
+            # CLI session, and stop the old failed CLI session BEFORE writing the new Web GPU into `name`
+            # so `_stop_locked()` never unassigns the newly adopted Web GPU!
+            if self.machine.state == State.FAILED:
+                peek = await self._probe_unassigned_gpu(
+                    name, cands, allow_any_gpu=True, dry_run=True, ignore_target_local=True
+                )
+                if peek is None:
+                    if self.machine.state in (State.SLEEPING, State.FAILED):
+                        return {
+                            "adopted": False,
+                            "woke": False,
+                            "accelerator": "",
+                            "message": "暂未检测到网页端已连接的 GPU 显卡，请先在 Colab 网页右上角连接显卡",
+                        }
+                    if self.active_accelerator and self.machine.state in (State.ALLOCATING, *_boot_transitional):
+                        return {
+                            "adopted": True,
+                            "already_allocated": True,
+                            "woke": False,
+                            "accelerator": self.active_accelerator,
+                            "message": f"实例 {self.active_accelerator} 已分配，正在部署环境",
+                        }
+                    raise RuntimeError("not_allocating")
+                async with self.lock:
+                    if self.machine.state == State.FAILED:
+                        await self._stop_locked("restart after failure before web adopt")
+                if self.machine.state == State.FAILED:
+                    return {
+                        "adopted": False,
+                        "woke": False,
+                        "accelerator": "",
+                        "message": f"释放前次失败实例未成功，请先点击关机或稍后重试（{self.machine.reason}）",
+                    }
+                if self.machine.state != State.SLEEPING:
+                    if self.active_accelerator and self.machine.state in (State.ALLOCATING, *_boot_transitional):
+                        return {
+                            "adopted": True,
+                            "already_allocated": True,
+                            "woke": False,
+                            "accelerator": self.active_accelerator,
+                            "message": f"实例 {self.active_accelerator} 已分配，正在部署环境",
+                        }
+                    raise RuntimeError("not_allocating")
+                name = self.active_session_name or self.settings.colab_session_name
+            hit = await self._probe_unassigned_gpu(
+                name, cands, allow_any_gpu=True, ignore_target_local=(cur_state == State.FAILED)
+            )
+            if hit is None:
+                if self.machine.state in (State.SLEEPING, State.FAILED):
+                    return {
+                        "adopted": False,
+                        "woke": False,
+                        "accelerator": "",
+                        "message": "暂未检测到网页端已连接的 GPU 显卡，请先在 Colab 网页右上角连接显卡",
+                    }
+                if self.active_accelerator and self.machine.state in (State.ALLOCATING, *_boot_transitional):
+                    return {
+                        "adopted": True,
+                        "already_allocated": True,
+                        "woke": False,
+                        "accelerator": self.active_accelerator,
+                        "message": f"实例 {self.active_accelerator} 已分配，正在部署环境",
+                    }
+                raise RuntimeError("not_allocating")
+            gpu, hm, ep = hit
+            wake_res = await self.wake(
+                pid,
+                by=by,
+                ip=ip,
+                workflows=workflows,
+                gpu_profiles=norm_gpu_profs or None,
+                pre_adopted_vm=(gpu, hm, ep),
+            )
+            if wake_res.refused:
+                return {
+                    "adopted": False,
+                    "woke": False,
+                    "refused": wake_res.refused,
+                    "accelerator": "",
+                    "message": f"唤醒被拒绝：{wake_res.refused}",
+                }
+            if wake_res.joined:
+                # Another request woke the session concurrently while the probe was in flight
+                if self.machine.state == State.ALLOCATING and not self.active_accelerator:
+                    self._adopted_vm_result = (gpu, hm, ep)
+                    if self._alloc_subtask and not self._alloc_subtask.done():
+                        self._subtask_aborted_by_user = True
+                        self._alloc_subtask.cancel()
+                    await asyncio.sleep(0)
+                    return {
+                        "adopted": True,
+                        "woke": False,
+                        "accelerator": gpu,
+                        "high_mem": hm,
+                        "profile": self.machine.profile or wake_res.profile,
+                        "message": f"已接管网页端 {gpu} 实例，正在部署环境",
+                    }
+                cur_acc = self.active_accelerator
+                if cur_acc and self.machine.state in (State.ALLOCATING, *_boot_transitional):
+                    return {
+                        "adopted": True,
+                        "already_allocated": True,
+                        "woke": False,
+                        "accelerator": cur_acc,
+                        "profile": self.machine.profile or wake_res.profile,
+                        "message": f"实例 {cur_acc} 已分配，正在部署环境",
+                    }
+                raise RuntimeError("not_allocating")
+            await asyncio.sleep(0)
+            return {
+                "adopted": True,
+                "woke": True,
+                "accelerator": gpu,
+                "high_mem": hm,
+                "profile": self.machine.profile or wake_res.profile,
+                "message": f"已接管网页端 {gpu} 实例，正在部署环境",
+            }
+
+        if cur_state != State.ALLOCATING:
+            if self.active_accelerator and cur_state in _boot_transitional:
                 return {
                     "adopted": True,
                     "already_allocated": True,
+                    "woke": False,
                     "accelerator": self.active_accelerator,
                     "message": f"实例 {self.active_accelerator} 已分配，正在部署环境",
                 }
@@ -1009,6 +1220,7 @@ class Session:
             return {
                 "adopted": True,
                 "already_allocated": True,
+                "woke": False,
                 "accelerator": self.active_accelerator,
                 "message": f"实例 {self.active_accelerator} 已分配，正在部署环境",
             }
@@ -1020,6 +1232,7 @@ class Session:
                 return {
                     "adopted": True,
                     "already_allocated": True,
+                    "woke": False,
                     "accelerator": cur_acc,
                     "message": f"实例 {cur_acc} 已分配，正在部署环境",
                 }
@@ -1027,6 +1240,7 @@ class Session:
         if hit is None:
             return {
                 "adopted": False,
+                "woke": False,
                 "accelerator": "",
                 "message": "暂未检测到网页端已连接的 GPU 显卡",
             }
@@ -1038,6 +1252,7 @@ class Session:
         await asyncio.sleep(0)
         return {
             "adopted": True,
+            "woke": False,
             "accelerator": gpu,
             "high_mem": hm,
             "message": f"已接管网页端 {gpu} 实例，正在部署环境",
@@ -1579,9 +1794,15 @@ class Session:
                 self._alloc_subtask = None
 
     async def _probe_unassigned_gpu(
-        self, name: str, candidates: list[str], *, allow_any_gpu: bool = True
+        self,
+        name: str,
+        candidates: list[str],
+        *,
+        allow_any_gpu: bool = True,
+        dry_run: bool = False,
+        ignore_target_local: bool = False,
     ) -> tuple[str, bool, str] | None:
-        """Probe Colab server assignments for an unassigned GPU runtime and register it as `name`.
+        """Probe Colab server assignments for an unassigned GPU runtime and (unless `dry_run`) register it as `name`.
 
         Intentional graceful degradation: adoption probing is an auxiliary accelerator shortcut;
         any probe exception logs and returns `None` rather than failing the primary wake flow.
@@ -1590,16 +1811,28 @@ class Session:
         if not callable(adopt_fn):
             return None
         async with self._adopt_lock:
-            if self._adopted_vm_result is not None:
+            if not dry_run and not ignore_target_local and self._adopted_vm_result is not None:
                 return self._adopted_vm_result
             try:
-                res = await adopt_fn(name, candidates=list(candidates), allow_any_gpu=allow_any_gpu)
+                sig = inspect.signature(adopt_fn)
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                kw: dict[str, Any] = {
+                    "candidates": list(candidates),
+                    "allow_any_gpu": allow_any_gpu,
+                }
+                if "dry_run" in sig.parameters or accepts_var_kw:
+                    kw["dry_run"] = dry_run
+                if "ignore_target_local" in sig.parameters or accepts_var_kw:
+                    kw["ignore_target_local"] = ignore_target_local
+                res = await adopt_fn(name, **kw)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 log.debug("unassigned GPU adoption probe failed (continuing hunt): %s", exc)
                 return None
-            if not isinstance(res, dict) or not res.get("adopted"):
+            if not isinstance(res, dict) or not (res.get("adopted") or (dry_run and res.get("available"))):
                 return None
             ep = str(res.get("endpoint") or "").strip()
             raw_acc = str(res.get("accelerator") or "").strip().upper()
@@ -1663,6 +1896,10 @@ class Session:
             "started_at": started_at,
             "attempts_total": 0,
         })
+
+        pending = self._consume_pending_adopted_vm(1, profile)
+        if pending is not None:
+            return pending
 
         try:
             existing = await asyncio.wait_for(self._run_subtask(self.colab.sessions()), timeout=20.0)

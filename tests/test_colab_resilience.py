@@ -658,9 +658,21 @@ async def test_colab_cli_adopt_unassigned_real_subprocess_and_graceful_fallback(
         {"endpoint": "gpu-g4-web", "variant": "GPU", "accelerator": "G4", "shape": "STANDARD", "token": "sec_g4", "url": "https://g4"},
     ]), encoding="utf-8")
 
+    # Read-only dry_run=True must detect G4 without mutating sessions.json!
+    peeked = await cli.adopt_unassigned("comfy", candidates=["H100", "G4", "L4"], dry_run=True)
+    assert peeked == {
+        "adopted": False,
+        "available": True,
+        "accelerator": "G4",
+        "high_mem": False,
+        "endpoint": "gpu-g4-web",
+    }
+    assert json.loads(sessions_file.read_text(encoding="utf-8"))["comfy"]["endpoint"] == "gpu-dead-old"
+
     adopted = await cli.adopt_unassigned("comfy", candidates=["H100", "G4", "L4"])
     assert adopted == {
         "adopted": True,
+        "available": True,
         "accelerator": "G4",
         "high_mem": False,
         "endpoint": "gpu-g4-web",
@@ -671,6 +683,17 @@ async def test_colab_cli_adopt_unassigned_real_subprocess_and_graceful_fallback(
     assert saved["comfy"]["token"] == "sec_g4"
     assert saved["comfy"]["variant"] == "GPU"
     assert saved["comfy"]["accelerator"] == "G4"
+
+    # ignore_target_local=True must NOT match the already-bound "comfy" entry (gpu-g4-web),
+    # picking the remaining unassigned T4 instead!
+    peek_ignore_own = await cli.adopt_unassigned("comfy", candidates=["G4", "T4"], dry_run=True, ignore_target_local=True)
+    assert peek_ignore_own == {
+        "adopted": False,
+        "available": True,
+        "accelerator": "T4",
+        "high_mem": False,
+        "endpoint": "gpu-t4-web",
+    }
 
     # Error path: transient failure inside list_assignments degrades cleanly to None (never raises)
     assignments_file.write_text(json.dumps({"boom": True}), encoding="utf-8")

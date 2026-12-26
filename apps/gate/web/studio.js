@@ -124,6 +124,19 @@
     huntAdoptMsg: "",
     huntAdoptTone: "",
     _huntAdoptTimer: null,
+    webGpuProbing: false,
+    _webGpuSilentProbing: false,
+    webGpuDetected: null,
+    webGpuAdopting: false,
+    webGpuManualProbeBusy: false,
+    webGpuNotice: "",
+    webGpuNoticeTone: "",
+    _webGpuInitialProbed: false,
+    _webGpuLastProbeAt: 0,
+    _webGpuProbeSeq: 0,
+    _webGpuNoticeTimer: null,
+    _sleepCardOverridden: false,
+    _inHostOnRender: false,
     submitting: false,
     mobileDrawerOpen: false,
     notifyLoaded: false,
@@ -1208,6 +1221,429 @@
     } finally {
       st.huntAdoptBusy = false;
       renderHuntPanel();
+    }
+  }
+
+  // ── Sleep Home Card Direct Web-GPU Detection & One-Click Adoption ────────
+  const MINI_SPIN_SVG = '<svg class="sleep-mini-spin" width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.6" opacity="0.25"></circle><path d="M12 3a9 9 0 0 1 9 9" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"></path></svg>';
+  const ZAP_BTN_SVG = '<svg class="btn-icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>';
+  const SPIN_BTN_SVG = '<svg class="btn-icon spinner" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>';
+
+  function isSleepAdoptEligible(s = currentStatus()) {
+    if (!s || s.private_task_gate?.locked) return false;
+    if (s.state !== "sleeping" && s.state !== "failed") return false;
+    const canWake = s.can_wake !== false && (!s.owner_only || !s.owner_only.includes("wake") || Boolean(s.you && s.you.owner));
+    return canWake;
+  }
+
+  function setSleepWebNotice(msg, tone = "warn", ttlMs = 6500) {
+    if (st._webGpuNoticeTimer) {
+      clearTimeout(st._webGpuNoticeTimer);
+      st._webGpuNoticeTimer = null;
+    }
+    st.webGpuNotice = String(msg || "");
+    st.webGpuNoticeTone = st.webGpuNotice ? tone : "";
+    if (st.webGpuNotice && ttlMs > 0) {
+      st._webGpuNoticeTimer = setTimeout(() => {
+        st._webGpuNoticeTimer = null;
+        st.webGpuNotice = "";
+        st.webGpuNoticeTone = "";
+        renderSleepWebAdoptUi();
+      }, ttlMs);
+    }
+    renderSleepWebAdoptUi();
+  }
+
+  async function probeSleepWebGpu({ manual = false, fromFocus = false } = {}) {
+    const s = currentStatus();
+    if (!isSleepAdoptEligible(s) || st.webGpuAdopting || st.webGpuManualProbeBusy) return;
+    if ((st.webGpuProbing || st._webGpuSilentProbing) && !manual) return;
+    const hadPrevGpu = Boolean(st.webGpuDetected && st.webGpuDetected.accelerator);
+    const prevGpuName = st.webGpuDetected?.accelerator || "";
+    const silent = Boolean(fromFocus && !manual && hadPrevGpu);
+    const seq = ++st._webGpuProbeSeq;
+    if (silent) {
+      st._webGpuSilentProbing = true;
+    } else {
+      st._webGpuSilentProbing = false;
+      st.webGpuProbing = true;
+    }
+    st._webGpuLastProbeAt = Date.now();
+    if (manual) {
+      if (st._webGpuNoticeTimer) {
+        clearTimeout(st._webGpuNoticeTimer);
+        st._webGpuNoticeTimer = null;
+      }
+      st.webGpuNotice = "";
+      st.webGpuNoticeTone = "";
+    }
+    if (!silent) {
+      renderSleepWebAdoptUi();
+    }
+    try {
+      const res = await gateApi("/_gate/wake/web-gpu");
+      if (seq !== st._webGpuProbeSeq) return;
+      if (!isSleepAdoptEligible(currentStatus())) {
+        st.webGpuProbing = false;
+        st._webGpuSilentProbing = false;
+        st.webGpuDetected = null;
+        renderSleepWebAdoptUi();
+        return;
+      }
+      if (res && res.available && res.accelerator) {
+        st.webGpuDetected = {
+          accelerator: String(res.accelerator),
+          high_mem: Boolean(res.high_mem),
+          vram: String(res.vram || ""),
+        };
+        if (manual) {
+          setSleepWebNotice(
+            isZh()
+              ? `网页端 ${res.accelerator} 在线就绪，选好预设后点击上方按钮即可启动`
+              : `Colab Web ${res.accelerator} is ready to adopt`,
+            "ok",
+            4500
+          );
+        }
+      } else {
+        st.webGpuDetected = null;
+        if (hadPrevGpu && (manual || fromFocus)) {
+          setSleepWebNotice(
+            isZh()
+              ? `网页端 ${prevGpuName} 已断开，已恢复候选显卡抢卡列表`
+              : `Colab Web ${prevGpuName} disconnected; restored GPU hunt queue`,
+            "warn",
+            6500
+          );
+        }
+      }
+    } catch (_) {
+      if (seq !== st._webGpuProbeSeq) return;
+      if (manual) {
+        setSleepWebNotice(
+          isZh() ? "查询网页端显卡状态失败，请稍后重试" : "Failed to check Colab Web GPU status",
+          "err",
+          5500
+        );
+      }
+    } finally {
+      if (seq === st._webGpuProbeSeq) {
+        st.webGpuProbing = false;
+        st._webGpuSilentProbing = false;
+        renderSleepWebAdoptUi();
+      }
+    }
+  }
+
+  async function triggerSleepDirectAdopt({ fromDetectedPrimary = false } = {}) {
+    const s = currentStatus();
+    if (!isSleepAdoptEligible(s) || st.webGpuAdopting || st.webGpuManualProbeBusy) return;
+    ++st._webGpuProbeSeq;
+    st.webGpuProbing = false;
+    st._webGpuSilentProbing = false;
+    if (st._webGpuNoticeTimer) {
+      clearTimeout(st._webGpuNoticeTimer);
+      st._webGpuNoticeTimer = null;
+    }
+    st.webGpuNotice = "";
+    st.webGpuNoticeTone = "";
+    const errEl = $("err");
+    if (errEl) errEl.textContent = "";
+
+    const pid = currentSelectedProfileId() || s?.profile || "";
+    const hadDetected = Boolean(st.webGpuDetected && st.webGpuDetected.accelerator);
+    const prevName = st.webGpuDetected?.accelerator || "";
+    const useDetectedPrimary = Boolean(fromDetectedPrimary && hadDetected);
+    if (useDetectedPrimary) {
+      st.webGpuAdopting = true;
+    } else {
+      st.webGpuManualProbeBusy = true;
+    }
+    renderSleepWebAdoptUi();
+
+    const reqBody = { profile: pid };
+    if (!useDetectedPrimary) {
+      const gpuProfs = getGpuProfilesForWake(pid);
+      if (gpuProfs && Object.keys(gpuProfs).length) {
+        reqBody.gpu_profiles = gpuProfs;
+      }
+    }
+
+    try {
+      const res = await gateApi("/_gate/wake/adopt", {
+        method: "POST",
+        body: JSON.stringify(reqBody),
+      });
+      if (res && res.adopted) {
+        st.webGpuAdopting = true;
+        st.webGpuManualProbeBusy = false;
+        if (res.accelerator) {
+          st.webGpuDetected = {
+            accelerator: String(res.accelerator),
+            high_mem: Boolean(res.high_mem),
+            vram: st.webGpuDetected?.vram || "",
+          };
+        }
+        renderSleepWebAdoptUi();
+        try {
+          const cidParam = typeof cid !== "undefined" ? `?cid=${encodeURIComponent(cid)}` : "";
+          const fresh = await gateApi(`/_gate/status${cidParam}`);
+          if (typeof S !== "undefined" && fresh) {
+            Object.assign(S, fresh);
+            if (typeof render === "function") render();
+          }
+        } catch (_) { /* SSE will deliver state */ }
+        return;
+      }
+      st.webGpuDetected = null;
+      st.webGpuAdopting = false;
+      st.webGpuManualProbeBusy = false;
+      if (hadDetected) {
+        setSleepWebNotice(
+          isZh()
+            ? `网页端 ${prevName || "显卡"} 已断开，已恢复候选显卡抢卡列表`
+            : `Colab Web ${prevName || "GPU"} was disconnected; restored GPU hunt queue`,
+          "warn",
+          6500
+        );
+      } else {
+        setSleepWebNotice(
+          isZh()
+            ? "暂未检测到网页端已连接的 GPU 显卡，请先在 Colab 网页右上角连接显卡"
+            : "No connected GPU found in Colab Web yet; connect a GPU in Colab Web first",
+          "warn",
+          6500
+        );
+      }
+    } catch (e) {
+      st.webGpuAdopting = false;
+      st.webGpuManualProbeBusy = false;
+      setSleepWebNotice(
+        e?.message || (isZh() ? "接管网页端显卡失败" : "Failed to adopt Colab Web GPU"),
+        "err",
+        6500
+      );
+    }
+  }
+
+  function renderSleepWebAdoptUi() {
+    const bannerEl = $("sleep-web-banner");
+    const actionsEl = $("sleep-web-actions");
+    const queueBox = $("gpu-queue-box");
+    const pickCuEl = $("pick-web-cu-pill");
+    const wakeBtn = $("wake");
+    const wIcon = $("wicon");
+    const wText = $("wtext");
+    const badgeEl = $("badge");
+    const bTextEl = $("btext");
+    const titleEl = $("title");
+    const subEl = $("sub");
+    const pickEl = $("pick");
+    if (!bannerEl || !actionsEl || !wakeBtn) return;
+
+    const s = currentStatus();
+    if (!isSleepAdoptEligible(s)) {
+      bannerEl.hidden = true;
+      bannerEl.dataset.structKey = "";
+      actionsEl.hidden = true;
+      actionsEl.dataset.structKey = "";
+      if (pickCuEl) pickCuEl.hidden = true;
+      if (queueBox) queueBox.hidden = false;
+      if (pickEl) pickEl.classList.remove("sleep-adopt-lock");
+      wakeBtn.classList.remove("web-adopt-mode", "web-adopting-busy");
+      st._sleepCardOverridden = false;
+      return;
+    }
+
+    const det = st.webGpuDetected;
+    const isProbing = Boolean(st.webGpuProbing);
+    const isAdopting = Boolean(st.webGpuAdopting);
+    const isManualBusy = Boolean(st.webGpuManualProbeBusy);
+    // While probing (e.g. clicking "刷新"), show the live probing banner & only keep queue hidden if still adopting
+    const hasActiveWebGpu = Boolean(det && det.accelerator && !isProbing);
+
+    // If exiting an overridden host-card state outside `window.render()`, immediately re-run `window.render()`
+    // so `#badge`, `#btext`, `#title`, `#sub`, `#wicon`, `#wtext`, and `wakeBtn.disabled` restore in 0ms!
+    const willOverrideHost = Boolean(isAdopting || hasActiveWebGpu || isManualBusy);
+    if (!willOverrideHost && st._sleepCardOverridden) {
+      st._sleepCardOverridden = false;
+      wakeBtn.classList.remove("web-adopt-mode", "web-adopting-busy");
+      if (!st._inHostOnRender && typeof window.render === "function") {
+        window.render();
+        return;
+      }
+    }
+
+    if (queueBox) {
+      queueBox.hidden = hasActiveWebGpu || isAdopting;
+    }
+    if (pickCuEl) {
+      const bal = s?.cu?.balance;
+      const showTopCu = (hasActiveWebGpu || isAdopting) && bal != null;
+      pickCuEl.hidden = !showTopCu;
+      if (showTopCu) {
+        pickCuEl.textContent = isZh() ? `余额 ${Number(bal).toFixed(1)} CU` : `${Number(bal).toFixed(1)} CU`;
+      }
+    }
+    if (pickEl) {
+      pickEl.classList.toggle("sleep-adopt-lock", isAdopting);
+    }
+
+    const gpuName = det?.accelerator || "GPU";
+    const vramParts = [];
+    if (det?.vram) vramParts.push(det.vram);
+    if (det?.high_mem) vramParts.push(isZh() ? "高内存" : "High-RAM");
+    const vramSuffix = vramParts.length ? ` (${vramParts.join(" · ")})` : "";
+
+    // Synchronize top card badge, title, subtitle & primary CTA button without fighting index.html's 1s render()
+    if (isAdopting) {
+      st._sleepCardOverridden = true;
+      if (badgeEl) badgeEl.className = "badge web-adopting";
+      if (bTextEl) bTextEl.textContent = isZh() ? "正在接管" : "Adopting";
+      if (titleEl) titleEl.textContent = isZh() ? `正在接管 ${gpuName}...` : `Adopting ${gpuName}...`;
+      if (subEl) {
+        subEl.textContent = isZh()
+          ? "正在向 Colab 网页端实例绑定会话凭证，完成后立即进入部署进度…"
+          : "Binding session credentials to Colab Web runtime…";
+      }
+      wakeBtn.classList.add("web-adopt-mode", "web-adopting-busy");
+      wakeBtn.disabled = true;
+      if (wIcon) wIcon.innerHTML = SPIN_BTN_SVG;
+      if (wText) wText.textContent = isZh() ? `正在接管 ${gpuName} 并准备部署…` : `Adopting ${gpuName}…`;
+    } else if (hasActiveWebGpu) {
+      st._sleepCardOverridden = true;
+      // Preserve red FAILED badge, failure title, and failure reason (`S.reason`) when `s.state === "failed"`
+      if (s.state !== "failed") {
+        if (badgeEl) badgeEl.className = "badge web-ready";
+        if (bTextEl) bTextEl.textContent = isZh() ? "待接管" : "Web GPU Ready";
+        if (titleEl) titleEl.textContent = isZh() ? `检测到网页端 ${gpuName}` : `Colab Web ${gpuName} Ready`;
+        if (subEl) {
+          subEl.textContent = isZh()
+            ? `选择要运行的模型预设，点击下方按钮即可直接在这台 ${gpuName} 上部署启动。`
+            : `Pick a model profile and click below to deploy directly on this ${gpuName}.`;
+        }
+      }
+      wakeBtn.classList.add("web-adopt-mode");
+      wakeBtn.classList.remove("web-adopting-busy");
+      wakeBtn.disabled = false;
+      if (wIcon) wIcon.innerHTML = ZAP_BTN_SVG;
+      if (wText) wText.textContent = isZh() ? `接管 ${gpuName} 启动` : `Adopt ${gpuName} & Start`;
+    } else {
+      wakeBtn.classList.remove("web-adopt-mode", "web-adopting-busy");
+      if (isManualBusy) {
+        st._sleepCardOverridden = true;
+        wakeBtn.disabled = true;
+      }
+    }
+
+    // Banner (Stage 1 probing OR Stage 3/4 detected Web GPU)
+    const bannerSig = JSON.stringify({
+      isProbing,
+      hasActiveWebGpu,
+      isAdopting,
+      gpuName,
+      vramSuffix,
+      lang: isZh() ? "zh" : "en",
+    });
+    if (isProbing) {
+      bannerEl.hidden = false;
+      if (bannerEl.dataset.structKey !== bannerSig) {
+        bannerEl.dataset.structKey = bannerSig;
+        bannerEl.innerHTML = `
+          <div class="sleep-web-probe-box" id="sleep-web-probe-box">
+            ${MINI_SPIN_SVG}
+            <span>${isZh() ? "正在检查 Colab 账号下是否有网页端已连显卡…" : "Checking Colab account for connected Web GPU…"}</span>
+          </div>
+        `;
+      }
+    } else if (hasActiveWebGpu || isAdopting) {
+      bannerEl.hidden = false;
+      if (bannerEl.dataset.structKey !== bannerSig) {
+        bannerEl.dataset.structKey = bannerSig;
+        bannerEl.innerHTML = `
+          <div class="sleep-web-hit-box" id="sleep-web-hit-box">
+            <div class="sleep-web-hit-left">
+              <span class="sleep-web-dot"></span>
+              <span>${esc(isZh() ? `网页端已连接：${gpuName}${vramSuffix}` : `Connected in Colab Web: ${gpuName}${vramSuffix}`)}</span>
+            </div>
+            <button type="button" class="sleep-web-refresh-btn" id="sleep-web-refresh-btn" ${isAdopting ? "disabled" : ""}>
+              ${isZh() ? "刷新" : "Refresh"}
+            </button>
+          </div>
+        `;
+        const refBtn = $("sleep-web-refresh-btn");
+        if (refBtn) {
+          refBtn.onclick = (e) => {
+            e.preventDefault();
+            probeSleepWebGpu({ manual: true });
+          };
+        }
+      }
+    } else {
+      bannerEl.hidden = true;
+      bannerEl.dataset.structKey = "";
+      bannerEl.innerHTML = "";
+    }
+
+    // Bottom Actions Row & Notice
+    actionsEl.hidden = false;
+    const actSig = JSON.stringify({
+      hasActiveWebGpu: hasActiveWebGpu || isAdopting,
+      isProbing,
+      isAdopting,
+      isManualBusy,
+      notice: st.webGpuNotice,
+      tone: st.webGpuNoticeTone,
+      lang: isZh() ? "zh" : "en",
+    });
+    if (actionsEl.dataset.structKey !== actSig) {
+      actionsEl.dataset.structKey = actSig;
+      const noticeHtml = st.webGpuNotice
+        ? `<div class="sleep-web-notice ${esc(st.webGpuNoticeTone)}" id="sleep-web-notice">${esc(st.webGpuNotice)}</div>`
+        : "";
+      if (hasActiveWebGpu || isAdopting) {
+        actionsEl.innerHTML = `
+          <div class="sleep-web-single-wrap">
+            <a href="https://colab.research.google.com/notebooks/empty.ipynb" target="_blank" rel="noopener noreferrer" class="sleep-web-btn-link full" id="sleep-web-open-link">
+              <span>${isZh() ? "打开 Colab 网页" : "Open Colab Web"}</span>
+              <span>↗</span>
+            </a>
+            <div class="sleep-web-subhint" id="sleep-web-subhint">
+              ${isZh()
+                ? "如需换卡或改回队列抢卡，请先在 Colab 网页断开当前实例后点「刷新」"
+                : "To switch GPUs or return to queue hunting, disconnect in Colab Web and click Refresh"}
+            </div>
+          </div>
+          ${noticeHtml}
+        `;
+      } else {
+        const rightBusy = isProbing || isManualBusy;
+        const rightTxt = isManualBusy
+          ? (isZh() ? "正在查询并接管…" : "Checking & adopting…")
+          : (isProbing
+            ? (isZh() ? "检测中…" : "Checking…")
+            : (isZh() ? "接管网页显卡" : "Adopt Web GPU"));
+        actionsEl.innerHTML = `
+          <div class="sleep-web-row">
+            <a href="https://colab.research.google.com/notebooks/empty.ipynb" target="_blank" rel="noopener noreferrer" class="sleep-web-btn-link" id="sleep-web-open-link">
+              <span>${isZh() ? "打开 Colab 网页" : "Open Colab Web"}</span>
+              <span>↗</span>
+            </a>
+            <button type="button" class="sleep-web-btn-adopt" id="sleep-direct-adopt-btn" ${rightBusy ? "disabled" : ""}>
+              ${rightBusy ? MINI_SPIN_SVG : ""}
+              <span>${esc(rightTxt)}</span>
+            </button>
+          </div>
+          ${noticeHtml}
+        `;
+        const dirBtn = $("sleep-direct-adopt-btn");
+        if (dirBtn) {
+          dirBtn.onclick = (e) => {
+            e.preventDefault();
+            triggerSleepDirectAdopt({ fromDetectedPrimary: false });
+          };
+        }
+      }
     }
   }
 
@@ -7383,6 +7819,14 @@
     });
 
     window.addEventListener("resize", () => syncHeaderAndViewport());
+    const maybeAutoProbeOnFocus = () => {
+      if (document.visibilityState && document.visibilityState !== "visible") return;
+      if (!isSleepAdoptEligible()) return;
+      if (Date.now() - (st._webGpuLastProbeAt || 0) < 3000) return;
+      probeSleepWebGpu({ manual: false, fromFocus: true });
+    };
+    window.addEventListener("focus", maybeAutoProbeOnFocus);
+    document.addEventListener("visibilitychange", maybeAutoProbeOnFocus);
 
     // Live 1s clock updater for session details, hunt timer, cooldown countdown, and upgrade hold timer
     setInterval(() => {
@@ -7483,6 +7927,16 @@
     getGpuProfilesForWake,
     formatProfileBadgesHtml,
     formatProfileSummaryLine,
+    handlePrimaryWakeClick() {
+      const s = currentStatus();
+      if (!isSleepAdoptEligible(s)) return false;
+      if (st.webGpuAdopting || st.webGpuManualProbeBusy) return true;
+      if (st.webGpuDetected && st.webGpuDetected.accelerator && !st.webGpuProbing) {
+        triggerSleepDirectAdopt({ fromDetectedPrimary: true });
+        return true;
+      }
+      return false;
+    },
     openMainProfileCascade(anchorEl) {
       openCascadeMenu({
         kind: "main",
@@ -7499,6 +7953,14 @@
       }
     },
     onRender(serverNow) {
+      st._inHostOnRender = true;
+      try {
+        return this._onRenderImpl(serverNow);
+      } finally {
+        st._inHostOnRender = false;
+      }
+    },
+    _onRenderImpl(serverNow) {
       const s = currentStatus();
       if (s?.private_task_gate?.locked) {
         resetProfileStudioState();
@@ -7552,6 +8014,23 @@
         _serverClockOffset = s.server_time - (Date.now() / 1000);
       }
       renderGpuQueueChecklist();
+      if (isSleepAdoptEligible(s)) {
+        if (!st._webGpuInitialProbed) {
+          st._webGpuInitialProbed = true;
+          probeSleepWebGpu({ manual: false });
+        }
+      } else if (st._webGpuInitialProbed || st.webGpuDetected || st.webGpuProbing || st._webGpuSilentProbing || st.webGpuAdopting || st.webGpuManualProbeBusy) {
+        ++st._webGpuProbeSeq;
+        st._webGpuInitialProbed = false;
+        st.webGpuDetected = null;
+        st.webGpuProbing = false;
+        st._webGpuSilentProbing = false;
+        st.webGpuAdopting = false;
+        st.webGpuManualProbeBusy = false;
+        st.webGpuNotice = "";
+        st.webGpuNoticeTone = "";
+      }
+      renderSleepWebAdoptUi();
       renderHuntPanel(serverNow);
       syncHeaderAndViewport();
       if (s && s.state === "ready") {

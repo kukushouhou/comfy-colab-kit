@@ -548,8 +548,9 @@ async def test_browser_gpu_prewake_auto_adopt_midhunt_adopt_and_instant_endpoint
     assert "stop" not in colab_mid.calls
     assert [c for c in colab_mid.calls if c.startswith("new:")] == ["new:comfy:A100", "new:comfy:G4"]
 
-    # 3) On-demand `POST /_gate/wake/adopt` while sleeping (409), empty mid-hunt (adopted=False, hunt continues),
-    # and instant mid-flight interrupt when browser GPU connects!
+    # 3) On-demand `GET /_gate/wake/web-gpu` + `POST /_gate/wake/adopt` directly from SLEEPING
+    #    (empty -> stays SLEEPING without starting hunt; connected -> peeks & adopts directly;
+    #     disconnect + refresh -> available=False) AND mid-hunt instant interrupt!
     in_flight = asyncio.Event()
 
     class SlowQueueColab(FakeColab):
@@ -569,9 +570,121 @@ async def test_browser_gpu_prewake_auto_adopt_midhunt_adopt_and_instant_endpoint
     c = TestClient(TestServer(app_api))
     await c.start_server()
     try:
-        # 409 while sleeping
-        r_sleep = await c.post("/_gate/wake/adopt", json={})
-        assert r_sleep.status == 409
+        # Unknown profile while sleeping -> 404 and stays SLEEPING
+        r_bad_prof = await c.post("/_gate/wake/adopt", json={"profile": "no-such-prof"})
+        assert r_bad_prof.status == 404
+        assert app_api[SESSION].machine.state == State.SLEEPING
+
+        # Empty browser account while sleeping -> 200 adopted=False, woke=False, MUST stay SLEEPING (no hunt!)
+        r_sleep_empty = await c.post("/_gate/wake/adopt", json={"profile": "tiny"})
+        assert r_sleep_empty.status == 200
+        j_sleep_empty = await r_sleep_empty.json()
+        assert j_sleep_empty["adopted"] is False and j_sleep_empty["woke"] is False
+        assert app_api[SESSION].machine.state == State.SLEEPING
+        assert not any(x.startswith("new:") for x in colab_api.calls)
+
+        # Connect A100 in browser -> GET /_gate/wake/web-gpu sees A100 (read-only), then disconnect -> refresh sees False!
+        colab_api.add_browser_gpu("A100", high_mem=True, endpoint="gpu-a100-web-sleep")
+        r_peek_1 = await c.get("/_gate/wake/web-gpu")
+        assert r_peek_1.status == 200
+        j_peek_1 = await r_peek_1.json()
+        assert j_peek_1["available"] is True and j_peek_1["accelerator"] == "A100" and j_peek_1["vram"] == "80 GB"
+        assert "comfy" not in colab_api.live
+
+        colab_api.clear_browser_gpus()
+        r_peek_2 = await c.get("/_gate/wake/web-gpu")
+        assert (await r_peek_2.json())["available"] is False
+
+        # Direct sleep-to-ready adoption with per-GPU profile override (`gpu_profiles: {"A100": "tiny"}`)
+        colab_api.add_browser_gpu("A100", high_mem=True, endpoint="gpu-a100-web-direct")
+        r_direct = await c.post("/_gate/wake/adopt", json={
+            "profile": "minimax-h3-image",
+            "gpu_profiles": {"A100": "tiny"},
+        })
+        assert r_direct.status == 200
+        j_direct = await r_direct.json()
+        assert j_direct["adopted"] is True and j_direct["woke"] is True and j_direct["accelerator"] == "A100"
+        assert j_direct["profile"] == "tiny"
+        await wait_for(lambda: app_api[SESSION].machine.state == State.READY)
+        assert app_api[SESSION].status()["profile"] == "tiny"
+        assert app_api[SESSION].status()["accelerator"] == "A100"
+        assert not any(x.startswith("new:") for x in colab_api.calls)
+        await app_api[SESSION].stop("reset for failed-state test")
+        assert app_api[SESSION].machine.state == State.SLEEPING
+
+        # State.FAILED regression test (Candidates 1, 2 & 3):
+        # Simulate a CLI-allocated L4 VM failing mid-setup (`State.FAILED` with `"comfy"` still live in `colab_api.live`).
+        sess_f = app_api[SESSION]
+        colab_api.live.add("comfy")
+        colab_api.live_details["comfy"] = {"endpoint": "gpu-l4-cli-failed", "hardware": "L4", "accelerator": "L4"}
+        sess_f.active_accelerator = "L4"
+        sess_f.machine.state = State.FAILED
+        sess_f.machine.reason = "KIT_FAILED: simulated setup failure"
+
+        # 1) `GET /_gate/wake/web-gpu` in FAILED must NOT misreport Gate's own failed CLI "comfy" L4 as a Web GPU!
+        r_fail_peek = await c.get("/_gate/wake/web-gpu")
+        assert (await r_fail_peek.json())["available"] is False
+        # Empty `POST /_gate/wake/adopt` in FAILED must NOT wipe FAILED state or stop anything yet
+        r_fail_empty = await c.post("/_gate/wake/adopt", json={"profile": "tiny"})
+        assert (await r_fail_empty.json())["adopted"] is False
+        assert sess_f.machine.state == State.FAILED
+
+        # 2) When user connects a fresh browser A100 while Gate is in FAILED:
+        #    2a) If stopping the old failed CLI L4 fails with a non-404 error, `adopt_now` aborts cleanly
+        #        BEFORE touching or killing the browser A100!
+        colab_api.add_browser_gpu("A100", high_mem=True, endpoint="gpu-a100-web-after-fail")
+        orig_stop = colab_api.stop
+
+        async def _fail_once_stop(target_name):
+            raise ColabError("colab stop failed (1): HTTP 500 Internal Server Error")
+
+        colab_api.stop = _fail_once_stop
+        r_fail_stop_err = await c.post("/_gate/wake/adopt", json={"profile": "tiny"})
+        j_fail_stop_err = await r_fail_stop_err.json()
+        assert j_fail_stop_err["adopted"] is False
+        assert sess_f.machine.state == State.FAILED
+        assert len(colab_api.unassigned_vms) == 1 and colab_api.unassigned_vms[0]["endpoint"] == "gpu-a100-web-after-fail"
+        assert colab_api.live_details["comfy"]["endpoint"] == "gpu-l4-cli-failed"
+
+        #    2b) Once `stop` succeeds, `POST /_gate/wake/adopt` stops the old failed CLI L4 FIRST
+        #        and THEN binds & boots the new browser A100 without killing A100!
+        colab_api.stop = orig_stop
+        r_fail_adopt = await c.post("/_gate/wake/adopt", json={"profile": "tiny"})
+        j_fail_adopt = await r_fail_adopt.json()
+        assert j_fail_adopt["adopted"] is True and j_fail_adopt["accelerator"] == "A100"
+        await wait_for(lambda: sess_f.machine.state == State.READY)
+        assert sess_f.status()["accelerator"] == "A100"
+        assert colab_api.live_details["comfy"]["endpoint"] == "gpu-a100-web-after-fail"
+
+        await sess_f.stop("reset for mid-hunt test")
+        assert sess_f.machine.state == State.SLEEPING
+
+        # 3) Coalescing check when first caller cancels mid-flight: only 1 `peek_unassigned` call runs!
+        orig_adopt = colab_api.adopt_unassigned
+        slow_peek_started = asyncio.Event()
+        release_slow_peek = asyncio.Event()
+
+        async def _gated_adopt(name, candidates=None, allow_any_gpu=True, *, dry_run=False, ignore_target_local=False):
+            if dry_run:
+                slow_peek_started.set()
+                await release_slow_peek.wait()
+            return await orig_adopt(
+                name, candidates=candidates, allow_any_gpu=allow_any_gpu,
+                dry_run=dry_run, ignore_target_local=ignore_target_local,
+            )
+
+        colab_api.adopt_unassigned = _gated_adopt
+        before_peeks = colab_api.calls.count("peek_unassigned")
+        t1 = asyncio.create_task(sess_f.inspect_web_gpu())
+        await asyncio.wait_for(slow_peek_started.wait(), timeout=2.0)
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        t2 = asyncio.create_task(sess_f.inspect_web_gpu())
+        release_slow_peek.set()
+        await t2
+        assert colab_api.calls.count("peek_unassigned") - before_peeks == 1
+        colab_api.adopt_unassigned = orig_adopt
 
         # Start hunting with per-GPU profile override (L4 -> tiny)
         rw = await c.post("/_gate/wake", json={

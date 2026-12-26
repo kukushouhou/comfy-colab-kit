@@ -692,8 +692,26 @@ async def wake_queue_route(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "profile": st.get("profile"), "hunt": st.get("hunt")})
 
 
+async def wake_web_gpu_route(request: web.Request) -> web.Response:
+    """GET /_gate/wake/web-gpu: read-only check for an unassigned browser-connected Colab GPU while sleeping.
+
+    Intentional scope: internal Web Studio sleep-card helper omitted from external Agent `openapi.yaml`.
+    """
+    ident = _ident(request)
+    try:
+        authorize(ident, "wake", request.app[SETTINGS])
+    except AuthError as e:
+        return err(e.status, e.code, e.msg)
+    s: Session = request.app[SESSION]
+    res = await s.inspect_web_gpu()
+    return web.json_response({"ok": True, **res})
+
+
 async def wake_adopt_route(request: web.Request) -> web.Response:
     """POST /_gate/wake/adopt: immediately probe and adopt an unassigned browser-connected Colab GPU.
+
+    Supports both direct sleep-card adoption (adopting & booting the selected profile in one step without
+    starting a background hunt loop when no browser GPU exists) and mid-hunt adoption during `ALLOCATING`.
 
     Intentional scope: like `/_gate/wake/queue`, this is an internal Web Studio wake-panel helper
     and is deliberately omitted from the concise external Agent contract in `openapi.yaml`.
@@ -703,14 +721,37 @@ async def wake_adopt_route(request: web.Request) -> web.Response:
         authorize(ident, "wake", request.app[SETTINGS])
     except AuthError as e:
         return err(e.status, e.code, e.msg)
+    body = await _body(request)
+    profile = body.get("profile")
+    if profile is not None and not isinstance(profile, str):
+        return err(400, "bad_request", "profile must be a string")
+    workflows = body.get("workflows")
+    if workflows is not None and (not isinstance(workflows, list) or not all(isinstance(x, str) for x in workflows)):
+        return err(400, "bad_request", "workflows must be a list of strings")
+    gpu_profiles = body.get("gpu_profiles")
+    if gpu_profiles is not None and not isinstance(gpu_profiles, dict):
+        return err(400, "bad_request", "gpu_profiles must be an object mapping GPU tier -> profile id")
     s: Session = request.app[SESSION]
+    client_ip = get_client_ip(request)
     try:
-        res = await s.adopt_now()
+        res = await s.adopt_now(
+            profile_id=profile,
+            by=ident.email,
+            ip=client_ip,
+            workflows=workflows,
+            gpu_profiles=gpu_profiles,
+        )
+    except KeyError as ke:
+        return err(404, "unknown_profile", f"unknown profile {ke.args[0] if ke.args else profile!r}")
+    except ValueError as e:
+        return err(400, "invalid_accelerator", str(e))
     except RuntimeError:
-        return err(409, "not_allocating", "当前不在排队抢卡状态，无需手动接管")
+        return err(409, "not_allocating", "当前实例已在运行或关机中，无需手动接管")
+    if res.get("refused"):
+        return err(409, str(res["refused"]), f"wake refused: {res['refused']}")
     if res.get("adopted") and not res.get("already_allocated"):
-        _bind_gpu_project_for_session(request, clear_if_open=False)
-    return web.json_response({"ok": True, **res, "hunt": s.status().get("hunt")})
+        _bind_gpu_project_for_session(request, clear_if_open=bool(res.get("woke")))
+    return web.json_response({"ok": True, **res, "state": s.machine.state.value, "hunt": s.status().get("hunt")})
 
 
 async def gpus_refresh_route(request: web.Request) -> web.Response:
@@ -3111,6 +3152,7 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/profiles", profiles_route)
     r.add_post("/_gate/wake", wake)
     r.add_post("/_gate/wake/queue", wake_queue_route)
+    r.add_get("/_gate/wake/web-gpu", wake_web_gpu_route)
     r.add_post("/_gate/wake/adopt", wake_adopt_route)
     r.add_post("/_gate/gpus/refresh", gpus_refresh_route)
     r.add_post("/_gate/upgrade/start", upgrade_start_route)

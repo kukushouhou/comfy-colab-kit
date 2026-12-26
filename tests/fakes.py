@@ -25,6 +25,9 @@ class FakeColab:
         self.unassigned_vms.append(vm)
         return vm
 
+    def clear_browser_gpus(self) -> None:
+        self.unassigned_vms.clear()
+
     async def sessions(self):
         self.calls.append("sessions")
         names = sorted(self.live)
@@ -46,13 +49,22 @@ class FakeColab:
             }
         return out
 
-    async def adopt_unassigned(self, name: str, candidates: list[str] | None = None, allow_any_gpu: bool = True):
-        self.calls.append("adopt_unassigned")
-        if name in self.live and name in self.live_details:
+    async def adopt_unassigned(
+        self,
+        name: str,
+        candidates: list[str] | None = None,
+        allow_any_gpu: bool = True,
+        *,
+        dry_run: bool = False,
+        ignore_target_local: bool = False,
+    ):
+        self.calls.append("peek_unassigned" if dry_run else "adopt_unassigned")
+        if not ignore_target_local and name in self.live and name in self.live_details:
             d = self.live_details[name]
             acc = str(d.get("accelerator") or "L4").upper()
             return {
-                "adopted": True,
+                "adopted": not dry_run,
+                "available": True,
                 "accelerator": acc,
                 "high_mem": "high" in str(d.get("shape") or "").lower(),
                 "endpoint": str(d.get("endpoint") or f"gpu-{acc.lower()}-s-fake"),
@@ -72,6 +84,15 @@ class FakeColab:
             chosen_idx = 0
         if chosen_idx is None:
             return None
+        if dry_run:
+            vm = self.unassigned_vms[chosen_idx]
+            return {
+                "adopted": False,
+                "available": True,
+                "accelerator": vm["accelerator"],
+                "high_mem": bool(vm["high_mem"]),
+                "endpoint": vm["endpoint"],
+            }
         vm = self.unassigned_vms.pop(chosen_idx)
         acc = vm["accelerator"]
         hm = bool(vm["high_mem"])
@@ -84,7 +105,7 @@ class FakeColab:
             "variant": "GPU",
             "accelerator": acc,
         }
-        return {"adopted": True, "accelerator": acc, "high_mem": hm, "endpoint": ep}
+        return {"adopted": True, "available": True, "accelerator": acc, "high_mem": hm, "endpoint": ep}
 
     async def new(self, name, accelerator, high_mem=False, timeout=180):
         self.calls.append(f"new:{name}:{accelerator}")
