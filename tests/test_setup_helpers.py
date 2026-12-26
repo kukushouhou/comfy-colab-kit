@@ -378,6 +378,59 @@ def test_prepare_extender_latent_workflow(monkeypatch):
     assert all("widgets" not in n for n in g["nodes"])
 
 
+def test_prepare_wan22_14b_workflows_and_fp16_variant(monkeypatch):
+    from gate.config import Settings
+    from gate.plan import build_plan
+    from gate.profiles import expand_profile_variants, load_profile
+
+    base = load_profile(ROOT / "profiles/examples/wan22-14b")
+    variants = {p.id: p for p in expand_profile_variants(base)}
+    s = Settings.from_env({"AUTH_DISABLED": "true"})
+
+    # FP8 accelerated tier: verify i2v + t2v (proxyWidgets) 4-step LoRA overrides and animate2 wiring
+    plan_fp8 = build_plan(variants["wan22-14b"], s, ["wan22-14b-i2v", "wan22-14b-t2v", "wan22-14b-flf2v", "wan-animate2"], actual_accelerator="A100")
+    monkeypatch.setattr(setup, "PLAN", plan_fp8)
+    wfs_fp8 = {w["id"]: w for w in plan_fp8["workflows"]}
+
+    g_i2v = setup.prepare_workflow(wfs_fp8["wan22-14b-i2v"], wfs_fp8["wan22-14b-i2v"]["inline"].encode(), "app")
+    n129 = next(n for n in g_i2v["nodes"] if n["id"] == 129)
+    assert n129["widgets_values"][11] is True
+    sg_i2v_nodes = {n["id"]: n for n in g_i2v["definitions"]["subgraphs"][0]["nodes"]}
+    assert sg_i2v_nodes[131]["widgets_values"] == [True]
+
+    g_t2v = setup.prepare_workflow(wfs_fp8["wan22-14b-t2v"], wfs_fp8["wan22-14b-t2v"]["inline"].encode(), "app")
+    sg_t2v_nodes = {n["id"]: n for n in g_t2v["definitions"]["subgraphs"][0]["nodes"]}
+    assert sg_t2v_nodes[129]["widgets_values"] == [True]
+
+    g_flf = setup.prepare_workflow(wfs_fp8["wan22-14b-flf2v"], wfs_fp8["wan22-14b-flf2v"]["inline"].encode(), "app")
+    assert g_flf["extra"]["linearData"]["outputs"] == [83]
+
+    g_anim = setup.prepare_workflow(wfs_fp8["wan-animate2"], wfs_fp8["wan-animate2"]["inline"].encode(), "app")
+    assert g_anim["extra"]["linearData"]["outputs"] == [246, 292]
+
+    # FP16 full-precision variant: verify model_aliases rewrite all diffusion models + text encoder
+    plan_fp16 = build_plan(variants["wan22-14b-fp16"], s, ["wan22-14b-i2v", "wan22-14b-t2v", "wan-animate2"], actual_accelerator="A100")
+    monkeypatch.setattr(setup, "PLAN", plan_fp16)
+    wfs_fp16 = {w["id"]: w for w in plan_fp16["workflows"]}
+
+    g_i2v_16 = setup.prepare_workflow(wfs_fp16["wan22-14b-i2v"], wfs_fp16["wan22-14b-i2v"]["inline"].encode(), "app")
+    sg_i2v_16 = {n["id"]: n for n in g_i2v_16["definitions"]["subgraphs"][0]["nodes"]}
+    assert sg_i2v_16[95]["widgets_values"][0] == "wan2.2_i2v_high_noise_14B_fp16.safetensors"
+    assert sg_i2v_16[96]["widgets_values"][0] == "wan2.2_i2v_low_noise_14B_fp16.safetensors"
+    assert sg_i2v_16[84]["widgets_values"][0] == "umt5_xxl_fp16.safetensors"
+
+    g_t2v_16 = setup.prepare_workflow(wfs_fp16["wan22-14b-t2v"], wfs_fp16["wan22-14b-t2v"]["inline"].encode(), "app")
+    sg_t2v_16 = {n["id"]: n for n in g_t2v_16["definitions"]["subgraphs"][0]["nodes"]}
+    assert sg_t2v_16[75]["widgets_values"][0] == "wan2.2_t2v_high_noise_14B_fp16.safetensors"
+    assert sg_t2v_16[76]["widgets_values"][0] == "wan2.2_t2v_low_noise_14B_fp16.safetensors"
+    assert sg_t2v_16[71]["widgets_values"][0] == "umt5_xxl_fp16.safetensors"
+
+    g_anim_16 = setup.prepare_workflow(wfs_fp16["wan-animate2"], wfs_fp16["wan-animate2"]["inline"].encode(), "app")
+    sg_anim_16 = {n["id"]: n for n in g_anim_16["definitions"]["subgraphs"][0]["nodes"]}
+    assert sg_anim_16[239]["widgets_values"][0] == "wan_animate_2_distill_bf16.safetensors"
+    assert sg_anim_16[9]["widgets_values"][0] == "umt5_xxl_fp16.safetensors"
+
+
 def test_decorate_app_nodes_preserves_primitive_boolean_and_int_types(monkeypatch):
     from gate.config import Settings
     from gate.plan import build_plan

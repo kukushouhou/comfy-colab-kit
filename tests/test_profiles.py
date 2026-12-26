@@ -41,7 +41,7 @@ def test_examples_parse(path):
 
 
 def test_three_example_profiles():
-    assert sorted(p.parent.name for p in EXAMPLES) == ["flux-klein", "minimax-h3-image", "minimax-h3-video", "moss-image", "qwen-image", "sd-latest", "wan-ltx-video"]
+    assert sorted(p.parent.name for p in EXAMPLES) == ["flux-klein", "minimax-h3-image", "minimax-h3-video", "moss-image", "qwen-image", "sd-latest", "wan-ltx-video", "wan22-14b"]
 
 
 def test_moss_profile_contents():
@@ -337,6 +337,7 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         "moss-image-bf16-full": ("MOSS-Image", "BF16", 33.12, {"sft-bf16", "te-bf16", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
         "qwen-image-w4a8": ("Qwen-Image 2.1", "W4A8", 20.08, {"q21-turbo-int8", "q3vl-8b-w4a8", "pe-t2i-w4a8", "q21-vae"}),
         "qwen-image-bf16": ("Qwen-Image 2.1", "BF16", 33.74, {"q21-turbo-int8", "q3vl-8b-bf16", "pe-t2i", "q21-vae"}),
+        "wan22-14b-fp16": ("Wan & LTX-Video", "FP16", 66.35, {"wan22-i2v-high-fp16", "wan22-i2v-low-fp16", "wan22-i2v-lora-high", "wan22-i2v-lora-low", "umt5-xxl-fp16", "wan21-vae"}),
     }
     for vid, (fam, quant, wake_gb, expected_core_ids) in expected_variants.items():
         assert vid in ok, vid

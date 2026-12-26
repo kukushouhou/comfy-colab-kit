@@ -147,6 +147,7 @@ class Settings:
         "profiles/examples/moss-image",
         "profiles/examples/flux-klein",
         "profiles/examples/wan-ltx-video",
+        "profiles/examples/wan22-14b",
         "profiles/examples/sd-latest",
         "profiles/examples/qwen-image",
         "profiles/examples/minimax-h3-image",

@@ -1,0 +1,340 @@
+# Wan 2.2 A14B (I2V / T2V / FLF2V) & Wan-Animate 2 profile for Colab A100/G4 (primary) & L4 fallback.
+# Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Comfy-Org (Alibaba Wan Team, Apache-2.0).
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: wan22-14b
+family: Wan
+title: Wan 2.2 14B 加速版
+short_title: 14B 加速版
+quant: FP8
+description: A14B 双专家 FP8 + 4步加速 LoRA · 文生/图生/首尾帧视频 + Wan-Animate 2 动作迁移
+accelerator: A100
+high_mem: true
+fallback_accelerators:
+- G4
+- L4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: f40a4fb
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '1.0'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.59.15
+models:
+- id: wan22-i2v-high-fp8
+  dest: diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: 6122e79d55e0f235698d11d657f3b196c5273c830da00b2b013c5a048d5e6a42
+  size_gb: 13.31
+  core: true
+- id: wan22-i2v-low-fp8
+  dest: diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: 5471a457b6ac404202a5fbe6c11595a3d5641fc766b00f38763f72303fffc21e
+  size_gb: 13.31
+  core: true
+- id: wan22-i2v-lora-high
+  dest: loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors
+  license: Apache-2.0
+  sha256: d176c808d6fc461999b68e321efcb7501b20b8c3797523ed0df14f7d1deff11e
+  size_gb: 1.14
+  core: true
+- id: wan22-i2v-lora-low
+  dest: loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors
+  license: Apache-2.0
+  sha256: 024f21de095bc8fad9809ded3e9e49a2e170dcf27075da8145ba7d60d8aab7f9
+  size_gb: 1.14
+  core: true
+- id: umt5-xxl-fp8
+  dest: text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors
+  license: Apache-2.0
+  sha256: c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68
+  size_gb: 6.27
+  core: true
+- id: wan21-vae
+  dest: vae/wan_2.1_vae.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/vae/wan_2.1_vae.safetensors
+  license: Apache-2.0
+  sha256: 2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b
+  size_gb: 0.24
+  core: true
+- id: wan22-t2v-high-fp8
+  dest: diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: cad711ae211c8b23455ec68cd6a190a33a3d874234a77eb57266d73f8f0e6c9f
+  size_gb: 13.31
+- id: wan22-t2v-low-fp8
+  dest: diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: e71b96d7c82e638694c5e7fb98fac4bfb0e4ddc5fbbb4b1df40da8f0f1278a97
+  size_gb: 13.31
+- id: wan22-t2v-lora-high
+  dest: loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors
+  license: Apache-2.0
+  sha256: 698321cb86bd30c4af06c9b84e656a1048c8cb54e06d50694536fb5de37fde41
+  size_gb: 1.14
+- id: wan22-t2v-lora-low
+  dest: loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors
+  license: Apache-2.0
+  sha256: ec95216e614b3c132c11bfb387b11feedf62163150ccc9068bca8a189771e75a
+  size_gb: 1.14
+- id: wan-animate2-distill-int8
+  dest: diffusion_models/wan_animate_2_distill_int8_convrot.safetensors
+  url: hf://Comfy-Org/Wan-Animate-2/diffusion_models/wan_animate_2_distill_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: d2e566ecac3f164cb1a6b63dc7d868d6678c9affa49fbceb3abe4f9458f89c8a
+  size_gb: 15.51
+- id: clip-vision-h
+  dest: clip_vision/clip_vision_h.safetensors
+  url: hf://Comfy-Org/Wan-Animate-2/clip_vision/clip_vision_h.safetensors
+  license: Apache-2.0
+  sha256: 64a7ef761bfccbadbaa3da77366aac4185a6c58fa5de5f589b42a65bcc21f161
+  size_gb: 1.18
+- id: wan21-vae-bf16
+  dest: vae/Wan2_1_VAE_bf16.safetensors
+  url: hf://Comfy-Org/Wan-Animate-2/vae/Wan2_1_VAE_bf16.safetensors
+  license: Apache-2.0
+  sha256: 1ab9a32cc2c740f6e39d80d367ce5dcc28db8c71b79b28670546b8973e9d75f9
+  size_gb: 0.24
+# ── Full-precision shelf used by the wan22-14b-fp16 variant (never downloaded on a plain FP8 wake) ──
+- id: wan22-i2v-high-fp16
+  dest: diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors
+  license: Apache-2.0
+  sha256: c21c21efa368d529a982a7d89dd11d86608b5937cae9a125d0ffe5491918a100
+  size_gb: 26.62
+- id: wan22-i2v-low-fp16
+  dest: diffusion_models/wan2.2_i2v_low_noise_14B_fp16.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp16.safetensors
+  license: Apache-2.0
+  sha256: edb89340c8a6fbf1a70e76a839ae01eaf7d289f05ea1ebd6b1a3fc6f533826e9
+  size_gb: 26.62
+- id: wan22-t2v-high-fp16
+  dest: diffusion_models/wan2.2_t2v_high_noise_14B_fp16.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp16.safetensors
+  license: Apache-2.0
+  sha256: c793e1515320fc8883ac8f97e2a45270c35edd8c4e334a6d42d3e95455bd8da2
+  size_gb: 26.61
+- id: wan22-t2v-low-fp16
+  dest: diffusion_models/wan2.2_t2v_low_noise_14B_fp16.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp16.safetensors
+  license: Apache-2.0
+  sha256: 431d1613ffa809ae1f735b661a01788c6d74991f51efd01f45d5aee955ccd224
+  size_gb: 26.61
+- id: umt5-xxl-fp16
+  dest: text_encoders/umt5_xxl_fp16.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/text_encoders/umt5_xxl_fp16.safetensors
+  license: Apache-2.0
+  sha256: 7b8850f1961e1cf8a77cca4c964a358d303f490833c6c087d0cff4b2f99db2af
+  size_gb: 10.59
+- id: wan-animate2-distill-bf16
+  dest: diffusion_models/wan_animate_2_distill_bf16.safetensors
+  url: hf://Comfy-Org/Wan-Animate-2/diffusion_models/wan_animate_2_distill_bf16.safetensors
+  license: Apache-2.0
+  sha256: eb05383cb4b71228bbeb959f4468431a93ab25d0399054b317f399be114d08f9
+  size_gb: 30.54
+workflows:
+- id: wan22-14b-i2v
+  title: 首帧图生视频（Wan 2.2 14B 双专家 · 4步加速）
+  short_title: 首帧图生视频
+  source: https://huggingface.co/Comfy-Org/Wan-2.2
+  license: MIT template; weights Apache-2.0 (Alibaba Wan Team)
+  file: workflows/official_video_wan2_2_14B_i2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_wan2_2_14B_i2v.json
+  upstream_sha256: 06f7741a8c9047c11d81ff9ca2c5ff8e6099ac41f16b638b581b9cf8975852f8
+  models:
+  - wan22-i2v-high-fp8
+  - wan22-i2v-low-fp8
+  - wan22-i2v-lora-high
+  - wan22-i2v-lora-low
+  - umt5-xxl-fp8
+  - wan21-vae
+  overrides:
+  - node: 129
+    widget_index: 11
+    value: true
+  app:
+    inputs:
+    - - 97
+      - image
+      - 起始帧参考图 (Start Image)
+    - - 129
+      - text
+      - 提示词
+    - - 129
+      - width
+      - 视频宽度 (Width)
+    - - 129
+      - height
+      - 视频高度 (Height)
+    - - 129
+      - value_1
+      - 视频时长秒数 (Duration Seconds)
+    - - 129
+      - value
+      - 启用 4步加速 LoRA (4-Step LoRA)
+    - - 129
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 108
+- id: wan22-14b-t2v
+  title: 文生视频（Wan 2.2 14B 双专家 · 4步加速）
+  short_title: 文生视频
+  source: https://huggingface.co/Comfy-Org/Wan-2.2
+  license: MIT template; weights Apache-2.0 (Alibaba Wan Team)
+  file: workflows/official_video_wan2_2_14B_t2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_wan2_2_14B_t2v.json
+  upstream_sha256: f222e885f6a82b5323a0771728399881435a68937291bc66edc06f206c539e6f
+  models:
+  - wan22-t2v-high-fp8
+  - wan22-t2v-low-fp8
+  - wan22-t2v-lora-high
+  - wan22-t2v-lora-low
+  - umt5-xxl-fp8
+  - wan21-vae
+  overrides:
+  - node: 128
+    widget_index: 10
+    value: true
+  app:
+    inputs:
+    - - 128
+      - text
+      - 提示词
+    - - 128
+      - width
+      - 视频宽度 (Width)
+    - - 128
+      - height
+      - 视频高度 (Height)
+    - - 128
+      - value
+      - 视频时长秒数 (Duration Seconds)
+    - - 128
+      - value_1
+      - 启用 4步加速 LoRA (4-Step LoRA)
+    outputs:
+    - 80
+- id: wan22-14b-flf2v
+  title: 首尾帧过渡视频（Wan 2.2 14B 双专家）
+  short_title: 首尾帧视频
+  source: https://huggingface.co/Comfy-Org/Wan-2.2
+  license: MIT template; weights Apache-2.0 (Alibaba Wan Team)
+  file: workflows/official_video_wan2_2_14B_flf2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_wan2_2_14B_flf2v.json
+  upstream_sha256: ff505004c8c5db85c6b0615321fa600dacf4d9e30b5b635cc24547294a00bdc4
+  models:
+  - wan22-i2v-high-fp8
+  - wan22-i2v-low-fp8
+  - wan22-i2v-lora-high
+  - wan22-i2v-lora-low
+  - umt5-xxl-fp8
+  - wan21-vae
+  app:
+    inputs:
+    - - 80
+      - image
+      - 首帧参考图 (Start Image)
+    - - 89
+      - image
+      - 尾帧参考图 (End Image)
+    - - 90
+      - text
+      - 提示词
+    - - 78
+      - text
+      - 反向提示词
+    - - 81
+      - width
+      - 视频宽度 (Width)
+    - - 81
+      - height
+      - 视频高度 (Height)
+    - - 81
+      - length
+      - 视频帧数 (Frames)
+    - - 84
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 83
+- id: wan-animate2
+  title: 角色替换与动作迁移视频（Wan-Animate 2 蒸馏加速）
+  short_title: 动作迁移 Animate 2
+  source: https://huggingface.co/Comfy-Org/Wan-Animate-2
+  license: MIT template; weights Apache-2.0 (Alibaba Wan Team)
+  file: workflows/official_video_wan_animate2_distilled.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_wan_animate2_distilled.json
+  upstream_sha256: 839da7a740b4137d1a4a8b32fb96fe3d355b3956add7b75a7b0208f6f911d9b9
+  models:
+  - wan-animate2-distill-int8
+  - umt5-xxl-fp8
+  - clip-vision-h
+  - wan21-vae-bf16
+  app:
+    inputs:
+    - - 189
+      - image
+      - 目标角色参考图 (Reference Image)
+    - - 240
+      - file
+      - 动作驱动视频 (Pose Video)
+    - - 605
+      - value
+      - 人物外观与背景描述 (Character Prompt)
+    - - 604
+      - value
+      - 动作与场景提示词 (Motion Prompt)
+    - - 261
+      - resize_type.width
+      - 视频宽度 (Width)
+    - - 261
+      - resize_type.height_1
+      - 视频高度 (Height)
+    - - 261
+      - length
+      - 视频帧数 (Frames)
+    - - 261
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 246
+    - 292
+app_default: wan22-14b-i2v
+variants:
+- id: wan22-14b-fp16
+  title: Wan 2.2 14B 满血高精版
+  short_title: 14B 满血高精版
+  quant: FP16
+  description: 无损 FP16 双专家 + 无损 BF16 Wan-Animate 2 + 无损 UMT5 FP16 · 推荐 A100 / G4 / H100
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    wan22-i2v-high-fp8: wan22-i2v-high-fp16
+    wan22-i2v-low-fp8: wan22-i2v-low-fp16
+    wan22-t2v-high-fp8: wan22-t2v-high-fp16
+    wan22-t2v-low-fp8: wan22-t2v-low-fp16
+    wan-animate2-distill-int8: wan-animate2-distill-bf16
+    umt5-xxl-fp8: umt5-xxl-fp16

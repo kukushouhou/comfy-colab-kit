@@ -1325,16 +1325,41 @@ def _sync_subgraph_override(g, node, widx, new_val):
                     target["widgets_values"][0] = new_val
 
 
+def _apply_proxy_widget_override(g, node, widx, new_val):
+    """Apply an override targeting a SubgraphNode whose widgets are backed by properties.proxyWidgets."""
+    ntype = str(node.get("type") or "")
+    proxy_widgets = (node.get("properties") or {}).get("proxyWidgets")
+    if not (re.fullmatch(r"[0-9a-f-]{36}", ntype) and isinstance(proxy_widgets, list) and widx < len(proxy_widgets)):
+        return False
+    pair = proxy_widgets[widx]
+    if not (isinstance(pair, list) and len(pair) >= 2):
+        return False
+    inner_id = str(pair[0])
+    for sg in (g.get("definitions") or {}).get("subgraphs") or []:
+        if sg.get("id") != ntype:
+            continue
+        for sn in sg.get("nodes") or []:
+            if str(sn.get("id")) == inner_id:
+                wvals = sn.get("widgets_values")
+                if isinstance(wvals, list) and len(wvals) == 1:
+                    wvals[0] = new_val
+                    return True
+    return False
+
+
 def prepare_workflow(wf, data, default_view):
     """Apply declared filename overrides and ComfyUI App-mode metadata; graph otherwise untouched."""
     g = png_workflow(data) if wf["format"] == "png" else json.loads(data)
     nodes = {n["id"]: n for n in g.get("nodes", [])}
     for o in wf.get("overrides", []):
         n = nodes.get(o["node"])
-        if not n or len(n.get("widgets_values") or []) <= o["widget_index"]:
+        if not n:
             raise RuntimeError(f"{wf['id']}: override target {o} not found (upstream workflow changed?)")
-        n["widgets_values"][o["widget_index"]] = o["value"]
-        _sync_subgraph_override(g, n, o["widget_index"], o["value"])
+        if len(n.get("widgets_values") or []) > o["widget_index"]:
+            n["widgets_values"][o["widget_index"]] = o["value"]
+            _sync_subgraph_override(g, n, o["widget_index"], o["value"])
+        elif not _apply_proxy_widget_override(g, n, o["widget_index"], o["value"]):
+            raise RuntimeError(f"{wf['id']}: override target {o} not found (upstream workflow changed?)")
     remap_models(g, PLAN.get("model_aliases") or {})
     _bypass_uninstalled_loras(g, wf)
     wf = _attach_controlnet_ref_image(g, wf)
