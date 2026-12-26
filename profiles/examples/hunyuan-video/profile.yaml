@@ -1,0 +1,179 @@
+# HunyuanVideo 1.5 (8.3B) profile for Colab A100 / G4 (primary) & L4 fallback.
+# Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Comfy-Org (Tencent HunyuanVideo 1.5).
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: hunyuan-video
+family: HunyuanVideo 1.5
+title: HunyuanVideo 1.5 720p 标准版
+short_title: 720p 标准版
+quant: FP16
+description: 83亿中量级高语义遵循 · Qwen2.5-VL 7B + ByT5 双编码 · 720p 文生/首帧图生无声视频
+accelerator: A100
+high_mem: true
+fallback_accelerators:
+- G4
+- L4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: f40a4fb
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '1.0'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.59.15
+model_aliases_by_gpu:
+  L4:
+    hunyuanvideo1.5_720p_t2v_fp16.safetensors: hy15-480p-t2v-fp8
+    hunyuanvideo1.5_720p_i2v_fp16.safetensors: hy15-720p-i2v-fp8
+models:
+- id: hy15-720p-t2v-fp16
+  dest: diffusion_models/hunyuanvideo1.5_720p_t2v_fp16.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/diffusion_models/hunyuanvideo1.5_720p_t2v_fp16.safetensors
+  license: Tencent Hunyuan Community License
+  sha256: 4f05e2a31b51b7ddee3ef336d234e0932001cbdc85887da15451069fda3e1d05
+  size_gb: 15.51
+  core: true
+- id: qwen25-vl-7b-fp8
+  dest: text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: cb5636d852a0ea6a9075ab1bef496c0db7aef13c02350571e388aea959c5c0b4
+  size_gb: 8.74
+  core: true
+- id: byt5-small-fp16
+  dest: text_encoders/byt5_small_glyphxl_fp16.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors
+  license: Apache-2.0
+  sha256: 516910bb4c9b225370290e40585d1b0e6c8cd3583690f7eec2f7fb593990fb48
+  size_gb: 0.41
+  core: true
+- id: hy15-vae-fp16
+  dest: vae/hunyuanvideo15_vae_fp16.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/vae/hunyuanvideo15_vae_fp16.safetensors
+  license: Tencent Hunyuan Community License
+  sha256: e7c3091949c27e2d55ae6d5df917b99dadfebbf308e5a50d0ade0d16c90297ae
+  size_gb: 2.35
+  core: true
+- id: hy15-720p-i2v-fp16
+  dest: diffusion_models/hunyuanvideo1.5_720p_i2v_fp16.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/diffusion_models/hunyuanvideo1.5_720p_i2v_fp16.safetensors
+  license: Tencent Hunyuan Community License
+  sha256: 96883b154e4231e6106515bdef53a091085d5821518c387eb28609fde77e4bf1
+  size_gb: 15.51
+- id: sigclip-vision-384
+  dest: clip_vision/sigclip_vision_patch14_384.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/clip_vision/sigclip_vision_patch14_384.safetensors
+  license: Apache-2.0
+  sha256: 1fee501deabac72f0ed17610307d7131e3e9d1e838d0363aa3c2b97a6e03fb33
+  size_gb: 0.8
+- id: hy15-480p-t2v-fp8
+  dest: diffusion_models/hunyuanvideo1.5_480p_t2v_cfg_distilled_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/diffusion_models/hunyuanvideo1.5_480p_t2v_cfg_distilled_fp8_scaled.safetensors
+  license: Tencent Hunyuan Community License
+  sha256: e1dbece6b36d4a3baf7a371e655c127db11233195c5dde44ce0c08831f92b7df
+  size_gb: 7.76
+- id: hy15-720p-i2v-fp8
+  dest: diffusion_models/hunyuanvideo1.5_720p_i2v_cfg_distilled_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/diffusion_models/hunyuanvideo1.5_720p_i2v_cfg_distilled_fp8_scaled.safetensors
+  license: Tencent Hunyuan Community License
+  sha256: ee7680ea04685d72b1030cc00178954e11062ad558f66acce3ffe26454dc29c2
+  size_gb: 7.76
+workflows:
+- id: hy15-720p-t2v
+  title: 720p 文生视频（HunyuanVideo 1.5 8.3B · 官方模板）
+  short_title: 文生视频
+  source: https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5
+  license: MIT template; weights Tencent Hunyuan Community License
+  file: workflows/official_video_hunyuan_video_1.5_720p_t2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_hunyuan_video_1.5_720p_t2v.json
+  upstream_sha256: 8a46a48917fe131956cb3d8181825682348501fece32e7025e5bd812ba20a55c
+  models:
+  - hy15-720p-t2v-fp16
+  - qwen25-vl-7b-fp8
+  - byt5-small-fp16
+  - hy15-vae-fp16
+  app:
+    inputs:
+    - - 44
+      - text
+      - 提示词
+    - - 93
+      - text
+      - 反向提示词
+    - - 124
+      - width
+      - 视频宽度 (Width)
+    - - 124
+      - height
+      - 视频高度 (Height)
+    - - 124
+      - length
+      - 视频帧数 (Frames)
+    - - 129
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 102
+- id: hy15-720p-i2v
+  title: 720p 首帧图生视频（HunyuanVideo 1.5 8.3B · 官方模板）
+  short_title: 首帧图生视频
+  source: https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5
+  license: MIT template; weights Tencent Hunyuan Community License
+  file: workflows/official_video_hunyuan_video_1.5_720p_i2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_hunyuan_video_1.5_720p_i2v.json
+  upstream_sha256: 8f9116cf7a322145efe04786a7ade41d8af4ae47801a117de56f5dfb9752fb9f
+  models:
+  - hy15-720p-i2v-fp16
+  - sigclip-vision-384
+  - qwen25-vl-7b-fp8
+  - byt5-small-fp16
+  - hy15-vae-fp16
+  app:
+    inputs:
+    - - 80
+      - image
+      - 起始帧参考图 (Start Image)
+    - - 44
+      - text
+      - 提示词
+    - - 93
+      - text
+      - 反向提示词
+    - - 78
+      - width
+      - 视频宽度 (Width)
+    - - 78
+      - height
+      - 视频高度 (Height)
+    - - 78
+      - length
+      - 视频帧数 (Frames)
+    - - 127
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 102
+app_default: hy15-720p-t2v
+variants:
+- id: hunyuan-video-fp8
+  title: HunyuanVideo 1.5 省显存加速版
+  short_title: 省显存加速版
+  quant: FP8
+  description: FP8 量化 + CFG 蒸馏加速（启动少下 7.75 GB）· 专为 L4 24GB 省显存快速启动优化
+  accelerator: L4
+  high_mem: false
+  fallback_accelerators:
+  - G4
+  - A100
+  model_aliases_by_gpu: {}
+  models_map:
+    hy15-720p-t2v-fp16: hy15-480p-t2v-fp8
+    hy15-720p-i2v-fp16: hy15-720p-i2v-fp8

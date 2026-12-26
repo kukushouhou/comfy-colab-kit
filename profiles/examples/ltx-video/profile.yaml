@@ -1,0 +1,377 @@
+# LTX-2.3 (22B Audio-Video) & LTX-Video 2B profile for Colab A100 / G4 (primary) & L4 fallback.
+# Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Lightricks & Comfy-Org.
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: ltx-video
+family: LTX-Video
+title: LTX-2.3 标准版
+short_title: 2.3 标准版
+quant: FP8
+description: 220亿原生有声视频 · 蒸馏加速 + 2x空间超分 · 文生/首帧/首尾帧/图音驱动 · 附 2B 轻量版
+accelerator: A100
+high_mem: true
+fallback_accelerators:
+- G4
+- L4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: f40a4fb
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '1.0'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.59.15
+model_aliases:
+  ltx-video-2b-v0.9.safetensors: ltxv-2b
+  t5xxl_fp16.safetensors: t5-fp8
+models:
+- id: ltx23-dev-fp8
+  dest: checkpoints/ltx-2.3-22b-dev-fp8.safetensors
+  url: hf://Lightricks/LTX-2.3-fp8/ltx-2.3-22b-dev-fp8.safetensors
+  license: LTX-2.3 Community License (Lightricks)
+  sha256: 28606c5b5a06ce56f896d4dfcb20f212739e07a68fbe48e53638188449d26450
+  size_gb: 27.14
+  core: true
+- id: ltx23-distilled-lora
+  dest: loras/ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors
+  url: hf://Comfy-Org/ltx-2.3/split_files/loras/ltx_2.3_22b_distilled_1.1_lora_dynamic_fro09_avg_rank_111_bf16.safetensors
+  license: LTX-2.3 Community License (Lightricks)
+  sha256: 31e0c0195fb841bf31af78e8b60858f489e87ddcea4a5239abc80943da65e3ac
+  size_gb: 2.55
+  core: true
+- id: ltx23-spatial-upscaler
+  dest: latent_upscale_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors
+  url: hf://Lightricks/LTX-2.3/ltx-2.3-spatial-upscaler-x2-1.1.safetensors
+  license: LTX-2.3 Community License (Lightricks)
+  sha256: 5f416311fa8172b65af67530758964708d29a317b830d689a51143b7f91913ed
+  size_gb: 0.93
+  core: true
+- id: gemma3-12b-fp4
+  dest: text_encoders/gemma_3_12B_it_fp4_mixed.safetensors
+  url: hf://Comfy-Org/ltx-2/split_files/text_encoders/gemma_3_12B_it_fp4_mixed.safetensors
+  license: Gemma Terms of Use (Google)
+  sha256: aaca463d11e6d8d2a4bdb0d6299214c15ef78a3f73e0ef8113d5a9d0219b3f6d
+  size_gb: 8.8
+  core: true
+- id: gemma-abliterated-lora
+  dest: loras/gemma-3-12b-it-abliterated_lora_rank64_bf16.safetensors
+  url: hf://Comfy-Org/ltx-2/split_files/loras/gemma-3-12b-it-abliterated_lora_rank64_bf16.safetensors
+  license: Gemma Terms of Use (Google)
+  sha256: 87bcabeac9bec9f374232b5122d6511c2b2112d479e50176149e944b3712eb4a
+  size_gb: 0.59
+  core: true
+- id: ltx23-distilled-fp8
+  dest: checkpoints/ltx-2.3-22b-distilled-fp8.safetensors
+  url: hf://Lightricks/LTX-2.3-fp8/ltx-2.3-22b-distilled-fp8.safetensors
+  license: LTX-2.3 Community License (Lightricks)
+  sha256: d9646b6f2d5c42d337b23671634c43bfeece6989644f51b4a3aa088465ccd3b2
+  size_gb: 27.5
+- id: ltx23-dev-bf16
+  dest: checkpoints/ltx-2.3-22b-dev.safetensors
+  url: hf://Lightricks/LTX-2.3/ltx-2.3-22b-dev.safetensors
+  license: LTX-2.3 Community License (Lightricks)
+  sha256: 7ab7225325bc403448ea84b6db2269811a880e5118cd2ee2b6282a93d585016f
+  size_gb: 42.98
+- id: ltx23-distilled-bf16
+  dest: checkpoints/ltx-2.3-22b-distilled-1.1.safetensors
+  url: hf://Lightricks/LTX-2.3/ltx-2.3-22b-distilled-1.1.safetensors
+  license: LTX-2.3 Community License (Lightricks)
+  sha256: b33b7fe4bbfe084f484be4aaf90b0f1d95dca20d403ac4c0e037eb8c4f0af7cc
+  size_gb: 42.98
+- id: gemma3-12b-bf16
+  dest: text_encoders/gemma_3_12B_it.safetensors
+  url: hf://Comfy-Org/ltx-2/split_files/text_encoders/gemma_3_12B_it.safetensors
+  license: Gemma Terms of Use (Google)
+  sha256: 56eaa964a0d9325d2dc9ecaf7759bfaf0fac78ae36c789bed6e03e275a3729ec
+  size_gb: 22.71
+- id: gemma-heretic-lora
+  dest: loras/gemma-3-12b-it-abliterated_heretic_lora_rank64_bf16.safetensors
+  url: hf://Comfy-Org/ltx-2/split_files/loras/gemma-3-12b-it-abliterated_heretic_lora_rank64_bf16.safetensors
+  license: Gemma Terms of Use (Google)
+  sha256: caa438a3deba7c7fe196dd1a1b8c566a40a042775dae1259df1429130e01bef2
+  size_gb: 0.59
+- id: ltxv-2b
+  dest: checkpoints/ltx-video-2b-v0.9.5.safetensors
+  url: hf://Lightricks/LTX-Video/ltx-video-2b-v0.9.5.safetensors
+  license: OpenRail-M (Lightricks LTX-Video license)
+  sha256: 720d15c9f19f7d0f6b2a92bbbc34410e2cfb2f6856a100b38f734fbf973d4adf
+  size_gb: 5.91
+- id: t5-fp8
+  dest: text_encoders/t5xxl_fp8_e4m3fn.safetensors
+  url: hf://comfyanonymous/flux_text_encoders/t5xxl_fp8_e4m3fn.safetensors
+  license: Apache-2.0
+  sha256: 7d330da4816157540d6bb7838bf63a0f02f573fc48ca4d8de34bb0cbfd514f09
+  size_gb: 4.89
+workflows:
+- id: ltx23-t2v
+  title: 文生有声视频（LTX-2.3 22B · 蒸馏加速 + 2x 超分）
+  short_title: 文生有声视频
+  source: https://huggingface.co/Lightricks/LTX-2.3-fp8
+  license: MIT template; weights LTX-2.3 Community License (Lightricks)
+  file: workflows/official_video_ltx2_3_t2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_ltx2_3_t2v.json
+  upstream_sha256: 21b49e27e3cfef6b4e407654644b1f4532aa3d381a9e4194c9704519999880f7
+  models:
+  - ltx23-dev-fp8
+  - ltx23-distilled-lora
+  - ltx23-spatial-upscaler
+  - gemma3-12b-fp4
+  - gemma-abliterated-lora
+  app:
+    inputs:
+    - - 267
+      - value
+      - 提示词
+    - - 267
+      - value_5
+      - 提示词自动扩写 (Prompt Enhance)
+    - - 267
+      - value_2
+      - 视频宽度 (Width)
+    - - 267
+      - value_3
+      - 视频高度 (Height)
+    - - 267
+      - value_4
+      - 视频时长秒数 (Duration Seconds)
+    - - 267
+      - value_1
+      - 帧率 (FPS)
+    - - 267
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 75
+- id: ltx23-i2v
+  title: 首帧有声视频（LTX-2.3 22B · 蒸馏加速 + 2x 超分）
+  short_title: 首帧有声视频
+  source: https://huggingface.co/Lightricks/LTX-2.3-fp8
+  license: MIT template; weights LTX-2.3 Community License (Lightricks)
+  file: workflows/official_video_ltx2_3_i2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_ltx2_3_i2v.json
+  upstream_sha256: 8d8ec22b8308a53e8482a186ce58a6383c5763b75ed63c71596701a9ac5c2aa0
+  models:
+  - ltx23-dev-fp8
+  - ltx23-distilled-lora
+  - ltx23-spatial-upscaler
+  - gemma3-12b-fp4
+  - gemma-abliterated-lora
+  app:
+    inputs:
+    - - 269
+      - image
+      - 起始帧参考图 (Start Image)
+    - - 320
+      - value
+      - 提示词
+    - - 320
+      - value_1
+      - 提示词自动扩写 (Prompt Enhance)
+    - - 320
+      - value_2
+      - 视频宽度 (Width)
+    - - 320
+      - value_3
+      - 视频高度 (Height)
+    - - 320
+      - value_4
+      - 视频时长秒数 (Duration Seconds)
+    - - 320
+      - value_5
+      - 帧率 (FPS)
+    - - 320
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 75
+- id: ltx23-flf2v
+  title: 首尾帧有声视频（LTX-2.3 22B 蒸馏版）
+  short_title: 首尾帧有声视频
+  source: https://huggingface.co/Lightricks/LTX-2.3-fp8
+  license: MIT template; weights LTX-2.3 Community License (Lightricks)
+  file: workflows/official_video_ltx2_3_flf2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_ltx2_3_flf2v.json
+  upstream_sha256: 05cc75513d9428b6043a87008fca1a501ea6b0c42403d014dbf476ec089a6061
+  optional: true
+  models:
+  - ltx23-distilled-fp8
+  - gemma3-12b-fp4
+  app:
+    inputs:
+    - - 31
+      - image
+      - 首帧参考图 (Start Image)
+    - - 39
+      - image
+      - 尾帧参考图 (End Image)
+    - - 129
+      - text
+      - 提示词
+    - - 129
+      - value
+      - 视频宽度 (Width)
+    - - 129
+      - value_1
+      - 视频高度 (Height)
+    - - 129
+      - value_2
+      - 视频时长秒数 (Duration Seconds)
+    - - 129
+      - value_3
+      - 帧率 (FPS)
+    - - 129
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 68
+- id: ltx23-ia2v
+  title: 图音驱动有声视频（LTX-2.3 22B · 音频同步）
+  short_title: 图音驱动有声视频
+  source: https://huggingface.co/Lightricks/LTX-2.3-fp8
+  license: MIT template; weights LTX-2.3 Community License (Lightricks)
+  file: workflows/official_video_ltx2_3_ia2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_ltx2_3_ia2v.json
+  upstream_sha256: 4b792e4c2a61101ec98161a22d09a47f03e361f0a569bd8a9f4c75cde9e02a6a
+  optional: true
+  models:
+  - ltx23-dev-fp8
+  - ltx23-distilled-lora
+  - ltx23-spatial-upscaler
+  - gemma3-12b-fp4
+  - gemma-abliterated-lora
+  app:
+    inputs:
+    - - 269
+      - image
+      - 起始帧参考图 (Start Image)
+    - - 276
+      - audio
+      - 驱动音频 (Reference Audio)
+    - - 340
+      - value
+      - 提示词
+    - - 340
+      - value_5
+      - 提示词自动扩写 (Prompt Enhance)
+    - - 340
+      - value_1
+      - 视频宽度 (Width)
+    - - 340
+      - value_2
+      - 视频高度 (Height)
+    - - 340
+      - start_index
+      - 音频起始秒数 (Audio Start)
+    - - 340
+      - value_4
+      - 视频时长秒数 (Duration Seconds)
+    - - 340
+      - value_3
+      - 帧率 (FPS)
+    - - 340
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 341
+- id: ltxv-2b-i2v
+  title: 极速图生视频（LTX-Video 2B 轻量无声）
+  short_title: 2B 轻量图生视频
+  source: https://huggingface.co/Lightricks/LTX-Video
+  license: MIT template; weights OpenRail-M (Lightricks)
+  file: workflows/official_ltxv_image_to_video.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/ltxv_image_to_video.json
+  upstream_sha256: 8d41217612e91b4e067c71eaba261555b142d597b46ee7eca5bf3544ec9d80d7
+  optional: true
+  models:
+  - ltxv-2b
+  - t5-fp8
+  app:
+    inputs:
+    - - 78
+      - image
+      - 起始帧参考图 (Start Image)
+    - - 6
+      - text
+      - 提示词
+    - - 7
+      - text
+      - 反向提示词
+    - - 77
+      - width
+      - 视频宽度 (Width)
+    - - 77
+      - height
+      - 视频高度 (Height)
+    - - 77
+      - length
+      - 视频帧数 (Frames)
+    - - 72
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 81
+- id: ltxv-2b-t2v
+  title: 极速文生视频（LTX-Video 2B 轻量无声）
+  short_title: 2B 轻量文生视频
+  source: https://huggingface.co/Lightricks/LTX-Video
+  license: MIT template; weights OpenRail-M (Lightricks)
+  file: workflows/official_ltxv_text_to_video.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/ltxv_text_to_video.json
+  upstream_sha256: 8bbd5219ec8351fc55da8e8c8cfadcd687e0e6b28edebc49473c9c26ec156392
+  optional: true
+  models:
+  - ltxv-2b
+  - t5-fp8
+  app:
+    inputs:
+    - - 6
+      - text
+      - 提示词
+    - - 7
+      - text
+      - 反向提示词
+    - - 70
+      - width
+      - 视频宽度 (Width)
+    - - 70
+      - height
+      - 视频高度 (Height)
+    - - 70
+      - length
+      - 视频帧数 (Frames)
+    - - 72
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 79
+app_default: ltx23-t2v
+variants:
+- id: ltx-video-heretic
+  title: LTX-2.3 低审查版
+  short_title: 2.3 低审查版
+  quant: FP8
+  description: Heretic 低审查 Gemma 3 提示词 LoRA + 22B FP8 原生有声底模 · 推荐 A100 / G4（支持回退 L4）
+  models_map:
+    gemma-abliterated-lora: gemma-heretic-lora
+- id: ltx-video-bf16
+  title: LTX-2.3 满血全精度版
+  short_title: 2.3 满血全精度版
+  quant: BF16
+  description: 无损 BF16 22B 原生有声底模 + 无损 BF16 Gemma 3 12B 文本编码器 · 最高画质，仅限 A100 / G4 / H100
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    ltx23-dev-fp8: ltx23-dev-bf16
+    ltx23-distilled-fp8: ltx23-distilled-bf16
+    gemma3-12b-fp4: gemma3-12b-bf16
