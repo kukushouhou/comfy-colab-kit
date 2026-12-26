@@ -6,7 +6,7 @@ family: Wan 2.2
 title: Wan 2.2 14B 加速版
 short_title: 14B 加速版
 quant: FP8
-description: A14B 双专家 FP8 + 4步加速 LoRA · 文生/图生/首尾帧视频 + Wan-Animate 2 动作迁移 · 至少 24GB 显存
+description: A14B 双专家 FP8 + 4步加速 LoRA · 文生/图生/首尾帧 + Animate 2 动作迁移 + Dancer 音乐舞蹈 · 至少 24GB 显存
 accelerator: A100
 high_mem: true
 fallback_accelerators:
@@ -29,6 +29,8 @@ comfyui:
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
   package: comfyui-frontend-package==1.59.15
+model_aliases:
+  umt5_xxl_fp16.safetensors: umt5-xxl-fp8
 models:
 - id: wan22-i2v-high-fp8
   dest: diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors
@@ -114,6 +116,24 @@ models:
   license: Apache-2.0
   sha256: 1ab9a32cc2c740f6e39d80d367ce5dcc28db8c71b79b28670546b8973e9d75f9
   size_gb: 0.24
+- id: wan-dancer-global-fp8
+  dest: diffusion_models/wan2.2_dancer_14b_global_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Wan-Dancer/diffusion_models/wan2.2_dancer_14b_global_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: e6590802f488979209cb416dee711e55d44f1e651d4dbf7e92b2358fe74a2143
+  size_gb: 17.08
+- id: wan-dancer-local-fp8
+  dest: diffusion_models/wan2.2_dancer_14b_local_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Wan-Dancer/diffusion_models/wan2.2_dancer_14b_local_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: 744b93871a4ca8d9645790dd9a52fe8b2e6876557aac94c930906270d3d9bd60
+  size_gb: 17.08
+- id: wan-dancer-lightx2v-lora
+  dest: loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors
+  url: hf://Kijai/WanVideo_comfy/Lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors
+  license: Apache-2.0
+  sha256: 85c4a61c30e0497aa44b91d93a893b624708461a56fe5485183b28fa07e2dfb3
+  size_gb: 0.69
 # ── Full-precision shelf used by the wan22-14b-fp16 variant (never downloaded on a plain FP8 wake) ──
 - id: wan22-i2v-high-fp16
   dest: diffusion_models/wan2.2_i2v_high_noise_14B_fp16.safetensors
@@ -319,6 +339,52 @@ workflows:
     outputs:
     - 246
     - 292
+- id: wan-dancer-m2d
+  title: 音乐驱动舞蹈视频（Wan 2.2 Dancer 14B · 全局+局部双阶）
+  short_title: 音乐驱动舞蹈
+  source: https://huggingface.co/Comfy-Org/Wan-Dancer
+  license: MIT template; weights Apache-2.0 (Alibaba Wan Team)
+  file: workflows/official_video_wan_dancer.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_wan_dancer.json
+  upstream_sha256: db627b3f30b21ed2eeece2d1f69066efe7efdb8a06a2961ed1c553731d9450f8
+  models:
+  - wan-dancer-global-fp8
+  - wan-dancer-local-fp8
+  - wan-dancer-lightx2v-lora
+  - umt5-xxl-fp8
+  - clip-vision-h
+  - wan21-vae-bf16
+  app:
+    inputs:
+    - - 547
+      - image
+      - 舞者参考图 (Dancer Image)
+    - - 548
+      - audio
+      - 驱动音乐 (Reference Music)
+    - - 696
+      - choice
+      - 舞蹈风格 (Dance Style)
+    - - 696
+      - choice_1
+      - 动作幅度 (Motion Amplitude)
+    - - 696
+      - value
+      - 视频宽度 (Width)
+    - - 696
+      - value_1
+      - 视频高度 (Height)
+    - - 696
+      - duration
+      - 音频截取时长秒数 (Audio Duration)
+    - - 696
+      - choice_2
+      - 最终视频时长 (Final Duration)
+    - - 696
+      - noise_seed
+      - 随机种子 (Seed)
+    outputs:
+    - 699
 app_default: wan22-14b-i2v
 variants:
 - id: wan22-14b-fp16

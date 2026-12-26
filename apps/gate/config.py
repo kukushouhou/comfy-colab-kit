@@ -148,7 +148,6 @@ class Settings:
         "profiles/examples/flux-klein",
         "profiles/examples/wan-ltx-video",
         "profiles/examples/wan22-14b",
-        "profiles/examples/wan-dancer",
         "profiles/examples/ltx-video",
         "profiles/examples/ltx25-video",
         "profiles/examples/hunyuan-video",

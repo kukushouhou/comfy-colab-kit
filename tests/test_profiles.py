@@ -44,7 +44,7 @@ def test_three_example_profiles():
     assert sorted(p.parent.name for p in EXAMPLES) == [
         "flux-klein", "hunyuan-video", "longcat-avatar", "ltx-video",
         "ltx25-video", "minimax-h3-image", "minimax-h3-video", "moss-image",
-        "qwen-image", "sd-latest", "wan-dancer", "wan-ltx-video", "wan22-14b",
+        "qwen-image", "sd-latest", "wan-ltx-video", "wan22-14b",
     ]
 
 
