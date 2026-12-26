@@ -1094,6 +1094,26 @@
       console.warn("[kit] default workflow", e);
     }
     workflowReady = true;
+    if (a && typeof a.loadGraphData === "function" && !a.__kitWrappedLoadGraph) {
+      const origLoad = a.loadGraphData.bind(a);
+      a.__kitWrappedLoadGraph = true;
+      a.loadGraphData = async function (...args) {
+        const wfArg = args[3];
+        const rawName = typeof wfArg === "string"
+          ? wfArg
+          : (wfArg && typeof wfArg === "object"
+            ? String(wfArg.filename || wfArg.path || wfArg.key || "")
+            : "");
+        if (rawName.trim()) {
+          const baseId = rawName.trim().replace(/^.*[/\\]/, "").replace(/\.json$/i, "");
+          if (baseId && baseId !== activeWorkflowId) {
+            activeWorkflowId = baseId;
+            notifyParent("graph_workflow_opened", { workflowId: baseId });
+          }
+        }
+        return origLoad(...args);
+      };
+    }
     notifyParent("bridge_ready", { workflowId: activeWorkflowId });
   }
 

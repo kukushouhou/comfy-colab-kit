@@ -2959,6 +2959,175 @@ dialog.notify-dialog::backdrop {
   margin-left: 5px;
 }
 
+/* On-Demand Model Fetch Progress UI (Easy Studio Card + Pro Graph Top Banner) */
+.easy-wf-tab.opt-tab {
+  border-style: dashed;
+}
+.easy-wf-tab-pct {
+  font: 700 10.5px var(--mono);
+  color: var(--y);
+  margin-left: 3px;
+}
+.easy-wf-tab-err {
+  font-weight: 800;
+  color: #f87171;
+  margin-left: 3px;
+}
+.easy-fetch-card {
+  margin: 0 12px 10px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--line2);
+  background: rgba(127, 127, 127, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.easy-fetch-card[hidden] { display: none !important; }
+.easy-fetch-card.downloading {
+  border-color: rgba(249, 171, 0, 0.55);
+  background: linear-gradient(180deg, rgba(249, 171, 0, 0.11), rgba(127, 127, 127, 0.06));
+}
+.easy-fetch-card.error {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: linear-gradient(180deg, rgba(239, 68, 68, 0.12), rgba(127, 127, 127, 0.06));
+}
+.easy-fetch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.easy-fetch-title {
+  font: 600 12.5px/1.35 system-ui, -apple-system, sans-serif;
+  color: var(--fg);
+}
+.easy-fetch-card.error .easy-fetch-title {
+  color: #f87171;
+}
+:root[data-theme=light] .easy-fetch-card.error .easy-fetch-title {
+  color: #dc2626;
+}
+.easy-fetch-pct {
+  font: 700 12px var(--mono);
+  color: var(--y);
+  flex-shrink: 0;
+}
+.easy-fetch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font: 500 11px var(--mono);
+  color: var(--muted);
+}
+.easy-fetch-hint {
+  font: 400 11px/1.4 system-ui, -apple-system, sans-serif;
+  color: var(--muted);
+}
+.easy-fetch-err-txt {
+  font: 500 11px/1.4 var(--mono);
+  color: #fca5a5;
+  word-break: break-word;
+}
+:root[data-theme=light] .easy-fetch-err-txt {
+  color: #b91c1c;
+}
+.kit-fetch-prog-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.22);
+  overflow: hidden;
+}
+.kit-fetch-prog-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f59e0b, #fbbf24);
+  transition: width 0.25s ease;
+}
+.kit-fetch-btn {
+  border: 0;
+  border-radius: 7px;
+  padding: 5px 11px;
+  font: 700 11.5px system-ui, -apple-system, sans-serif;
+  cursor: pointer;
+  background: var(--y);
+  color: #0f172a;
+  flex-shrink: 0;
+}
+.kit-fetch-btn.danger {
+  background: #dc2626;
+  color: #ffffff;
+}
+.kit-fetch-btn.ghost {
+  background: rgba(127, 127, 127, 0.14);
+  color: var(--fg);
+  border: 1px solid var(--line2);
+  font-weight: 600;
+}
+.pro-fetch-banner {
+  position: fixed;
+  top: var(--header-h);
+  left: 0;
+  right: 0;
+  z-index: 140;
+  background: var(--popover);
+  border-bottom: 1px solid rgba(249, 171, 0, 0.45);
+  padding: 7px 14px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+.pro-fetch-banner[hidden] { display: none !important; }
+.pro-fetch-banner.error {
+  border-bottom-color: rgba(239, 68, 68, 0.55);
+}
+.pro-fetch-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font: 500 12px/1.35 system-ui, -apple-system, sans-serif;
+  color: var(--fg);
+}
+.pro-fetch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.pro-fetch-drop {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.pro-fetch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line2);
+  background: rgba(127, 127, 127, 0.12);
+  color: var(--fg);
+  font: 500 11.5px system-ui, -apple-system, sans-serif;
+  cursor: pointer;
+}
+.pro-fetch-chip.opt { border-style: dashed; }
+.pro-fetch-chip:hover { border-color: var(--y); }
+.pro-fetch-chip-sz {
+  font: 600 10.5px var(--mono);
+  color: var(--y);
+}
+
 /* Top-Bar Session & Compute Details Popover (#sess-popover) */
 .sess-popover {
   position: fixed;

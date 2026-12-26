@@ -315,4 +315,51 @@ async def test_owner_only_control_session_policy(tmp_path):
     assert s.can_stop(email="boss@x.com", ip="9.9.9.9", is_owner=True)
 
 
+async def test_on_demand_fetch_resets_download_progress_and_recovers_from_error(tmp_path):
+    s = make(tmp_path)
+    # Transition directly to ready with stale 100% boot download progress and an on-demand workflow
+    s.machine.to(State.ALLOCATING)
+    s.machine.to(State.INSTALLING)
+    s.machine.to(State.DOWNLOADING)
+    s.machine.to(State.BOOTING)
+    s.machine.to(State.READY)
+    s.machine.profile = next(iter(s.profiles))
+    wf_id = next(iter(s.profiles[s.machine.profile].workflows))
+    s.on_demand = [wf_id]
+    s.fetch_error = "previous timeout"
+    s.progress["download"] = {
+        "bytes_done": 999999, "bytes_total": 999999, "bytes_per_s": 500, "eta_s": 0,
+        "files_done": 3, "files_total": 3,
+    }
+
+    # 1. Silent stream end without KIT_FETCHED must record fetch_error (not false success)
+    refusal = await s.fetch([wf_id])
+    assert refusal == ""
+    assert s.fetch_error == ""
+    assert s.progress["download"]["bytes_done"] == 0
+    assert s.progress["download"]["files_done"] == 0
+    assert s.progress["download"]["files_total"] >= 1
+    if s._fetch_task:
+        await s._fetch_task
+    assert s.fetch_error == "fetch ended without KIT_FETCHED"
+    assert wf_id in s.on_demand
+
+    # 2. Retry with real KIT_PROGRESS + KIT_FETCHED clears on_demand and fetch_error
+    async def _ok_exec_stream(name, code, timeout_s=600):
+        yield 'KIT_PROGRESS download {"bytes_done": 500, "bytes_total": 1000, "bytes_per_s": 250, "eta_s": 2, "files_done": 0, "files_total": 1}'
+        yield f'KIT_FETCHED {{"workflows": ["{wf_id}"]}}'
+
+    s.colab.exec_stream = _ok_exec_stream
+    refusal2 = await s.fetch([wf_id])
+    assert refusal2 == ""
+    if s._fetch_task:
+        await s._fetch_task
+    assert s.fetch_error == ""
+    assert wf_id not in s.on_demand
+    assert s.progress["download"]["bytes_done"] == 500
+    assert s.progress["download"]["bytes_per_s"] == 250
+
+
+
+
 

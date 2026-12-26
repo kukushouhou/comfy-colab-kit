@@ -1077,6 +1077,15 @@ class Session:
         res = await self.wake(profile_id, by=by, ip=ip)
         return WakeResult(res.joined, res.state, res.profile, refused=res.refused, mode="cold")
 
+    @staticmethod
+    def _initial_on_demand_workflows(profile: Profile, plan: dict) -> list[str]:
+        installed_wfs = {w.get("id") for w in (plan.get("workflows") or []) if isinstance(w, dict)}
+        pending = set(plan.get("on_demand") or {})
+        for w in profile.workflows.values():
+            if w.id not in installed_wfs:
+                pending.add(w.id)
+        return sorted(pending)
+
     async def _switch_in_place(self, profile_id: str) -> None:
         name = self.active_session_name or self.settings.colab_session_name
         gpu = self.active_accelerator or self.profiles[profile_id].accelerator
@@ -1089,7 +1098,7 @@ class Session:
                 actual_accelerator=gpu,
                 in_place_switch=True,
             )
-            self.on_demand, self.fetching, self.fetch_error = sorted(plan.get("on_demand") or {}), [], ""
+            self.on_demand, self.fetching, self.fetch_error = self._initial_on_demand_workflows(profile, plan), [], ""
             tgz = self._kit_tarball(plan)
             try:
                 await self.colab.upload(name, tgz, "/content/kit.tgz")
@@ -1139,13 +1148,24 @@ class Session:
         except ValueError:
             return "unknown_workflow"
         self.fetching, self.fetch_error = list(workflow_ids), ""
+        total_bytes = int(sum((m.get("size_gb") or 0) * (1024 ** 3) for m in (plan.get("models") or [])))
+        self.progress["download"] = {
+            "bytes_done": 0,
+            "bytes_total": total_bytes,
+            "bytes_per_s": 0,
+            "eta_s": 0,
+            "files_done": 0,
+            "files_total": len(plan.get("models") or []),
+        }
         self.bus.publish("state", self.status())
+        self.bus.publish("progress", self.progress)
         self._fetch_task = asyncio.create_task(self._fetch(plan))
         return ""
 
     async def _fetch(self, plan: dict) -> None:
         name = self.active_session_name or self.settings.colab_session_name
         fd = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        saw_fetched = False
         try:
             json.dump(plan, fd)
             fd.close()
@@ -1153,7 +1173,12 @@ class Session:
             code = ("import os, runpy\nos.environ['KIT_PLAN']='/content/kit/fetch-plan.json'\n"
                     "_kit = runpy.run_path('/content/kit/colab/setup.py', run_name='__main__'); del _kit\n")
             async for line in self.colab.exec_stream(name, code, self.settings.auto_stop.boot_timeout_min * 60):
+                clean = redact_secrets(line)
+                if clean.startswith("KIT_FETCHED"):
+                    saw_fetched = True
                 self.handle_line(line)
+            if not saw_fetched and not self.fetch_error:
+                self.fetch_error = "fetch ended without KIT_FETCHED"
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -1840,7 +1865,7 @@ class Session:
             })
             asyncio.create_task(self.refresh_usage())
             plan = build_plan(profile, self.settings, self.workflows, actual_accelerator=allocated_gpu)
-            self.on_demand, self.fetching, self.fetch_error = sorted(plan.get("on_demand") or {}), [], ""
+            self.on_demand, self.fetching, self.fetch_error = self._initial_on_demand_workflows(profile, plan), [], ""
             self._reset_runtime_log_state()
             tgz = self._kit_tarball(plan)
             try:
@@ -2561,7 +2586,7 @@ class Session:
 
             plan_wfs = self.workflows if target_pid == self.machine.profile else None
             plan = build_plan(target_profile, self.settings, plan_wfs, actual_accelerator=alloc_gpu, defer_tunnel=True)
-            self._upgrade_on_demand = sorted(plan.get("on_demand") or {})
+            self._upgrade_on_demand = self._initial_on_demand_workflows(target_profile, plan)
             self.upgrade["on_demand"] = list(self._upgrade_on_demand)
             tgz = self._kit_tarball(plan)
             try:

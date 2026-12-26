@@ -577,7 +577,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.7">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.8">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -872,6 +872,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 <section id="easy-studio" class="easy-studio" hidden>
   <div class="easy-controls-col" id="easy-controls-col">
     <div class="easy-wf-tabs" id="easy-wf-tabs" role="tablist"></div>
+    <div class="easy-fetch-card" id="easy-fetch-card" hidden></div>
     <div class="easy-form-scroll" id="easy-form-scroll"></div>
     <div class="easy-form-foot">
       <button type="button" class="easy-sheet-close" id="easy-sheet-close">收起</button>
@@ -1267,6 +1268,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
   </div>
 </dialog>
 
+<div id="pro-fetch-banner" class="pro-fetch-banner" hidden></div>
 <iframe id="comfy-frame" title="ComfyUI" allow="clipboard-read; clipboard-write" style="display:none"></iframe>
 <script src="/_gate/static/bg.js" defer></script>
 <script>
@@ -4908,6 +4910,6 @@ checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
 setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
 </script>
-<script src="/_gate/static/studio.js?v=0.10.7"></script>
+<script src="/_gate/static/studio.js?v=0.10.8"></script>
 </body>
 </html>

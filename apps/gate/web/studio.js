@@ -141,6 +141,12 @@
     editorConfig: {},
     _prevFetchingCount: 0,
     _prevBgFilesDone: null,
+    graphFetchMenuOpen: false,
+    graphBannerDismissed: false,
+    _pendingLoadWfAfterFetch: "",
+    _activeFetchingWf: "",
+    _lastFailedFetchWf: "",
+    _dismissedFetchError: "",
   };
 
   function isZh() {
@@ -1326,6 +1332,7 @@
       const bridge = getBridge();
       if (bridge && typeof bridge.setProGraphMode === "function") bridge.setProGraphMode();
     }
+    renderOnDemandFetchUi();
   }
 
   function syncHeaderAndViewport() {
@@ -1351,6 +1358,8 @@
       if (studioEl) {
         studioEl.hidden = true;
       }
+      const pBanner = $("pro-fetch-banner");
+      if (pBanner) pBanner.hidden = true;
       return;
     }
 
@@ -3145,6 +3154,267 @@
     });
   }
 
+  function wfShortTitle(wf) {
+    if (!wf) return "";
+    const explicit = String(wf.short_title || "").trim();
+    if (explicit) return explicit;
+    return String(wf.title || wf.id || "").split("（")[0].split("(")[0].trim() || String(wf.id || "");
+  }
+
+  function formatBytesGb(bytes) {
+    const gb = Number(bytes || 0) / (1024 ** 3);
+    return gb >= 10 ? gb.toFixed(1) : gb.toFixed(2);
+  }
+
+  function formatRateStr(bytesPerSec) {
+    const bps = Number(bytesPerSec || 0);
+    if (bps <= 0) return "";
+    if (bps >= 1024 ** 3) return `${(bps / (1024 ** 3)).toFixed(2)} GB/s`;
+    if (bps >= 1024 ** 2) return `${Math.round(bps / (1024 ** 2))} MB/s`;
+    return `${Math.round(bps / 1024)} KB/s`;
+  }
+
+  function formatEtaStr(sec) {
+    const s = Math.round(Number(sec || 0));
+    if (s <= 0) return "";
+    if (s < 60) return isZh() ? `预计剩余 ${s}s` : `ETA ${s}s`;
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return isZh() ? `预计剩余 ${m}m${r > 0 ? `${r}s` : ""}` : `ETA ${m}m${r}s`;
+  }
+
+  function computeFetchProgress(s, wf) {
+    const dl = s?.progress?.download || null;
+    const totalBytes = Number(dl?.bytes_total ?? dl?.total ?? 0);
+    const doneBytes = Number(dl?.bytes_done ?? dl?.done ?? 0);
+    const fallbackTotalGb = Number(wf?.size_gb || 0);
+    const pct = totalBytes > 0
+      ? Math.max(0, Math.min(100, Math.round((doneBytes / totalBytes) * 100)))
+      : 0;
+    const doneGb = totalBytes > 0 ? formatBytesGb(doneBytes) : "0.00";
+    const totalGb = totalBytes > 0 ? formatBytesGb(totalBytes) : (fallbackTotalGb > 0 ? fallbackTotalGb.toFixed(1) : "—");
+    const filesDone = Number(dl?.files_done || 0);
+    const filesTotal = Number(dl?.files_total || 0);
+    const rateTxt = formatRateStr(dl?.bytes_per_s ?? dl?.rate);
+    const etaTxt = formatEtaStr(dl?.eta_s ?? dl?.eta);
+    return { pct, doneGb, totalGb, filesDone, filesTotal, rateTxt, etaTxt };
+  }
+
+  async function triggerOnDemandFetch(wfId) {
+    if (!wfId) return false;
+    const s = currentStatus();
+    if (!s || s.state !== "ready") return false;
+    const fetching = Array.isArray(s.models?.fetching) ? s.models.fetching : [];
+    if (fetching.includes(wfId)) return true;
+    if (fetching.length > 0) {
+      if (typeof window.showToast === "function") {
+        window.showToast(isZh() ? "已有其他补充模型正在下载中，请稍候完成后再试" : "Another model download is already in progress");
+      }
+      return false;
+    }
+    try {
+      await gateApi("/_gate/fetch", { method: "POST", body: JSON.stringify({ workflows: [wfId] }) });
+      st.graphBannerDismissed = false;
+      st._dismissedFetchError = "";
+      st._pendingLoadWfAfterFetch = wfId;
+      st._activeFetchingWf = wfId;
+      if (s.models) {
+        s.models.fetching = Array.from(new Set([...(s.models.fetching || []), wfId]));
+        s.models.fetch_error = "";
+      }
+      renderWorkflowTabs();
+      renderOnDemandFetchUi();
+      return true;
+    } catch (e) {
+      const msg = String(e?.message || "");
+      if (typeof window.showToast === "function") {
+        if (/fetch_in_progress|409/i.test(msg)) {
+          window.showToast(isZh() ? "已有其他补充模型正在下载中，请稍候完成后再试" : "Another model download is already in progress");
+        } else {
+          window.showToast(isZh() ? `发起补下载失败：${msg}` : `Failed to start download: ${msg}`);
+        }
+      }
+      return false;
+    }
+  }
+
+  function renderOnDemandFetchUi() {
+    const s = currentStatus();
+    const prof = activeProfileObj();
+    const easyCard = $("easy-fetch-card");
+    const proBanner = $("pro-fetch-banner");
+    const runBtn = $("easy-run-btn");
+    const mobRun = $("easy-mobile-run");
+    const isReady = Boolean(s && s.state === "ready" && !s.private_task_gate?.locked && prof);
+
+    if (!isReady) {
+      if (easyCard) { easyCard.hidden = true; easyCard.innerHTML = ""; }
+      if (proBanner) { proBanner.hidden = true; proBanner.innerHTML = ""; }
+      return;
+    }
+
+    const onDemand = Array.isArray(s.models?.on_demand) ? s.models.on_demand : [];
+    const fetching = Array.isArray(s.models?.fetching) ? s.models.fetching : [];
+    const fetchErr = String(s.models?.fetch_error || "").trim();
+    const wfs = Array.isArray(prof.workflows) ? prof.workflows : [];
+    const curWf = wfs.find((w) => w.id === st.activeWorkflowId) || wfs[0] || null;
+    const fetchingWfId = fetching[0] || "";
+    const fetchingWf = wfs.find((w) => w.id === fetchingWfId) || curWf;
+    const prog = computeFetchProgress(s, fetchingWf);
+
+    // 1. Easy Studio Fetch Card & Run Button sync
+    if (easyCard) {
+      const curIsFetching = Boolean(curWf && fetching.includes(curWf.id));
+      const curIsPending = Boolean(curWf && onDemand.includes(curWf.id));
+      const curHasError = Boolean(curWf && curIsPending && fetchErr && (!st._lastFailedFetchWf || st._lastFailedFetchWf === curWf.id));
+
+      if (st.mode === "easy" && curWf && (curIsFetching || curHasError || curIsPending)) {
+        easyCard.hidden = false;
+        easyCard.className = "easy-fetch-card" + (curIsFetching ? " downloading" : (curHasError ? " error" : ""));
+        const wfName = wfShortTitle(curWf);
+        if (curIsFetching) {
+          const filePart = prog.filesTotal > 0
+            ? (isZh() ? ` · 文件 ${Math.min(prog.filesTotal, prog.filesDone + (prog.pct < 100 ? 1 : 0))}/${prog.filesTotal}` : ` · file ${Math.min(prog.filesTotal, prog.filesDone + (prog.pct < 100 ? 1 : 0))}/${prog.filesTotal}`)
+            : "";
+          const speedEta = [prog.rateTxt, prog.etaTxt].filter(Boolean).join(" · ") || (isZh() ? "正在连接高速节点…" : "Connecting…");
+          easyCard.innerHTML = `
+            <div class="easy-fetch-head">
+              <span class="easy-fetch-title">${esc(isZh() ? `正在补充「${wfName}」所需模型…` : `Downloading models for "${wfName}"…`)}</span>
+              <span class="easy-fetch-pct">${prog.pct}%</span>
+            </div>
+            <div class="kit-fetch-prog-track"><div class="kit-fetch-prog-fill" style="width:${prog.pct}%"></div></div>
+            <div class="easy-fetch-meta">
+              <span>${esc(`${prog.doneGb} / ${prog.totalGb} GB${filePart}`)}</span>
+              <span>${esc(speedEta)}</span>
+            </div>
+            <div class="easy-fetch-hint">${esc(isZh() ? "下载完成后将自动刷新 ComfyUI 节点列表并加载表单，无需手动刷新页面。" : "Node definitions and form will refresh automatically when download finishes.")}</div>
+          `;
+        } else if (curHasError) {
+          easyCard.innerHTML = `
+            <div class="easy-fetch-head">
+              <span class="easy-fetch-title">${esc(isZh() ? `「${wfName}」补充模型下载中断` : `"${wfName}" model download failed`)}</span>
+              <button type="button" class="kit-fetch-btn danger" id="easy-fetch-retry-btn">${esc(isZh() ? "重试下载" : "Retry")}</button>
+            </div>
+            <div class="easy-fetch-err-txt">${esc(fetchErr)}</div>
+            <div class="easy-fetch-hint">${esc(isZh() ? "已下完的文件会自动跳过，点击重试继续补齐剩余模型。" : "Already downloaded files are skipped on retry.")}</div>
+          `;
+          const retryBtn = $("easy-fetch-retry-btn");
+          if (retryBtn) retryBtn.onclick = () => triggerOnDemandFetch(curWf.id);
+        } else {
+          const szTxt = curWf.size_gb ? `（约 ${curWf.size_gb} GB）` : "";
+          easyCard.innerHTML = `
+            <div class="easy-fetch-head">
+              <span class="easy-fetch-title">${esc(isZh() ? `「${wfName}」需补充模型文件${szTxt}` : `"${wfName}" needs additional models`)}</span>
+              <button type="button" class="kit-fetch-btn" id="easy-fetch-start-btn">${esc(isZh() ? "立即下载" : "Download")}</button>
+            </div>
+            <div class="easy-fetch-hint">${esc(isZh() ? "下载完成前暂不加载节点图以避免缺失模型报错，完成后自动刷新并解锁运行。" : "Workflow will load automatically once required models finish downloading.")}</div>
+          `;
+          const startBtn = $("easy-fetch-start-btn");
+          if (startBtn) startBtn.onclick = () => triggerOnDemandFetch(curWf.id);
+        }
+      } else {
+        easyCard.hidden = true;
+        easyCard.innerHTML = "";
+      }
+
+      // Sync Run buttons cleanly when not actively submitting a generation
+      if (!st.submitting && st.mode === "easy") {
+        if (curIsFetching) {
+          if (runBtn) { runBtn.disabled = true; runBtn.textContent = isZh() ? `模型下载中 ${prog.pct}%…` : `Downloading ${prog.pct}%…`; }
+          if (mobRun) { mobRun.disabled = true; mobRun.textContent = `${prog.pct}%`; }
+        } else if (curHasError) {
+          if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "重试下载模型" : "Retry Download"; }
+          if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "重试" : "Retry"; }
+        } else if (curIsPending) {
+          if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "下载模型并运行" : "Download & Run"; }
+          if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "下载" : "Fetch"; }
+        } else {
+          if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
+          if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "运行" : "Run"; }
+        }
+      }
+    }
+
+    // 2. Pro Graph Mode Top Floating Banner
+    if (proBanner) {
+      const pendingWfs = wfs.filter((w) => onDemand.includes(w.id));
+      const hasVisibleErr = Boolean(fetchErr && st._dismissedFetchError !== fetchErr);
+      const showPro = st.mode === "pro" && (
+        fetching.length > 0 ||
+        hasVisibleErr ||
+        (pendingWfs.length > 0 && !st.graphBannerDismissed)
+      );
+      if (!showPro) {
+        proBanner.hidden = true;
+        proBanner.innerHTML = "";
+      } else {
+        proBanner.hidden = false;
+        proBanner.className = "pro-fetch-banner" + (fetching.length === 0 && hasVisibleErr ? " error" : "");
+        if (fetching.length > 0) {
+          const wfName = wfShortTitle(fetchingWf);
+          const extra = [
+            `${prog.doneGb}/${prog.totalGb} GB`,
+            prog.rateTxt,
+            prog.etaTxt,
+          ].filter(Boolean).join(" · ");
+          proBanner.innerHTML = `
+            <div class="pro-fetch-row">
+              <span>${esc(isZh() ? `正在补充「${wfName}」模型 · ${prog.pct}%（${extra}）` : `Downloading "${wfName}" · ${prog.pct}% (${extra})`)}</span>
+              <span class="easy-fetch-hint">${esc(isZh() ? "完成后自动刷新节点列表" : "Node list refreshes automatically")}</span>
+            </div>
+            <div class="kit-fetch-prog-track"><div class="kit-fetch-prog-fill" style="width:${prog.pct}%"></div></div>
+          `;
+        } else if (hasVisibleErr) {
+          const retryId = st._lastFailedFetchWf || (pendingWfs[0] && pendingWfs[0].id) || "";
+          proBanner.innerHTML = `
+            <div class="pro-fetch-row">
+              <span class="easy-fetch-err-txt">${esc(isZh() ? `补充模型下载失败：${fetchErr}` : `Model download failed: ${fetchErr}`)}</span>
+              <div class="pro-fetch-actions">
+                ${retryId ? `<button type="button" class="kit-fetch-btn danger" id="pro-fetch-retry-btn">${esc(isZh() ? "重试下载" : "Retry")}</button>` : ""}
+                <button type="button" class="kit-fetch-btn ghost" id="pro-fetch-dismiss-btn">✕</button>
+              </div>
+            </div>
+          `;
+          const rb = $("pro-fetch-retry-btn");
+          if (rb && retryId) rb.onclick = () => triggerOnDemandFetch(retryId);
+          const db = $("pro-fetch-dismiss-btn");
+          if (db) db.onclick = () => { st._dismissedFetchError = fetchErr; st.graphBannerDismissed = true; renderOnDemandFetchUi(); };
+        } else {
+          const dropHtml = st.graphFetchMenuOpen ? `
+            <div class="pro-fetch-drop">
+              ${pendingWfs.map((w) => `
+                <button type="button" class="pro-fetch-chip ${w.optional ? "opt" : ""}" data-pro-dl="${esc(w.id)}" title="${esc(w.title || w.id)}">
+                  <span>${esc(wfShortTitle(w))}</span>
+                  <span class="pro-fetch-chip-sz">⬇ ${w.size_gb ? `${w.size_gb}G` : ""}</span>
+                </button>
+              `).join("")}
+            </div>
+          ` : "";
+          proBanner.innerHTML = `
+            <div class="pro-fetch-row">
+              <span>${esc(isZh() ? `当前预设还有 ${pendingWfs.length} 个按需工作流未下载模型，点击可直接补下（免切回常规界面）` : `${pendingWfs.length} on-demand workflow(s) have models ready to fetch`)}</span>
+              <div class="pro-fetch-actions">
+                <button type="button" class="kit-fetch-btn ghost" id="pro-fetch-toggle-btn">${esc(isZh() ? `选择补充 (${pendingWfs.length}) ${st.graphFetchMenuOpen ? "▴" : "▾"}` : `Fetch (${pendingWfs.length}) ${st.graphFetchMenuOpen ? "▴" : "▾"}`)}</button>
+                <button type="button" class="kit-fetch-btn ghost" id="pro-fetch-dismiss-btn" title="${esc(isZh() ? "收起提示" : "Dismiss")}">✕</button>
+              </div>
+            </div>
+            ${dropHtml}
+          `;
+          const tb = $("pro-fetch-toggle-btn");
+          if (tb) tb.onclick = () => { st.graphFetchMenuOpen = !st.graphFetchMenuOpen; renderOnDemandFetchUi(); };
+          const db = $("pro-fetch-dismiss-btn");
+          if (db) db.onclick = () => { st.graphBannerDismissed = true; st.graphFetchMenuOpen = false; renderOnDemandFetchUi(); };
+          proBanner.querySelectorAll("[data-pro-dl]").forEach((btn) => {
+            btn.onclick = () => {
+              st.graphFetchMenuOpen = false;
+              triggerOnDemandFetch(btn.dataset.proDl);
+            };
+          });
+        }
+      }
+    }
+  }
+
   function renderWorkflowTabs() {
     const tabsEl = $("easy-wf-tabs");
     if (!tabsEl) return;
@@ -3153,18 +3423,27 @@
       tabsEl.innerHTML = "";
       return;
     }
-    const onDemand = new Set(currentStatus()?.models?.on_demand || []);
-    const fetching = new Set(currentStatus()?.models?.fetching || []);
-    const wfs = prof.workflows.filter((w) => !w.optional || !onDemand.has(w.id));
+    const s = currentStatus();
+    const onDemand = new Set(s?.models?.on_demand || []);
+    const fetching = new Set(s?.models?.fetching || []);
+    const fetchErr = String(s?.models?.fetch_error || "").trim();
+    const wfs = prof.workflows;
     if (!st.activeWorkflowId || !wfs.some((w) => w.id === st.activeWorkflowId)) {
-      st.activeWorkflowId = (wfs[0] && wfs[0].id) || "";
+      const firstReady = wfs.find((w) => !w.optional) || wfs[0];
+      st.activeWorkflowId = (firstReady && firstReady.id) || "";
     }
+    const dlProg = computeFetchProgress(s, wfs.find((w) => fetching.has(w.id)));
     tabsEl.innerHTML = wfs.map((w) => {
-      const shortTitle = String(w.title || w.id).split("（")[0].split("(")[0].trim();
+      const shortTitle = wfShortTitle(w);
       const isFetching = fetching.has(w.id);
       const needFetch = onDemand.has(w.id);
-      const badge = isFetching ? " ⏳" : (needFetch ? " ⬇" : "");
-      return `<button type="button" class="easy-wf-tab ${w.id === st.activeWorkflowId ? "active" : ""}" data-wf="${esc(w.id)}" title="${esc(w.title || w.id)}">${esc(shortTitle)}${badge}</button>`;
+      const isErr = needFetch && fetchErr && st._lastFailedFetchWf === w.id;
+      const badge = isFetching
+        ? `<span class="easy-wf-tab-pct">${dlProg.pct}%</span>`
+        : isErr
+          ? `<span class="easy-wf-tab-err">!</span>`
+          : (needFetch ? " ⬇" : "");
+      return `<button type="button" class="easy-wf-tab ${w.id === st.activeWorkflowId ? "active" : ""} ${w.optional ? "opt-tab" : ""}" data-wf="${esc(w.id)}" title="${esc(w.title || w.id)}">${esc(shortTitle)}${badge}</button>`;
     }).join("");
 
     tabsEl.querySelectorAll(".easy-wf-tab").forEach((btn) => {
@@ -3188,15 +3467,12 @@
     const s = currentStatus();
     const onDemand = s?.models?.on_demand || [];
     const fetching = s?.models?.fetching || [];
-    if (onDemand.includes(wfId) && !fetching.includes(wfId)) {
-      try {
-        await gateApi("/_gate/fetch", { method: "POST", body: JSON.stringify({ workflows: [wfId] }) });
-        if (typeof window.showToast === "function") {
-          window.showToast(isZh() ? "正在后台下载该工作流所需补充模型，完成后将自动刷新节点列表" : "Downloading required models in background; node list will refresh automatically");
-        }
-      } catch (e) {
-        alert(e.message);
-      }
+    const needsModels = onDemand.includes(wfId) || fetching.includes(wfId);
+    if (needsModels) {
+      // Show pending download card (or live progress if already fetching) without loading missing-model graph into ComfyUI
+      renderOnDemandFetchUi();
+      syncEasyFormFromBridge();
+      return;
     }
 
     const bridge = getBridge();
@@ -3212,13 +3488,19 @@
 
   function syncEasyFormFromBridge() {
     renderWorkflowTabs();
+    renderOnDemandFetchUi();
     const prof = activeProfileObj();
     const wf = prof?.workflows?.find((w) => w.id === st.activeWorkflowId) || prof?.workflows?.[0];
     if (!wf) return;
 
+    const s = currentStatus();
+    const onDemand = s?.models?.on_demand || [];
+    const fetching = s?.models?.fetching || [];
+    const wfWaitingModels = onDemand.includes(wf.id) || fetching.includes(wf.id);
+
     const bridge = getBridge();
     const isBridgeReady = Boolean(bridge && bridge.isReady());
-    if (isBridgeReady) {
+    if (isBridgeReady && !wfWaitingModels) {
       const bridgeWf = bridge.getActiveWorkflowId();
       if (bridgeWf && bridgeWf !== wf.id) {
         bridge.loadWorkflow(wf.id).then(() => syncEasyFormFromBridge()).catch(() => {});
@@ -4244,9 +4526,17 @@
 
   async function runEasyGeneration() {
     if (st.submitting) return;
-    const fetchingList = currentStatus()?.models?.fetching || [];
+    const sNow = currentStatus();
+    const fetchingList = sNow?.models?.fetching || [];
+    const onDemandList = sNow?.models?.on_demand || [];
     if (st.activeWorkflowId && fetchingList.includes(st.activeWorkflowId)) {
-      alert(isZh() ? "该工作流所需补充模型正在后台下载中，请稍候完成后再运行" : "Required models for this workflow are still downloading in the background.");
+      if (typeof window.showToast === "function") {
+        window.showToast(isZh() ? "该工作流所需补充模型正在下载中，完成后将自动解锁" : "Required models for this workflow are still downloading.");
+      }
+      return;
+    }
+    if (st.activeWorkflowId && onDemandList.includes(st.activeWorkflowId)) {
+      await triggerOnDemandFetch(st.activeWorkflowId);
       return;
     }
     flushPendingBridgeWrites(true);
@@ -4346,6 +4636,8 @@
       }
     } finally {
       st.submitting = false;
+      // Tradeoff note: intentionally restore default button label without extra state locking;
+      // runEasyGeneration() guards fetching/on_demand on click and renderOnDemandFetchUi() resyncs on next event.
       if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
       if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "运行" : "Run"; }
     }
@@ -6723,6 +7015,14 @@
         }
         syncEasyFormFromBridge();
         refreshEasyJobs();
+      } else if (d.type === "graph_workflow_opened") {
+        const openedWf = String(d.detail?.workflowId || "").trim();
+        const sNow = currentStatus();
+        const onDemand = sNow?.models?.on_demand || [];
+        const fetching = sNow?.models?.fetching || [];
+        if (openedWf && onDemand.includes(openedWf) && !fetching.includes(openedWf)) {
+          triggerOnDemandFetch(openedWf);
+        }
       } else if (d.type === "comfy_preview_blob") {
         const blob = d.detail?.blob;
         if (blob instanceof Blob) {
@@ -7044,6 +7344,12 @@
     st.latestExecPid = "";
     st._fetchingJobPipelines.clear();
     st._initialJobsFetched = false;
+    st._pendingLoadWfAfterFetch = "";
+    st._activeFetchingWf = "";
+    st._lastFailedFetchWf = "";
+    st._dismissedFetchError = "";
+    st.graphFetchMenuOpen = false;
+    st.graphBannerDismissed = false;
   }
 
   window.kitStudio = {
@@ -7087,6 +7393,10 @@
         if (sPop) sPop.hidden = true;
         const uPop = $("upg-popover");
         if (uPop) uPop.hidden = true;
+        const pBanner = $("pro-fetch-banner");
+        if (pBanner) pBanner.hidden = true;
+        const eCard = $("easy-fetch-card");
+        if (eCard) eCard.hidden = true;
         closeCascadeMenu();
         return;
       }
@@ -7125,7 +7435,11 @@
           st._prevBgFilesDone = null;
         }
         st.loadedProfileId = s.profile || st.loadedProfileId;
-        const curFetching = Array.isArray(s.models?.fetching) ? s.models.fetching.length : 0;
+        const curFetchingList = Array.isArray(s.models?.fetching) ? s.models.fetching : [];
+        const curFetching = curFetchingList.length;
+        if (curFetching > 0 && curFetchingList[0]) {
+          st._activeFetchingWf = curFetchingList[0];
+        }
         const fetchErr = String(s.models?.fetch_error || "").trim();
         const dlProg = s.progress?.download;
         const curBgDone = (dlProg && dlProg.files_total > 0 && dlProg.files_done >= dlProg.files_total) ? dlProg.files_done : null;
@@ -7142,20 +7456,41 @@
           st._prevBgFilesDone = dlProg.files_done;
         }
         if (fetchJustEnded && fetchErr) {
+          st._lastFailedFetchWf = st._activeFetchingWf || st._pendingLoadWfAfterFetch || st.activeWorkflowId || "";
+          st._activeFetchingWf = "";
           renderWorkflowTabs();
+          renderOnDemandFetchUi();
           if (typeof window.showToast === "function") {
             window.showToast(isZh() ? `补充模型下载失败：${fetchErr}` : `Model download failed: ${fetchErr}`);
           }
         } else if (modelsNewlyReady) {
-          const bridge = getBridge();
-          if (bridge && typeof bridge.refreshNodeDefs === "function") {
-            bridge.refreshNodeDefs().catch(() => {});
+          st._lastFailedFetchWf = "";
+          st._activeFetchingWf = "";
+          const pendingWf = st._pendingLoadWfAfterFetch;
+          const onDemandNow = Array.isArray(s.models?.on_demand) ? s.models.on_demand : [];
+          if (pendingWf && !onDemandNow.includes(pendingWf)) {
+            st._pendingLoadWfAfterFetch = "";
           }
+          const bridge = getBridge();
+          const loadTarget = (st.mode === "easy" && st.activeWorkflowId && !onDemandNow.includes(st.activeWorkflowId))
+            ? st.activeWorkflowId
+            : "";
+          (async () => {
+            if (bridge && typeof bridge.refreshNodeDefs === "function") {
+              await bridge.refreshNodeDefs().catch(() => {});
+            }
+            if (loadTarget && st.mode === "easy" && st.activeWorkflowId === loadTarget && bridge && bridge.isReady() && bridge.getActiveWorkflowId() !== loadTarget) {
+              await bridge.loadWorkflow(loadTarget).catch(() => {});
+              syncEasyFormFromBridge();
+            }
+          })();
           renderWorkflowTabs();
+          renderOnDemandFetchUi();
           if (typeof window.showToast === "function") {
             window.showToast(isZh() ? "补充模型已下载就绪，节点列表已自动刷新" : "Additional models ready; node list refreshed");
           }
         }
+        renderOnDemandFetchUi();
         if (st.mode === "easy") {
           if (!st.widgets.length) syncEasyFormFromBridge();
           else if (curFetching > 0 || fetchJustEnded || modelsNewlyReady) renderWorkflowTabs();
@@ -7170,6 +7505,11 @@
         st.loadedProfileId = "";
         st._prevFetchingCount = 0;
         st._prevBgFilesDone = null;
+        st._pendingLoadWfAfterFetch = "";
+        st._lastFailedFetchWf = "";
+        st.graphFetchMenuOpen = false;
+        st.graphBannerDismissed = false;
+        renderOnDemandFetchUi();
       }
     },
     useAssetAsReference: useCurrentOutputAsReference,
