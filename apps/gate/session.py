@@ -172,6 +172,8 @@ class Session:
         self._alloc_subtask: asyncio.Task | None = None
         self._subtask_aborted_by_user: bool = False
         self._had_ambiguous_alloc: bool = False
+        self._adopt_lock = asyncio.Lock()
+        self._adopted_vm_result: tuple[str, bool, str] | None = None
         self.hunt: dict[str, Any] = self._empty_hunt()
         self.hunt_history: deque[dict[str, Any]] = deque(maxlen=80)
         self._upgrade_seq: int = 0
@@ -872,6 +874,22 @@ class Session:
             cleaned[gpu] = pid
         return cleaned
 
+    def _resolve_wake_candidates(
+        self,
+        profile: Profile,
+        requested_accelerator: str | None,
+        requested_accelerators: list[str] | None = None,
+    ) -> list[str]:
+        if requested_accelerators:
+            return list(requested_accelerators)
+        primary = requested_accelerator or profile.accelerator or self.settings.colab_accelerator
+        out: list[str] = []
+        for g in [primary, *profile.fallback_accelerators, *self.settings.colab_fallback_accelerators]:
+            g_up = (g or "").strip().upper()
+            if g_up and g_up not in out:
+                out.append(g_up)
+        return out
+
     async def wake(self, profile_id: str | None, by: str = "", ip: str = "",
                    workflows: list[str] | None = None, accelerator: str | None = None,
                    accelerators: list[str] | None = None,
@@ -907,6 +925,7 @@ class Session:
             self.session_cu = 0.0
             self.standby_cu = 0.0
             self._had_ambiguous_alloc = False
+            self._adopted_vm_result = None
             self.live_consumption_rate = None
             self._last_accrual = self.clock()
             self._hunt_loop = (
@@ -914,12 +933,15 @@ class Session:
                 if loop_until_allocated is None
                 else bool(loop_until_allocated)
             )
+            init_cands = self._resolve_wake_candidates(self.profiles[pid], req_accel, req_list)
+            self._hunt_candidates = list(init_cands)
             self._hunt_gpu_profiles = dict(norm_gpu_profs)
             self.hunt_history.clear()
             self.hunt = {
                 **self._empty_hunt(),
                 "active": True,
                 "loop": self._hunt_loop,
+                "candidates": list(init_cands),
                 "gpu_profiles": dict(norm_gpu_profs),
                 "started_at": self.clock(),
             }
@@ -968,6 +990,58 @@ class Session:
             self.persist()
             self.bus.publish("state", self.status())
             return self.status()
+
+    async def adopt_now(self) -> dict[str, Any]:
+        """Immediately probe the Colab account for an unassigned (browser-connected) GPU VM and adopt it."""
+        _boot_transitional = (
+            State.INSTALLING, State.DOWNLOADING, State.BOOTING, State.SMOKE_TESTING,
+        )
+        if self.machine.state != State.ALLOCATING:
+            if self.active_accelerator and self.machine.state in _boot_transitional:
+                return {
+                    "adopted": True,
+                    "already_allocated": True,
+                    "accelerator": self.active_accelerator,
+                    "message": f"实例 {self.active_accelerator} 已分配，正在部署环境",
+                }
+            raise RuntimeError("not_allocating")
+        if self.active_accelerator:
+            return {
+                "adopted": True,
+                "already_allocated": True,
+                "accelerator": self.active_accelerator,
+                "message": f"实例 {self.active_accelerator} 已分配，正在部署环境",
+            }
+        name = self.active_session_name or self.settings.colab_session_name
+        hit = await self._probe_unassigned_gpu(name, list(self._hunt_candidates), allow_any_gpu=True)
+        if self.machine.state != State.ALLOCATING or self.active_accelerator:
+            cur_acc = self.active_accelerator
+            if cur_acc and self.machine.state in (State.ALLOCATING, *_boot_transitional):
+                return {
+                    "adopted": True,
+                    "already_allocated": True,
+                    "accelerator": cur_acc,
+                    "message": f"实例 {cur_acc} 已分配，正在部署环境",
+                }
+            raise RuntimeError("not_allocating")
+        if hit is None:
+            return {
+                "adopted": False,
+                "accelerator": "",
+                "message": "暂未检测到网页端已连接的 GPU 显卡",
+            }
+        gpu, hm, ep = hit
+        self._adopted_vm_result = (gpu, hm, ep)
+        if self._alloc_subtask and not self._alloc_subtask.done():
+            self._subtask_aborted_by_user = True
+            self._alloc_subtask.cancel()
+        await asyncio.sleep(0)
+        return {
+            "adopted": True,
+            "accelerator": gpu,
+            "high_mem": hm,
+            "message": f"已接管网页端 {gpu} 实例，正在部署环境",
+        }
 
     def can_stop(self, email: str = "", ip: str = "", is_owner: bool = False) -> bool:
         """Evaluate if the caller is authorized to stop this session."""
@@ -1258,6 +1332,8 @@ class Session:
         self.session_cu = 0.0
         self.standby_cu = 0.0
         self._had_ambiguous_alloc = False
+        self._adopted_vm_result = None
+        self._hunt_candidates = []
         self.live_consumption_rate = None
         self.hunt = self._empty_hunt()
         self.woken_by = ""
@@ -1502,19 +1578,74 @@ class Session:
             if self._alloc_subtask is task:
                 self._alloc_subtask = None
 
+    async def _probe_unassigned_gpu(
+        self, name: str, candidates: list[str], *, allow_any_gpu: bool = True
+    ) -> tuple[str, bool, str] | None:
+        """Probe Colab server assignments for an unassigned GPU runtime and register it as `name`.
+
+        Intentional graceful degradation: adoption probing is an auxiliary accelerator shortcut;
+        any probe exception logs and returns `None` rather than failing the primary wake flow.
+        """
+        adopt_fn = getattr(self.colab, "adopt_unassigned", None)
+        if not callable(adopt_fn):
+            return None
+        async with self._adopt_lock:
+            if self._adopted_vm_result is not None:
+                return self._adopted_vm_result
+            try:
+                res = await adopt_fn(name, candidates=list(candidates), allow_any_gpu=allow_any_gpu)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.debug("unassigned GPU adoption probe failed (continuing hunt): %s", exc)
+                return None
+            if not isinstance(res, dict) or not res.get("adopted"):
+                return None
+            ep = str(res.get("endpoint") or "").strip()
+            raw_acc = str(res.get("accelerator") or "").strip().upper()
+            gpu = raw_acc if is_valid_gpu_tier(raw_acc) else ""
+            if not gpu:
+                from .colab import _detect_gpu_tier
+                gpu = _detect_gpu_tier(raw_acc, ep) or (candidates[0] if candidates else "L4")
+            hm = bool(res.get("high_mem"))
+            return gpu, hm, ep
+
+    def _finalize_adopted_vm(
+        self, round_no: int, profile: Profile, gpu: str, detected_hm: bool, endpoint: str
+    ) -> tuple[str, bool]:
+        self._adopted_vm_result = None
+        if gpu and gpu not in self.gpu_specs:
+            self.gpu_specs[gpu] = DEFAULT_GPU_VRAM.get(gpu, "")
+            self._save_gpu_specs()
+        eff_pid = self._effective_hunt_profile_id(gpu, profile.id)
+        cur_prof = self.profiles.get(eff_pid, profile)
+        high_mem = bool(detected_hm or (cur_prof.high_mem and gpu in ("A100", "T4", "CPU")))
+        if self.hunt_history and self.hunt_history[0].get("state") == "trying":
+            self.hunt_history[0]["state"] = "skipped"
+            self.hunt_history[0]["detail"] = "skipped"
+        self._push_hunt_history(max(1, round_no), gpu, "网页接管", "allocated", "adopted", profile_id=eff_pid)
+        self.hunt.update({
+            "active": False,
+            "phase": "allocated",
+            "current_gpu": gpu,
+            "cooldown_until": None,
+        })
+        ep_note = f" ({endpoint})" if endpoint else ""
+        self.bus.publish("log", f"adopted existing Colab {gpu} VM{ep_note} …")
+        self.bus.publish("state", self.status())
+        return gpu, high_mem
+
+    def _consume_pending_adopted_vm(self, round_no: int, profile: Profile) -> tuple[str, bool] | None:
+        if self._adopted_vm_result is None:
+            return None
+        gpu, hm, ep = self._adopted_vm_result
+        self._adopted_vm_result = None
+        return self._finalize_adopted_vm(round_no, profile, gpu, hm, ep)
+
     async def _allocate_vm(self, name: str, profile: Profile,
                            requested_accelerator: str | None,
                            requested_accelerators: list[str] | None = None) -> tuple[str, bool]:
-        if requested_accelerators:
-            candidates = list(requested_accelerators)
-        else:
-            primary = requested_accelerator or profile.accelerator or self.settings.colab_accelerator
-            candidates = []
-            for g in [primary, *profile.fallback_accelerators, *self.settings.colab_fallback_accelerators]:
-                g_up = (g or "").strip().upper()
-                if g_up and g_up not in candidates:
-                    candidates.append(g_up)
-
+        candidates = self._resolve_wake_candidates(profile, requested_accelerator, requested_accelerators)
         self._hunt_candidates = list(candidates)
         retries = max(1, self.settings.colab_alloc_retries)
         alloc_timeout = self.settings.colab_alloc_timeout_s
@@ -1536,10 +1667,18 @@ class Session:
         try:
             existing = await asyncio.wait_for(self._run_subtask(self.colab.sessions()), timeout=20.0)
         except asyncio.CancelledError:
+            if self._subtask_aborted_by_user:
+                self._subtask_aborted_by_user = False
+                pending = self._consume_pending_adopted_vm(1, profile)
+                if pending is not None:
+                    return pending
             raise
         except Exception as exc:  # noqa: BLE001
             log.warning("pre-wake sessions check failed (continuing to allocate): %s", exc)
             existing = []
+        pending = self._consume_pending_adopted_vm(1, profile)
+        if pending is not None:
+            return pending
         if name in existing:
             detected, detected_hm = await self._detect_session_specs(name)
             gpu = detected or self._hunt_candidates[0]
@@ -1549,14 +1688,22 @@ class Session:
             self.hunt.update({"active": False, "phase": "allocated", "current_gpu": gpu})
             self.bus.publish("log", f"reusing existing Colab {gpu} VM '{name}' …")
             return gpu, high_mem
+        if "?" in existing:
+            hit = await self._probe_unassigned_gpu(name, list(self._hunt_candidates), allow_any_gpu=True)
+            if hit is not None:
+                return self._finalize_adopted_vm(1, profile, *hit)
 
         last_err: Exception | None = None
         round_no = 1
         cursor = 0
         step_in_round = 0
         saw_rate_limit = False
+        last_adopt_probe = self.clock()
 
         while True:
+            pending = self._consume_pending_adopted_vm(round_no, profile)
+            if pending is not None:
+                return pending
             cands = list(self._hunt_candidates)
             if not cands:
                 cands = list(candidates)
@@ -1572,6 +1719,9 @@ class Session:
             gpu_network_err = False
 
             for attempt in range(1, retries + 1):
+                pending = self._consume_pending_adopted_vm(round_no, profile)
+                if pending is not None:
+                    return pending
                 if gpu not in self._hunt_candidates:
                     aborted_gpu = True
                     break
@@ -1615,6 +1765,13 @@ class Session:
                         self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                         raise
                     self._subtask_aborted_by_user = False
+                    # Intentional trade-off: consume `_adopted_vm_result` synchronously without awaiting
+                    # `_adopt_lock` inside a `CancelledError` handler so task cancellation / stop can never
+                    # block on an external subprocess probe (`adopt_now` always sets `_adopted_vm_result`
+                    # before cancelling `_alloc_subtask`).
+                    pending = self._consume_pending_adopted_vm(round_no, profile)
+                    if pending is not None:
+                        return pending
                     entry["state"] = "skipped"
                     entry["detail"] = "skipped"
                     aborted_gpu = True
@@ -1647,10 +1804,11 @@ class Session:
                 except Exception as exc:  # noqa: BLE001
                     last_err = exc
                     is_to = is_ambiguous_timeout_error(exc)
-                    # Only probe remote sessions when a timeout left assignment ambiguous;
-                    # explicit 503/429/network/auth rejections skip the extra CLI round-trip.
+                    # Only probe remote sessions immediately on timeout; explicit 503/429/network rejections
+                    # defer browser-GPU adoption checks to >=25s intervals and round boundaries.
                     if is_to:
                         self._had_ambiguous_alloc = True
+                        last_adopt_probe = self.clock()
                         try:
                             after_names = await self.colab.sessions()
                         except Exception:  # noqa: BLE001
@@ -1671,6 +1829,10 @@ class Session:
                             self.bus.publish("log", f"Colab {actual} VM '{name}' confirmed active after timeout; adopting it")
                             self.bus.publish("state", self.status())
                             return actual, actual_hm
+                        if "?" in after_names:
+                            hit = await self._probe_unassigned_gpu(name, list(self._hunt_candidates), allow_any_gpu=True)
+                            if hit is not None:
+                                return self._finalize_adopted_vm(round_no, profile, *hit)
                     if not is_retryable_alloc_error(exc):
                         entry["state"] = "error"
                         entry["detail"] = "fatal"
@@ -1698,6 +1860,14 @@ class Session:
                         entry["state"] = "timeout" if is_to else "full"
                         entry["detail"] = "timeout" if is_to else "no_capacity"
                     self.bus.publish("state", self.status())
+                    pending = self._consume_pending_adopted_vm(round_no, profile)
+                    if pending is not None:
+                        return pending
+                    if self.clock() - last_adopt_probe >= 25.0:
+                        last_adopt_probe = self.clock()
+                        hit = await self._probe_unassigned_gpu(name, list(self._hunt_candidates), allow_any_gpu=True)
+                        if hit is not None:
+                            return self._finalize_adopted_vm(round_no, profile, *hit)
                     if gpu not in self._hunt_candidates:
                         aborted_gpu = True
                         break
@@ -1717,9 +1887,16 @@ class Session:
                                     self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                                     raise
                                 self._subtask_aborted_by_user = False
+                                pending = self._consume_pending_adopted_vm(round_no, profile)
+                                if pending is not None:
+                                    return pending
                                 if gpu not in self._hunt_candidates:
                                     aborted_gpu = True
                                     break
+
+            pending = self._consume_pending_adopted_vm(round_no, profile)
+            if pending is not None:
+                return pending
 
             cands_after = list(self._hunt_candidates)
             if gpu in cands_after:
@@ -1758,7 +1935,16 @@ class Session:
                                 self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                                 raise
                             self._subtask_aborted_by_user = False
+                            pending = self._consume_pending_adopted_vm(round_no, profile)
+                            if pending is not None:
+                                return pending
                 continue
+
+            # End of round: hands-free check for any browser-connected Colab GPU before looping/ failing
+            last_adopt_probe = self.clock()
+            hit = await self._probe_unassigned_gpu(name, list(self._hunt_candidates), allow_any_gpu=True)
+            if hit is not None:
+                return self._finalize_adopted_vm(round_no, profile, *hit)
 
             if not self._hunt_loop:
                 self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
@@ -1797,6 +1983,9 @@ class Session:
                             self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                             raise
                         self._subtask_aborted_by_user = False
+                        pending = self._consume_pending_adopted_vm(round_no, profile)
+                        if pending is not None:
+                            return pending
                 round_no += 1
                 cursor = 0
                 step_in_round = 0
@@ -1825,6 +2014,13 @@ class Session:
                         self.hunt.update({"active": False, "phase": "idle", "cooldown_until": None})
                         raise
                     self._subtask_aborted_by_user = False
+                    # Intentional trade-off: consume `_adopted_vm_result` synchronously without awaiting
+                    # `_adopt_lock` inside a `CancelledError` handler so task cancellation / stop can never
+                    # block on an external subprocess probe (`adopt_now` always sets `_adopted_vm_result`
+                    # before cancelling `_alloc_subtask`).
+                    pending = self._consume_pending_adopted_vm(round_no, profile)
+                    if pending is not None:
+                        return pending
             round_no += 1
             cursor = 0
             step_in_round = 0

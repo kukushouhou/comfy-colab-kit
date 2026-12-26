@@ -622,6 +622,9 @@
   gap: 10px;
   min-width: 0;
 }
+.wake-grid:not(.hunting-active) .hunt-panel:not([hidden]) {
+  margin-top: 10px;
+}
 .hunt-panel[hidden] { display: none !important; }
 .hunt-status-card {
   padding: 11px 13px;
@@ -653,6 +656,10 @@
   background: var(--y);
   animation: pulse 1.5s infinite;
   flex-shrink: 0;
+}
+.hunt-pulse.adopted {
+  background: var(--ok);
+  animation: none;
 }
 .hunt-wait-txt {
   font: 500 11.5px var(--mono);
@@ -686,10 +693,89 @@
   color: var(--fg);
   font-weight: 600;
 }
+.hunt-step-pill.adopted {
+  border-color: var(--ok);
+  background: rgba(61, 220, 132, 0.15);
+  color: var(--ok);
+  font-weight: 700;
+}
 .hunt-step-arrow {
   color: var(--muted);
   font: 500 12px var(--mono);
   flex-shrink: 0;
+}
+.hunt-web-bar {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.hunt-web-hint {
+  color: var(--muted);
+  min-width: 0;
+  line-height: 1.35;
+}
+.hunt-web-hint.ok { color: var(--ok); font-weight: 600; }
+.hunt-web-hint.warn { color: var(--y); font-weight: 600; }
+:root[data-theme=light] .hunt-web-hint.warn { color: #B45309; }
+.hunt-web-hint.err { color: var(--bad); font-weight: 600; }
+.hunt-web-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.hunt-web-link {
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line2);
+  background: rgba(127, 127, 127, 0.07);
+  color: var(--fg);
+  font: 600 11.5px system-ui, -apple-system, sans-serif;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: border-color 0.14s, background-color 0.14s, color 0.14s;
+}
+:root[data-theme=light] .hunt-web-link {
+  background: #FFFFFF;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+.hunt-web-link:hover {
+  border-color: var(--y);
+  color: var(--y);
+}
+.hunt-adopt-btn {
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(249, 171, 0, 0.55);
+  background: rgba(249, 171, 0, 0.15);
+  color: var(--y);
+  font: 600 11.5px system-ui, -apple-system, sans-serif;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s, border-color 0.14s, color 0.14s, opacity 0.14s;
+}
+:root[data-theme=light] .hunt-adopt-btn {
+  color: #B45309;
+  border-color: rgba(217, 119, 6, 0.45);
+  background: rgba(245, 158, 11, 0.13);
+}
+.hunt-adopt-btn:hover:not(:disabled) {
+  background: rgba(249, 171, 0, 0.26);
+  border-color: var(--y);
+}
+.hunt-adopt-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .hunt-history-card {

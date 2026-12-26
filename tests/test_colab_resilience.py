@@ -45,8 +45,8 @@ def test_colab_cli_env_defaults_and_high_mem(monkeypatch):
     cli = ColabCLI()
     assert cli.env["REQUEST_TIMEOUT"] == "60"
     assert cli.env["COLAB_CLI_REQUEST_TIMEOUT"] == "60"
-    assert cli.env["COLAB_CLI_ASSIGN_RETRIES"] == "0"
-    assert cli.env["COLAB_CLI_RETRY_BACKOFF"] == "0"
+    assert cli.env["COLAB_CLI_ASSIGN_RETRIES"] == "1"
+    assert cli.env["COLAB_CLI_RETRY_BACKOFF"] == "6"
 
     monkeypatch.setenv("REQUEST_TIMEOUT", "90")
     cli2 = ColabCLI()
@@ -127,7 +127,7 @@ def test_config_resilience_defaults_and_cu_rates():
     assert "profiles/examples/minimax-h3-video" in s.profiles
     assert s.colab_fallback_accelerators == ()
     assert s.colab_alloc_retries == 1
-    assert s.colab_alloc_timeout_s == 75
+    assert s.colab_alloc_timeout_s == 95
     assert s.colab_alloc_backoff_s == 5.0
     assert s.cu_rates_by_gpu == DEFAULT_CU_RATES
     assert s.cu_rate_for("T4") == 1.15
@@ -563,3 +563,115 @@ async def test_no_phantom_cu_accrued_while_waiting_in_allocating_or_unallocated_
     await sess_fail.tick()
     await sess_fail.stop("cleanup")
     assert sess_fail.ledger.today(t2[0]) == 0.0
+
+
+async def test_colab_cli_adopt_unassigned_real_subprocess_and_graceful_fallback(tmp_path):
+    """Verify ColabCLI.adopt_unassigned runs against real StateStore/ListedAssignment structures,
+    respects bound other sessions + candidate priority, and degrades gracefully on probe errors."""
+    import sys
+
+    pkg_root = tmp_path / "fake_site"
+    colab_pkg = pkg_root / "colab_cli"
+    colab_pkg.mkdir(parents=True)
+    sessions_file = tmp_path / "sessions.json"
+    assignments_file = tmp_path / "server_assignments.json"
+
+    (colab_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (colab_pkg / "state.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        f"STORE_PATH = Path({str(sessions_file)!r})\n"
+        "class SessionState:\n"
+        "    def __init__(self, **kw):\n"
+        "        self.token_expires_at = None\n"
+        "        self.__dict__.update(kw)\n"
+        "        if self.token_expires_at is not None:\n"
+        "            self.token_expires_at = str(self.token_expires_at)\n"
+        "class StateStore:\n"
+        "    def list(self):\n"
+        "        if not STORE_PATH.is_file(): return {}\n"
+        "        raw = json.loads(STORE_PATH.read_text(encoding='utf-8'))\n"
+        "        return {k: SessionState(**v) for k, v in raw.items()}\n"
+        "    def add(self, s):\n"
+        "        cur = json.loads(STORE_PATH.read_text(encoding='utf-8')) if STORE_PATH.is_file() else {}\n"
+        "        cur[s.name] = dict(s.__dict__)\n"
+        "        STORE_PATH.write_text(json.dumps(cur), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (colab_pkg / "common.py").write_text(
+        "import json\n"
+        "from datetime import datetime, timezone\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "from colab_cli.state import StateStore\n"
+        f"ASSIGN_PATH = Path({str(assignments_file)!r})\n"
+        "class _ProxyInfo:\n"
+        "    def __init__(self, token, url):\n"
+        "        self.token = token\n"
+        "        self.url = url\n"
+        "    def expires_at(self):\n"
+        "        return datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)\n"
+        "class _Client:\n"
+        "    def list_assignments(self):\n"
+        "        data = json.loads(ASSIGN_PATH.read_text(encoding='utf-8'))\n"
+        "        if isinstance(data, dict) and data.get('boom'):\n"
+        "            raise RuntimeError('simulated SSL reset')\n"
+        "        out = []\n"
+        "        for row in data:\n"
+        "            out.append(SimpleNamespace(\n"
+        "                endpoint=row['endpoint'],\n"
+        "                variant=SimpleNamespace(name=row['variant']),\n"
+        "                accelerator=SimpleNamespace(value=row['accelerator']),\n"
+        "                machine_shape=SimpleNamespace(name=row['shape']),\n"
+        "                runtime_proxy_info=_ProxyInfo(row['token'], row['url']),\n"
+        "            ))\n"
+        "        return out\n"
+        "state = SimpleNamespace(store=StateStore(), client=_Client())\n",
+        encoding="utf-8",
+    )
+
+    wrapper = tmp_path / "fake-colab-bin"
+    wrapper.write_text(f"#!/usr/bin/env -S {Path(sys.executable).name}\nprint('ok')\n", encoding="utf-8")
+    exe_wrapper = tmp_path / "fake-colab.exe"
+    exe_wrapper.write_bytes(
+        b"MZ" + (b"\x00" * 8192) + f"#!\"{sys.executable}\"\r\n".encode("utf-8") + b"PK\x03\x04dummy"
+    )
+    assert Path(ColabCLI(binary=str(exe_wrapper))._resolve_colab_python()).resolve() == Path(sys.executable).resolve()
+
+    cli = ColabCLI(binary=str(exe_wrapper))
+    cli.env["PYTHONPATH"] = str(pkg_root) + (";" if sys.platform == "win32" else ":") + cli.env.get("PYTHONPATH", "")
+
+    # Pre-seed another named local session ("other-work") bound to gpu-a100-bound,
+    # plus a stale dead entry for "comfy", while server has:
+    # 1) gpu-a100-bound (must NOT be stolen!), 2) CPU assignment (must be ignored!),
+    # 3) half-connecting H100 with empty proxy token/url (must be skipped until ready!),
+    # 4) unassigned T4, 5) unassigned G4. With candidates=["H100", "G4", "T4"], G4 must win!
+    sessions_file.write_text(json.dumps({
+        "other-work": {"name": "other-work", "endpoint": "gpu-a100-bound", "token": "t0", "url": "https://u0"},
+        "comfy": {"name": "comfy", "endpoint": "gpu-dead-old", "token": "old", "url": "https://old"},
+    }), encoding="utf-8")
+    assignments_file.write_text(json.dumps([
+        {"endpoint": "gpu-a100-bound", "variant": "GPU", "accelerator": "A100", "shape": "HIGH_RAM", "token": "sec0", "url": "https://a100"},
+        {"endpoint": "cpu-only-1", "variant": "DEFAULT", "accelerator": "NONE", "shape": "STANDARD", "token": "sec1", "url": "https://cpu"},
+        {"endpoint": "gpu-h100-connecting", "variant": "GPU", "accelerator": "H100", "shape": "STANDARD", "token": "", "url": ""},
+        {"endpoint": "gpu-t4-web", "variant": "GPU", "accelerator": "T4", "shape": "STANDARD", "token": "sec_t4", "url": "https://t4"},
+        {"endpoint": "gpu-g4-web", "variant": "GPU", "accelerator": "G4", "shape": "STANDARD", "token": "sec_g4", "url": "https://g4"},
+    ]), encoding="utf-8")
+
+    adopted = await cli.adopt_unassigned("comfy", candidates=["H100", "G4", "L4"])
+    assert adopted == {
+        "adopted": True,
+        "accelerator": "G4",
+        "high_mem": False,
+        "endpoint": "gpu-g4-web",
+    }
+    saved = json.loads(sessions_file.read_text(encoding="utf-8"))
+    assert saved["other-work"]["endpoint"] == "gpu-a100-bound"
+    assert saved["comfy"]["endpoint"] == "gpu-g4-web"
+    assert saved["comfy"]["token"] == "sec_g4"
+    assert saved["comfy"]["variant"] == "GPU"
+    assert saved["comfy"]["accelerator"] == "G4"
+
+    # Error path: transient failure inside list_assignments degrades cleanly to None (never raises)
+    assignments_file.write_text(json.dumps({"boom": True}), encoding="utf-8")
+    assert await cli.adopt_unassigned("comfy", candidates=["G4"]) is None

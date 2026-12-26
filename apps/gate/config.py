@@ -137,7 +137,7 @@ class Settings:
     colab_accelerator: str = "L4"
     colab_fallback_accelerators: tuple[str, ...] = ()
     colab_alloc_retries: int = 1
-    colab_alloc_timeout_s: int = 75
+    colab_alloc_timeout_s: int = 95
     colab_alloc_backoff_s: float = 5.0
     colab_loop_cooldown_s: float = 30.0
     colab_loop_until_allocated: bool = True
@@ -289,7 +289,7 @@ class Settings:
             colab_accelerator=(env.get("COLAB_ACCELERATOR") or "L4").strip(),
             colab_fallback_accelerators=tuple(x.upper() for x in _csv(env.get("COLAB_FALLBACK_ACCELERATORS"))),
             colab_alloc_retries=_int(env, "COLAB_ALLOC_RETRIES", 1, 1),
-            colab_alloc_timeout_s=_int(env, "COLAB_ALLOC_TIMEOUT_S", 75, 1),
+            colab_alloc_timeout_s=_int(env, "COLAB_ALLOC_TIMEOUT_S", 95, 1),
             colab_alloc_backoff_s=_float(env, "COLAB_ALLOC_BACKOFF_S", 5.0, 0.0),
             colab_loop_cooldown_s=_float(env, "COLAB_LOOP_COOLDOWN_S", 30.0, 0.0),
             colab_loop_until_allocated=_bool(env, "COLAB_LOOP_UNTIL_ALLOCATED", True),

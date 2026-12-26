@@ -9,6 +9,7 @@ class FakeColab:
         self.new_kwargs: list[dict] = []
         self.live: set[str] = set()
         self.live_details: dict[str, dict[str, str]] = {}
+        self.unassigned_vms: list[dict] = []
         self.lines = lines if lines is not None else [
             "KIT_STAGE bootstrap start", "KIT_STAGE bootstrap done 1.0",
             "KIT_STAGE download start", 'KIT_PROGRESS download {"done_gb": 1, "total_gb": 2}',
@@ -17,13 +18,73 @@ class FakeColab:
         self.exec_gate = exec_gate
         self.exec_code = ""
 
+    def add_browser_gpu(self, accelerator: str = "L4", high_mem: bool = False, endpoint: str = "") -> dict:
+        acc = accelerator.strip().upper()
+        ep = endpoint or f"gpu-{acc.lower()}-s-web-{len(self.unassigned_vms) + 1}"
+        vm = {"accelerator": acc, "high_mem": bool(high_mem), "endpoint": ep}
+        self.unassigned_vms.append(vm)
+        return vm
+
     async def sessions(self):
         self.calls.append("sessions")
-        return sorted(self.live)
+        names = sorted(self.live)
+        if self.unassigned_vms and "?" not in names:
+            names.append("?")
+        return names
 
     async def session_details(self):
         self.calls.append("session_details")
-        return {k: dict(v) for k, v in self.live_details.items() if k in self.live}
+        out = {k: dict(v) for k, v in self.live_details.items() if k in self.live}
+        if self.unassigned_vms and "?" not in out:
+            u = self.unassigned_vms[0]
+            out["?"] = {
+                "endpoint": u["endpoint"],
+                "hardware": u["accelerator"],
+                "shape": "High-RAM" if u["high_mem"] else "Standard",
+                "variant": "GPU",
+                "accelerator": u["accelerator"],
+            }
+        return out
+
+    async def adopt_unassigned(self, name: str, candidates: list[str] | None = None, allow_any_gpu: bool = True):
+        self.calls.append("adopt_unassigned")
+        if name in self.live and name in self.live_details:
+            d = self.live_details[name]
+            acc = str(d.get("accelerator") or "L4").upper()
+            return {
+                "adopted": True,
+                "accelerator": acc,
+                "high_mem": "high" in str(d.get("shape") or "").lower(),
+                "endpoint": str(d.get("endpoint") or f"gpu-{acc.lower()}-s-fake"),
+            }
+        if not self.unassigned_vms:
+            return None
+        cands = [str(c).strip().upper() for c in (candidates or []) if str(c).strip()]
+        chosen_idx = None
+        for want in cands:
+            for idx, vm in enumerate(self.unassigned_vms):
+                if vm["accelerator"] == want:
+                    chosen_idx = idx
+                    break
+            if chosen_idx is not None:
+                break
+        if chosen_idx is None and allow_any_gpu:
+            chosen_idx = 0
+        if chosen_idx is None:
+            return None
+        vm = self.unassigned_vms.pop(chosen_idx)
+        acc = vm["accelerator"]
+        hm = bool(vm["high_mem"])
+        ep = vm["endpoint"]
+        self.live.add(name)
+        self.live_details[name] = {
+            "endpoint": ep,
+            "hardware": acc,
+            "shape": "High-RAM" if hm else "Standard",
+            "variant": "GPU",
+            "accelerator": acc,
+        }
+        return {"adopted": True, "accelerator": acc, "high_mem": hm, "endpoint": ep}
 
     async def new(self, name, accelerator, high_mem=False, timeout=180):
         self.calls.append(f"new:{name}:{accelerator}")

@@ -120,6 +120,10 @@
     upgQueueForGpu: "",
     upgActionBusy: false,
     _lastUpgState: "idle",
+    huntAdoptBusy: false,
+    huntAdoptMsg: "",
+    huntAdoptTone: "",
+    _huntAdoptTimer: null,
     submitting: false,
     mobileDrawerOpen: false,
     notifyLoaded: false,
@@ -1134,7 +1138,10 @@
     return d.toTimeString().slice(0, 8);
   }
 
-  function huntStateBadge(state) {
+  function huntStateBadge(state, detail = "") {
+    if (state === "allocated" && detail === "adopted") {
+      return isZh() ? "已接管" : "Adopted";
+    }
     if (isZh()) {
       return {
         trying: "申请中",
@@ -1163,11 +1170,58 @@
     }[state] || state;
   }
 
+  async function triggerManualHuntAdopt() {
+    if (st.huntAdoptBusy || !isActivelyHunting()) return;
+    if (st._huntAdoptTimer) {
+      clearTimeout(st._huntAdoptTimer);
+      st._huntAdoptTimer = null;
+    }
+    st.huntAdoptBusy = true;
+    st.huntAdoptMsg = isZh() ? "正在查询账号下已连接的网页端显卡…" : "Checking Colab account for connected GPU…";
+    st.huntAdoptTone = "";
+    renderHuntPanel();
+    try {
+      const res = await gateApi("/_gate/wake/adopt", { method: "POST", body: "{}" });
+      if (res && res.adopted) {
+        const g = res.accelerator || "GPU";
+        st.huntAdoptMsg = isZh() ? `已接管网页端 ${g} 实例，正在部署环境…` : `Adopted ${g} runtime, starting setup…`;
+        st.huntAdoptTone = "ok";
+      } else {
+        st.huntAdoptMsg = (isZh() && res?.message)
+          ? res.message
+          : (isZh() ? "暂未检测到网页端已连接的 GPU 显卡" : "No connected GPU found in Colab Web yet");
+        st.huntAdoptTone = "warn";
+        st._huntAdoptTimer = setTimeout(() => {
+          st.huntAdoptMsg = "";
+          st.huntAdoptTone = "";
+          renderHuntPanel();
+        }, 6000);
+      }
+    } catch (e) {
+      st.huntAdoptMsg = e?.message || (isZh() ? "检测网页端显卡失败" : "Failed to check Colab Web GPU");
+      st.huntAdoptTone = "err";
+      st._huntAdoptTimer = setTimeout(() => {
+        st.huntAdoptMsg = "";
+        st.huntAdoptTone = "";
+        renderHuntPanel();
+      }, 6000);
+    } finally {
+      st.huntAdoptBusy = false;
+      renderHuntPanel();
+    }
+  }
+
   let _serverClockOffset = 0;
 
-  function formatHuntLiveTitle(s, nowSec) {
+  function formatHuntLiveTitle(s, nowSec, isAdoptedBoot = false) {
     const hunt = s?.hunt || {};
     const roundNo = hunt.round || 1;
+    if (isAdoptedBoot) {
+      const g = s?.accelerator || hunt.current_gpu || "GPU";
+      return isZh()
+        ? `已接管网页端 ${g} 实例 · 正在部署环境`
+        : `Adopted ${g} from Colab Web · setting up`;
+    }
     if (!isActivelyHunting()) {
       return isZh() ? "抢卡已中止" : "Hunt stopped";
     }
@@ -1205,17 +1259,34 @@
     const s = currentStatus();
     const hunt = s?.hunt || {};
     const hist = Array.isArray(hunt.history) ? hunt.history : [];
-    const show = isActivelyHunting() || (s?.state === "failed" && hist.length > 0);
+    const topAdopted = hist[0]?.detail === "adopted";
+    const isAdoptedBoot = Boolean(
+      topAdopted &&
+      s?.accelerator &&
+      ["allocating", "installing", "downloading", "booting", "smoke_testing"].includes(s?.state)
+    );
+    const twoCol = isActivelyHunting() || (s?.state === "failed" && hist.length > 0);
+    const show = twoCol || isAdoptedBoot;
 
     panel.hidden = !show;
-    cardEl.classList.toggle("hunting-wide", show);
-    gridEl.classList.toggle("hunting-active", show);
-    if (!show) return;
+    cardEl.classList.toggle("hunting-wide", twoCol);
+    gridEl.classList.toggle("hunting-active", twoCol);
+    if (!show) {
+      if (st.huntAdoptMsg || st.huntAdoptTone) {
+        st.huntAdoptMsg = "";
+        st.huntAdoptTone = "";
+      }
+      return;
+    }
 
     const pid = s?.profile || currentSelectedProfileId();
-    const cands = (Array.isArray(hunt.candidates) && hunt.candidates.length)
+    const baseCands = (Array.isArray(hunt.candidates) && hunt.candidates.length)
       ? hunt.candidates
       : getEnabledAccelerators(pid);
+    const adoptedGpu = topAdopted ? (s?.accelerator || hist[0]?.gpu || "") : "";
+    const cands = (adoptedGpu && !baseCands.includes(adoptedGpu))
+      ? [...baseCands, adoptedGpu]
+      : baseCands;
     const curGpu = hunt.current_gpu || "";
     const curIdx = cands.indexOf(curGpu);
     if (serverNow) {
@@ -1226,17 +1297,25 @@
     const nowSec = (Date.now() / 1000) + _serverClockOffset;
     const waitSec = hunt.started_at ? Math.max(0, nowSec - hunt.started_at) : 0;
 
-    const statusTitle = formatHuntLiveTitle(s, nowSec);
+    const statusTitle = formatHuntLiveTitle(s, nowSec, isAdoptedBoot);
     const lastHist = hist[0] || null;
+    const showWebBar = Boolean((isActivelyHunting() || isAdoptedBoot) && s?.can_wake !== false);
     const huntSig = JSON.stringify({
       st: s?.state,
       hunting: isActivelyHunting(),
+      isAdoptedBoot,
+      adoptedGpu,
+      showWebBar,
       phase: hunt.phase,
       round: hunt.round,
+      attTot: Number(hunt.attempts_total) || 0,
       curGpu,
       cands,
       hLen: hist.length,
-      hTop: lastHist ? [lastHist.ts, lastHist.gpu, lastHist.state, lastHist.attempt] : null,
+      hTop: lastHist ? [lastHist.ts, lastHist.gpu, lastHist.state, lastHist.attempt, lastHist.detail || ""] : null,
+      adoptBusy: st.huntAdoptBusy,
+      adoptMsg: st.huntAdoptMsg,
+      adoptTone: st.huntAdoptTone,
       lang: isZh() ? "zh" : "en",
     });
     if (panel.dataset.structKey === huntSig && panel.children.length > 0) {
@@ -1252,7 +1331,10 @@
     const pillsHtml = cands.map((g, idx) => {
       let cls = "hunt-step-pill";
       let sub = "";
-      if (isActivelyHunting()) {
+      if (adoptedGpu && g === adoptedGpu) {
+        cls += " adopted";
+        sub = isZh() ? "已接管" : "Adopted";
+      } else if (isActivelyHunting()) {
         if (hunt.phase === "cooldown") {
           cls += " done";
           sub = isZh() ? "无空闲" : "Full";
@@ -1276,11 +1358,17 @@
       `;
     }).join("");
 
-    const totalTries = hist.filter((r) => r.gpu !== "LOOP").length;
+    const histTries = hist.filter((r) => r.gpu !== "LOOP").length;
+    const totalTries = Math.max(Number(hunt.attempts_total) || 0, histTries);
     const rowsHtml = hist.map((r) => {
       const isLoop = r.gpu === "LOOP";
+      const isAdoptedRow = r.detail === "adopted";
       const gpuTxt = isLoop ? (isZh() ? "循环" : "Loop") : r.gpu;
-      const attTxt = isLoop ? r.attempt : `(${r.attempt})`;
+      const attTxt = isLoop
+        ? r.attempt
+        : isAdoptedRow
+          ? (isZh() ? "(网页接管)" : "(Web)")
+          : `(${r.attempt})`;
       return `
         <div class="hunt-h-row">
           <div class="hunt-h-left">
@@ -1289,32 +1377,70 @@
             <span class="hunt-h-gpu">${esc(gpuTxt)}</span>
             <span>${esc(attTxt)}</span>
           </div>
-          <span class="hunt-h-st ${esc(r.state)}">${esc(huntStateBadge(r.state))}</span>
+          <span class="hunt-h-st ${esc(r.state)}">${esc(huntStateBadge(r.state, r.detail))}</span>
         </div>
       `;
     }).join("");
+
+    const defaultHint = isAdoptedBoot
+      ? (isZh() ? `已接管网页端 ${adoptedGpu} 实例，正在部署环境…` : `Adopted ${adoptedGpu} runtime, starting setup…`)
+      : (isZh()
+        ? "排队较慢时可在网页端连接显卡，系统会自动接管"
+        : "Slow queue? Connect a GPU in Colab Web and adopt it here");
+    const hintTxt = st.huntAdoptMsg || defaultHint;
+    const effTone = isAdoptedBoot ? "ok" : st.huntAdoptTone;
+    const adoptBtnDisabled = st.huntAdoptBusy || isAdoptedBoot;
+    const adoptBtnTxt = isAdoptedBoot
+      ? (isZh() ? "已接管" : "Adopted")
+      : (st.huntAdoptBusy ? (isZh() ? "检测中…" : "Checking…") : (isZh() ? "立即接管" : "Adopt Now"));
+    const webBarHtml = showWebBar ? `
+      <div class="hunt-web-bar">
+        <span class="hunt-web-hint ${esc(effTone)}" id="hunt-web-hint">${esc(hintTxt)}</span>
+        <div class="hunt-web-actions">
+          <a href="https://colab.research.google.com/notebooks/empty.ipynb" target="_blank" rel="noopener noreferrer" class="hunt-web-link" id="hunt-web-open-link">
+            <span>${isZh() ? "打开 Colab 网页" : "Open Colab Web"}</span>
+            <span>↗</span>
+          </a>
+          <button type="button" class="hunt-adopt-btn" id="hunt-adopt-btn" ${adoptBtnDisabled ? "disabled" : ""}>
+            ${adoptBtnTxt}
+          </button>
+        </div>
+      </div>
+    ` : "";
+
+    const dotHtml = isAdoptedBoot
+      ? '<span class="hunt-pulse adopted"></span>'
+      : (isActivelyHunting() ? '<span class="hunt-pulse"></span>' : "");
 
     panel.innerHTML = `
       <div class="hunt-status-card">
         <div class="hunt-status-top">
           <div class="hunt-status-title">
-            ${isActivelyHunting() ? '<span class="hunt-pulse"></span>' : ""}
+            ${dotHtml}
             <span id="hunt-status-title-txt">${esc(statusTitle)}</span>
           </div>
           <span class="hunt-wait-txt" id="hunt-wait-clock">${isZh() ? `已等 ${fmtWaitClock(waitSec)}` : `Waited ${fmtWaitClock(waitSec)}`}</span>
         </div>
         <div class="hunt-stepper">${pillsHtml}</div>
+        ${webBarHtml}
       </div>
       <div class="hunt-history-card">
         <div class="hunt-history-head">
           <b>${isZh() ? "抢卡记录" : "Hunt History"}</b>
-          <span>${isZh() ? `共 ${totalTries} 次尝试` : `${totalTries} attempts`}</span>
+          <span id="hunt-total-tries">${isZh() ? `共 ${totalTries} 次尝试` : `${totalTries} attempts`}</span>
         </div>
         <div class="hunt-history-list">
           ${rowsHtml || `<div class="ntf-empty">${isZh() ? "正在发起首次申请…" : "Starting first request…"}</div>`}
         </div>
       </div>
     `;
+    const adoptBtn = $("hunt-adopt-btn");
+    if (adoptBtn) {
+      adoptBtn.onclick = (e) => {
+        e.preventDefault();
+        triggerManualHuntAdopt();
+      };
+    }
     const newHistList = panel.querySelector(".hunt-history-list");
     if (newHistList && prevScroll > 0) newHistList.scrollTop = prevScroll;
   }

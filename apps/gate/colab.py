@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, AsyncIterator, Protocol
@@ -50,6 +52,9 @@ class ColabRunner(Protocol):
 
     async def touch_heartbeat(self, name: str) -> bool: ...
     async def inspect_runtime_logs(self, name: str, comfy_off: int = 0, wd_off: int = 0) -> dict[str, Any]: ...
+    async def adopt_unassigned(
+        self, name: str, candidates: list[str] | None = None, allow_any_gpu: bool = True
+    ) -> dict[str, Any] | None: ...
 
 
 class ColabCLI:
@@ -75,13 +80,17 @@ class ColabCLI:
         # the CLI is Python: without this its stdout is block-buffered on a pipe and `exec` output
         # (setup progress) would only arrive in 4-8 KB chunks or at the very end
         self.env["PYTHONUNBUFFERED"] = "1"
-        # Mitigate google-colab-cli #285 / #279: default 10s HTTP/WS timeout causes false failures on cold kernels.
-        # Also disable the CLI's hidden internal 4-attempt exponential backoff loop (COLAB_CLI_ASSIGN_RETRIES=3,
-        # 10s -> 20s -> 40s) so HTTP 503 capacity errors return in seconds instead of hanging to outer timeout.
+        # Mitigate google-colab-cli #285 / #279 / #282 / PR #386:
+        # 1) Default 10s HTTP/WS timeout causes false failures on cold kernels; raise to 60s.
+        # 2) Google's edge drops `POST /tun/m/assign` with HTTP 503/504 after ~30.3s even when the
+        #    backend finishes provisioning that exact `notebook_hash` at ~31-36s. Keep 1 bounded
+        #    same-hash retry (6s backoff -> `_get_assignment(same_nbh)` reconciliation + 1 retry POST,
+        #    fitting cleanly inside `colab_alloc_timeout_s = 95s`) instead of 0 (which threw away the
+        #    queue hash) or the upstream default 3 (`10s -> 20s -> 40s`, which exceeded outer timeouts).
         self.env.setdefault("REQUEST_TIMEOUT", "60")
         self.env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", self.env["REQUEST_TIMEOUT"])
-        self.env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
-        self.env.setdefault("COLAB_CLI_RETRY_BACKOFF", "0")
+        self.env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "1")
+        self.env.setdefault("COLAB_CLI_RETRY_BACKOFF", "6")
 
     async def _run(self, *args: str, stdin: str | None = None, timeout: float = 600) -> str:
         proc = await asyncio.create_subprocess_exec(
@@ -236,6 +245,184 @@ class ColabCLI:
         except Exception as e:
             log.warning("touch_heartbeat via colab exec failed: %s", e)
             return False
+
+    def _resolve_colab_python(self) -> str:
+        """Locate the Python interpreter backing `self.binary` (supports isolated uv/pipx tool venvs)."""
+        bin_path = shutil.which(self.binary) or self.binary
+        try:
+            p = Path(bin_path)
+            if p.is_file():
+                raw = p.read_bytes()[:1_048_576]
+                shebang_line = ""
+                if raw.startswith(b"#!"):
+                    shebang_line = raw.splitlines()[0][2:].strip().decode("utf-8", errors="ignore")
+                elif raw.startswith(b"MZ"):
+                    # Windows distlib / uv / pipx `.exe` console-script launcher embeds `#!<python.exe>`
+                    # immediately before the appended `PK\x03\x04` zip archive payload.
+                    pk_idx = raw.rfind(b"PK\x03\x04")
+                    search_buf = raw[:pk_idx] if pk_idx > 0 else raw
+                    sb_idx = search_buf.rfind(b"#!")
+                    if sb_idx >= 0:
+                        shebang_line = search_buf[sb_idx + 2:].splitlines()[0].strip().decode("utf-8", errors="ignore")
+                if shebang_line:
+                    parts = [x.strip('"') for x in shlex.split(shebang_line, posix=(os.name != "nt"))]
+                    if parts:
+                        exe_name = Path(parts[0]).name.lower()
+                        if exe_name in ("env", "env.exe"):
+                            for tok in parts[1:]:
+                                if tok.startswith("-") or "=" in tok:
+                                    continue
+                                found = shutil.which(tok)
+                                if found:
+                                    return found
+                                break
+                        elif Path(parts[0]).is_file():
+                            return parts[0]
+                resolved = p.resolve()
+                venv_dir = resolved.parent
+                if (venv_dir / "pyvenv.cfg").is_file() or (venv_dir.parent / "pyvenv.cfg").is_file():
+                    for cand_py in ("python.exe", "python3", "python"):
+                        sib = venv_dir / cand_py
+                        if sib.is_file():
+                            return str(sib)
+        except OSError:
+            pass
+        return sys.executable
+
+    async def adopt_unassigned(
+        self, name: str, candidates: list[str] | None = None, allow_any_gpu: bool = True
+    ) -> dict[str, Any] | None:
+        """Claim an active unassigned (`[?]`) Colab GPU runtime (e.g. connected in Colab Web UI or
+        orphaned by a late edge timeout) into `colab_cli`'s local `StateStore` under `name`.
+
+        Intentional graceful degradation: this is an opportunistic adoption probe alongside standard
+        `colab new` hunting; if `colab_cli` internals or transient network calls fail here, we log and
+        return `None` so primary allocation hunting is never blocked.
+        """
+        payload = json.dumps({
+            "name": name,
+            "candidates": [str(c).strip().upper() for c in (candidates or []) if str(c).strip()],
+            "allow_any_gpu": bool(allow_any_gpu),
+        })
+        script = (
+            "import json, sys\n"
+            "from colab_cli.common import state\n"
+            "from colab_cli.state import SessionState\n"
+            "cfg = json.loads(sys.argv[1])\n"
+            "target_name = str(cfg['name'])\n"
+            "cands = [str(c).strip().upper() for c in (cfg.get('candidates') or []) if str(c).strip()]\n"
+            "allow_any = bool(cfg.get('allow_any_gpu', True))\n"
+            "local_sessions = state.store.list()\n"
+            "assignments = state.client.list_assignments()\n"
+            "live_by_ep = {a.endpoint: a for a in assignments}\n"
+            "bound_other_eps = {\n"
+            "    s.endpoint for s_name, s in local_sessions.items()\n"
+            "    if s_name != target_name and s.endpoint in live_by_ep\n"
+            "}\n"
+            "gpu_pool = []\n"
+            "for a in assignments:\n"
+            "    if a.endpoint in bound_other_eps:\n"
+            "        continue\n"
+            "    info = getattr(a, 'runtime_proxy_info', None)\n"
+            "    if not (getattr(a, 'endpoint', '') and info and getattr(info, 'token', '') and getattr(info, 'url', '')):\n"
+            "        continue\n"
+            "    var_name = getattr(a.variant, 'name', None) or str(a.variant or '')\n"
+            "    acc_val = (getattr(a.accelerator, 'value', None) or str(a.accelerator or '')).strip().upper()\n"
+            "    if str(var_name).upper() != 'GPU' or acc_val in ('', 'NONE', 'CPU'):\n"
+            "        continue\n"
+            "    gpu_pool.append((acc_val, a))\n"
+            "chosen, chosen_acc = None, ''\n"
+            "cur_local = local_sessions.get(target_name)\n"
+            "if cur_local is not None:\n"
+            "    for acc_val, a in gpu_pool:\n"
+            "        if a.endpoint == cur_local.endpoint:\n"
+            "            chosen_acc, chosen = acc_val, a\n"
+            "            break\n"
+            "if chosen is None and cands:\n"
+            "    for want in cands:\n"
+            "        for acc_val, a in gpu_pool:\n"
+            "            if acc_val == want:\n"
+            "                chosen_acc, chosen = acc_val, a\n"
+            "                break\n"
+            "        if chosen is not None:\n"
+            "            break\n"
+            "if chosen is None and allow_any and gpu_pool:\n"
+            "    chosen_acc, chosen = gpu_pool[0]\n"
+            "if chosen is None:\n"
+            "    print('KIT_ADOPT_JSON ' + json.dumps({'adopted': False}))\n"
+            "    sys.exit(0)\n"
+            "shape_name = getattr(chosen.machine_shape, 'name', None) or str(chosen.machine_shape or 'STANDARD')\n"
+            "var_name = getattr(chosen.variant, 'name', None) or 'GPU'\n"
+            "info = chosen.runtime_proxy_info\n"
+            "sess = SessionState(\n"
+            "    name=target_name,\n"
+            "    token=info.token,\n"
+            "    url=info.url,\n"
+            "    endpoint=chosen.endpoint,\n"
+            "    token_expires_at=info.expires_at() if hasattr(info, 'expires_at') else None,\n"
+            "    variant=str(var_name).upper(),\n"
+            "    accelerator=chosen_acc,\n"
+            "    machine_shape=str(shape_name).upper(),\n"
+            ")\n"
+            "# Intentional trade-off: rely on StateStore's built-in filelock without extra cross-process\n"
+            "# lock coupling against `colab new`; Colab's per-account GPU cap already serializes dual GPU grants.\n"
+            "state.store.add(sess)\n"
+            "print('KIT_ADOPT_JSON ' + json.dumps({\n"
+            "    'adopted': True,\n"
+            "    'accelerator': chosen_acc,\n"
+            "    'high_mem': str(shape_name).upper() == 'HIGH_RAM',\n"
+            "    'endpoint': chosen.endpoint,\n"
+            "}))\n"
+        )
+        py_exe = self._resolve_colab_python()
+        proc = await asyncio.create_subprocess_exec(
+            py_exe, "-c", script, payload,
+            env=self.env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            log.debug("adopt_unassigned(%s) timed out or errored: %s", name, exc)
+            return None
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+        text = out.decode(errors="replace")
+        if proc.returncode:
+            log.debug("adopt_unassigned(%s) exited %s: %s", name, proc.returncode, text[-300:])
+            return None
+        for ln in reversed(text.splitlines()):
+            s = ln.strip()
+            if s.startswith("KIT_ADOPT_JSON "):
+                try:
+                    parsed = json.loads(s[len("KIT_ADOPT_JSON "):])
+                    if isinstance(parsed, dict) and parsed.get("adopted"):
+                        return parsed
+                except ValueError:
+                    pass
+                return None
+        return None
 
     async def inspect_runtime_logs(self, name: str, comfy_off: int = 0, wd_off: int = 0) -> dict[str, Any]:
         """Fallback kernel inspection used when ComfyUI HTTP (:8188 / tunnel) returns 502 or is unreachable."""

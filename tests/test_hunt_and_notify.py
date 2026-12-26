@@ -362,7 +362,7 @@ async def test_fast_503_skips_redundant_sessions_probe_and_progressive_cooldown(
         "COLAB_LOOP_COOLDOWN_S": "0.02",
     })
     assert s.colab_alloc_retries == 1
-    assert s.colab_alloc_timeout_s == 75
+    assert s.colab_alloc_timeout_s == 95
 
     colab = ProgressiveColab()
     app = build_app(s, colab, _make_profiles(), run_background=False)
@@ -374,13 +374,13 @@ async def test_fast_503_skips_redundant_sessions_probe_and_progressive_cooldown(
     assert colab.calls.count("sessions") == 1
     new_calls = [x for x in colab.calls if x.startswith("new:")]
     assert new_calls == [
-        "new:comfy:L4:to=75",
-        "new:comfy:G4:to=75",
-        "new:comfy:L4:to=75",
-        "new:comfy:G4:to=75",
-        "new:comfy:L4:to=75",
-        "new:comfy:G4:to=75",
-        "new:comfy:L4:to=75",
+        "new:comfy:L4:to=95",
+        "new:comfy:G4:to=95",
+        "new:comfy:L4:to=95",
+        "new:comfy:G4:to=95",
+        "new:comfy:L4:to=95",
+        "new:comfy:G4:to=95",
+        "new:comfy:L4:to=95",
     ]
     hist = sess.status()["hunt"]["history"]
     loop_entries = [h for h in hist if h["gpu"] == "LOOP"]
@@ -496,3 +496,119 @@ async def test_ssl_eof_rich_traceback_recovers_and_unallocated_stop_never_fails(
     await wait_for(lambda: len([c for c in colab_stop.calls if c.startswith("new:")]) == 1)
     await sess_stop.stop("user cancel")
     assert sess_stop.machine.state == State.SLEEPING
+
+
+async def test_browser_gpu_prewake_auto_adopt_midhunt_adopt_and_instant_endpoint(tmp_path):
+    """Cover all 3 browser GPU adoption paths + negative assertions:
+    1) Pre-wake: browser GPU already connected before Wake -> adopted immediately with 0 `colab new` calls;
+    2) Mid-hunt hands-free: browser connects a fallback T4 while hunting [A100, G4] -> adopted at round boundary and NEVER stopped;
+    3) On-demand `POST /_gate/wake/adopt`: returns adopted=False without interrupting hunt when empty,
+       409 when sleeping, and immediately interrupts a slow 30s `colab new` wait to boot when connected!
+    """
+    # 1) Pre-wake adoption
+    s_pre = Settings.from_env({"AUTH_DISABLED": "true", "STATE_DIR": str(tmp_path / "pre"), "DEFAULT_PROFILE": "tiny"})
+    colab_pre = FakeColab()
+    colab_pre.add_browser_gpu("A100", high_mem=True, endpoint="gpu-a100-web-pre")
+    app_pre = build_app(s_pre, colab_pre, _make_profiles(), run_background=False)
+    sess_pre = app_pre[SESSION]
+    await sess_pre.wake("tiny", accelerators=["L4", "A100"])
+    await wait_for(lambda: sess_pre.machine.state == State.READY)
+    assert not any(c.startswith("new:") for c in colab_pre.calls)
+    assert sess_pre.status()["accelerator"] == "A100"
+    assert sess_pre.status()["high_mem"] is True
+    assert sess_pre.status()["hunt"]["history"][0]["detail"] == "adopted"
+
+    # 2) Hands-free mid-hunt adoption (even when Colab Web UI downgraded user to T4 outside candidate list [A100, G4])
+    class MidHuntBrowserColab(FakeColab):
+        def __init__(self):
+            super().__init__()
+            self.n = 0
+
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            self.n += 1
+            if self.n == 2:
+                # While G4 failed in Round 1, user connected a T4 in Colab Web UI
+                self.add_browser_gpu("T4", high_mem=False, endpoint="gpu-t4-web-fallback")
+            raise ColabError("colab new failed (1): HTTP 503 Service Unavailable")
+
+    s_mid = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path / "mid"),
+        "DEFAULT_PROFILE": "tiny",
+        "COLAB_ALLOC_BACKOFF_S": "0",
+        "COLAB_LOOP_COOLDOWN_S": "0.02",
+    })
+    colab_mid = MidHuntBrowserColab()
+    app_mid = build_app(s_mid, colab_mid, _make_profiles(), run_background=False)
+    sess_mid = app_mid[SESSION]
+    await sess_mid.wake("tiny", accelerators=["A100", "G4"], loop_until_allocated=True)
+    await wait_for(lambda: sess_mid.machine.state == State.READY)
+    assert sess_mid.status()["accelerator"] == "T4"
+    assert "stop" not in colab_mid.calls
+    assert [c for c in colab_mid.calls if c.startswith("new:")] == ["new:comfy:A100", "new:comfy:G4"]
+
+    # 3) On-demand `POST /_gate/wake/adopt` while sleeping (409), empty mid-hunt (adopted=False, hunt continues),
+    # and instant mid-flight interrupt when browser GPU connects!
+    in_flight = asyncio.Event()
+
+    class SlowQueueColab(FakeColab):
+        async def new(self, name, accelerator, high_mem=False, timeout=180):
+            self.calls.append(f"new:{name}:{accelerator}")
+            in_flight.set()
+            await asyncio.sleep(30)
+
+    s_api = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path / "api"),
+        "DEFAULT_PROFILE": "minimax-h3-image",
+        "COLAB_ALLOC_BACKOFF_S": "0",
+    })
+    colab_api = SlowQueueColab()
+    app_api = build_app(s_api, colab_api, _make_profiles(), run_background=False)
+    c = TestClient(TestServer(app_api))
+    await c.start_server()
+    try:
+        # 409 while sleeping
+        r_sleep = await c.post("/_gate/wake/adopt", json={})
+        assert r_sleep.status == 409
+
+        # Start hunting with per-GPU profile override (L4 -> tiny)
+        rw = await c.post("/_gate/wake", json={
+            "profile": "minimax-h3-image",
+            "accelerators": ["H100", "A100"],
+            "gpu_profiles": {"L4": "tiny"},
+        })
+        assert rw.status == 202
+        await asyncio.wait_for(in_flight.wait(), timeout=2.0)
+
+        # User clicks "立即接管" before connecting GPU in Colab Web -> adopted=False, hunt stays active!
+        r_empty = await c.post("/_gate/wake/adopt", json={})
+        assert r_empty.status == 200
+        j_empty = await r_empty.json()
+        assert j_empty["ok"] is True and j_empty["adopted"] is False
+        assert app_api[SESSION].machine.state == State.ALLOCATING
+        assert app_api[SESSION].status()["hunt"]["active"] is True
+
+        # Now user connects an L4 in Colab Web UI and clicks "立即接管" -> interrupts 30s wait immediately!
+        colab_api.add_browser_gpu("L4", high_mem=False, endpoint="gpu-l4-web-now")
+        r_hit = await c.post("/_gate/wake/adopt", json={})
+        assert r_hit.status == 200
+        j_hit = await r_hit.json()
+        assert j_hit["adopted"] is True and j_hit["accelerator"] == "L4"
+
+        await wait_for(lambda: app_api[SESSION].machine.state == State.READY)
+        st_final = app_api[SESSION].status()
+        assert st_final["accelerator"] == "L4"
+        assert st_final["profile"] == "tiny"
+        top_hist = st_final["hunt"]["history"][0]
+        assert top_hist["gpu"] == "L4" and top_hist["state"] == "allocated" and top_hist["detail"] == "adopted"
+        assert app_api[SESSION]._adopted_vm_result is None
+        # The interrupted H100 row must be marked skipped rather than dangling as "trying"
+        assert any(h["gpu"] == "H100" and h["state"] == "skipped" for h in st_final["hunt"]["history"])
+
+        # Once READY, POST /_gate/wake/adopt must return 409 not_allocating (never hijack private gate)
+        r_ready = await c.post("/_gate/wake/adopt", json={})
+        assert r_ready.status == 409
+    finally:
+        await c.close()

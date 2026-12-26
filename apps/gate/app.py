@@ -692,6 +692,27 @@ async def wake_queue_route(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "profile": st.get("profile"), "hunt": st.get("hunt")})
 
 
+async def wake_adopt_route(request: web.Request) -> web.Response:
+    """POST /_gate/wake/adopt: immediately probe and adopt an unassigned browser-connected Colab GPU.
+
+    Intentional scope: like `/_gate/wake/queue`, this is an internal Web Studio wake-panel helper
+    and is deliberately omitted from the concise external Agent contract in `openapi.yaml`.
+    """
+    ident = _ident(request)
+    try:
+        authorize(ident, "wake", request.app[SETTINGS])
+    except AuthError as e:
+        return err(e.status, e.code, e.msg)
+    s: Session = request.app[SESSION]
+    try:
+        res = await s.adopt_now()
+    except RuntimeError:
+        return err(409, "not_allocating", "当前不在排队抢卡状态，无需手动接管")
+    if res.get("adopted") and not res.get("already_allocated"):
+        _bind_gpu_project_for_session(request, clear_if_open=False)
+    return web.json_response({"ok": True, **res, "hunt": s.status().get("hunt")})
+
+
 async def gpus_refresh_route(request: web.Request) -> web.Response:
     """POST /_gate/gpus/refresh: refresh live Colab eligibleGpus, CU balance, and consumptionRate."""
     s = request.app[SESSION]
@@ -3090,6 +3111,7 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/profiles", profiles_route)
     r.add_post("/_gate/wake", wake)
     r.add_post("/_gate/wake/queue", wake_queue_route)
+    r.add_post("/_gate/wake/adopt", wake_adopt_route)
     r.add_post("/_gate/gpus/refresh", gpus_refresh_route)
     r.add_post("/_gate/upgrade/start", upgrade_start_route)
     r.add_post("/_gate/upgrade/extend", upgrade_extend_route)
