@@ -42,9 +42,9 @@ def test_examples_parse(path):
 
 def test_three_example_profiles():
     assert sorted(p.parent.name for p in EXAMPLES) == [
-        "flux-klein", "hunyuan-video", "ltx-video", "minimax-h3-image",
-        "minimax-h3-video", "moss-image", "qwen-image", "sd-latest",
-        "wan-ltx-video", "wan22-14b",
+        "flux-klein", "hunyuan-video", "longcat-avatar", "ltx-video",
+        "minimax-h3-image", "minimax-h3-video", "moss-image", "qwen-image",
+        "sd-latest", "wan-ltx-video", "wan22-14b",
     ]
 
 
@@ -446,3 +446,46 @@ def test_profile_tags_and_workflow_short_title():
     d_bad_wshort["workflows"][0]["short_title"] = 42
     with pytest.raises(ProfileError, match=r"\.short_title must be a string"):
         parse_profile(d_bad_wshort, FIXTURES / "tiny")
+
+
+def test_longcat_avatar_profile_and_prepare_workflow(monkeypatch):
+    from colab import setup as colab_setup
+
+    p = load_profile(EXAMPLES_DIR / "longcat-avatar")
+    assert p.accelerator == "A100"
+    assert p.high_mem is True
+    assert p.fallback_accelerators == ("G4", "L4")
+    assert p.app_default == "longcat-avatar-16"
+    assert p.models["whisper-large-v3"].dest == "audio_encoders/whisper-large-v3.safetensors"
+    assert p.models["kim-vocal-2"].dest == "longcat/Kim_Vocal_2.onnx"
+
+    s = Settings.from_env({"AUTH_DISABLED": "true", "DEFAULT_VIEW": "app"})
+
+    for gpu, exp_block, exp_offload in (("A100", 0, "cuda"), ("L4", 4, "cpu")):
+        plan = build_plan(p, s, actual_accelerator=gpu)
+        monkeypatch.setattr(colab_setup, "PLAN", plan)
+        wf = plan["workflows"][0]
+        g = colab_setup.prepare_workflow(wf, wf["inline"].encode("utf-8"), "app")
+        nodes = {n["id"]: n for n in g["nodes"]}
+        assert nodes[1]["widgets_values"] == [
+            "comfyorg_v16_int8_convrot_single_file",
+            "comfy_kitchen_int8",
+            False,
+            "wan_2.1_vae.safetensors",
+            "none",
+            "comfyorg",
+            "auto",
+        ]
+        assert nodes[2]["widgets_values"][9] == exp_block
+        assert nodes[2]["widgets_values"][11] == exp_offload
+        assert nodes[5]["widgets_values"][1] is True
+        assert nodes[5]["widgets_values"][2] == "cpu"
+        assert nodes[42]["widgets_values"] == ["0:00", "0:30"]
+        assert g["extra"]["linearMode"] is True
+        assert g["extra"]["linearData"]["outputs"] == [4]
+
+    # Non-contiguous trailing widget_index gap must still fail loudly
+    bad_wf = copy.deepcopy(plan["workflows"][0])
+    bad_wf["overrides"] = [{"node": 1, "widget_index": 7, "value": "oops"}]
+    with pytest.raises(RuntimeError, match="override target"):
+        colab_setup.prepare_workflow(bad_wf, bad_wf["inline"].encode("utf-8"), "app")

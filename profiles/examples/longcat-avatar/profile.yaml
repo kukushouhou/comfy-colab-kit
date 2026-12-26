@@ -1,0 +1,192 @@
+# LongCat-Video-Avatar 1.6 profile for Colab A100-80G (primary), G4 96G & L4 24G fallback.
+# Community node & workflow from rookiestar28/ComfyUI-LongCat-Avatar (MIT, vendored unchanged);
+# weights from Comfy-Org/LongCat-Video-Avatar (MIT / Apache-2.0), meituan-longcat (MIT), and seanghay/uvr_models (MIT).
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: longcat-avatar
+family: LongCat-Avatar
+title: LongCat-Video-Avatar 1.6
+short_title: 1.6 加速版
+quant: INT8
+tags:
+- 数字人
+- 有声
+description: 音频驱动数字人/口播长视频 · 8步双LoRA蒸馏 · 参考图+配音精准口型同步
+accelerator: A100
+high_mem: true
+fallback_accelerators:
+- G4
+- L4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: f40a4fb
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '1.0'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.59.15
+custom_nodes:
+- id: longcat-avatar
+  url: https://github.com/rookiestar28/ComfyUI-LongCat-Avatar
+  ref: ecc2e34e0319b5831c1152af57b302930081feb8
+  license: MIT
+models:
+- id: dit-convrot-int8
+  dest: diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors
+  url: hf://Comfy-Org/LongCat-Video-Avatar/diffusion_models/longcat-avatar-1.6_int8_convrot.safetensors
+  license: MIT
+  sha256: 86cad096a9cac61959ffdd08050cb6d32d27baab36d2f778bbd85c9729172ca6
+  size_gb: 15.97
+  core: true
+- id: lora-dmd-bf16
+  dest: loras/longcat-avatar-1.6_dmd_lora_rank128_bf16.safetensors
+  url: hf://Comfy-Org/LongCat-Video-Avatar/loras/longcat-avatar-1.6_dmd_lora_rank128_bf16.safetensors
+  license: MIT
+  sha256: 6a9467a5502f30e942f13243825c387df1b1349f1821f1df52edf529fcbf1b47
+  size_gb: 1.26
+  core: true
+- id: lora-opsd-bf16
+  dest: loras/longcat-avatar-1.6_opsd_lora_rank128_bf16.safetensors
+  url: hf://Comfy-Org/LongCat-Video-Avatar/loras/longcat-avatar-1.6_opsd_lora_rank128_bf16.safetensors
+  license: MIT
+  sha256: ed69ba27cbe93d76075f0d730d4fc3a6c84577a05e4520cddbcde3301a66cc85
+  size_gb: 1.26
+  core: true
+- id: wan21-vae
+  dest: vae/wan_2.1_vae.safetensors
+  url: hf://Comfy-Org/LongCat-Video-Avatar/vae/wan_2.1_vae.safetensors
+  license: Apache-2.0
+  sha256: 2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b
+  size_gb: 0.25
+  core: true
+- id: whisper-large-v3
+  dest: audio_encoders/whisper-large-v3.safetensors
+  url: hf://meituan-longcat/LongCat-Video-Avatar-1.5/whisper-large-v3/model.safetensors
+  license: MIT
+  sha256: a8e94b85976e5864ba3e9525c7e6c83b2a1eca42d4b797a0c7c24d778e40fd95
+  size_gb: 3.09
+  core: true
+- id: kim-vocal-2
+  dest: longcat/Kim_Vocal_2.onnx
+  url: hf://seanghay/uvr_models/Kim_Vocal_2.onnx
+  license: MIT
+  sha256: ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b
+  size_gb: 0.07
+  core: true
+workflows:
+- id: longcat-avatar-16
+  title: 音频驱动数字人 1.6 (AI2V / AT2V)
+  short_title: 音频数字人 1.6
+  source: https://github.com/rookiestar28/ComfyUI-LongCat-Avatar
+  license: MIT
+  file: workflows/longcat_avatar_16.json
+  upstream_url: https://raw.githubusercontent.com/rookiestar28/ComfyUI-LongCat-Avatar/ecc2e34e0319b5831c1152af57b302930081feb8/example_workflows/longcat-avatar1.6.json
+  upstream_sha256: 8acf1b65e2137afadd5df72422108c6309dd14c1baf3c530c907861205530e3c
+  models:
+  - dit-convrot-int8
+  - lora-dmd-bf16
+  - lora-opsd-bf16
+  - wan21-vae
+  - whisper-large-v3
+  - kim-vocal-2
+  custom_nodes:
+  - longcat-avatar
+  overrides:
+  - node: 1
+    widget_index: 0
+    value: comfyorg_v16_int8_convrot_single_file
+  - node: 1
+    widget_index: 1
+    value: comfy_kitchen_int8
+  - node: 1
+    widget_index: 2
+    value: false
+  - node: 1
+    widget_index: 3
+    value: wan_2.1_vae.safetensors
+  - node: 1
+    widget_index: 5
+    value: comfyorg
+  - node: 1
+    widget_index: 6
+    value: auto
+  - node: 5
+    widget_index: 1
+    value: true
+  - node: 5
+    widget_index: 2
+    value: cpu
+  - node: 42
+    widget_index: 0
+    value: '0:00'
+  - node: 42
+    widget_index: 1
+    value: '0:30'
+  overrides_by_gpu:
+    L4:
+    - node: 2
+      widget_index: 1
+      value: 480p
+    - node: 2
+      widget_index: 9
+      value: 4
+    - node: 2
+      widget_index: 11
+      value: cpu
+    A100:
+    - node: 2
+      widget_index: 9
+      value: 0
+    - node: 2
+      widget_index: 11
+      value: cuda
+    G4:
+    - node: 2
+      widget_index: 9
+      value: 0
+    - node: 2
+      widget_index: 11
+      value: cuda
+  app:
+    inputs:
+    - - 7
+      - image
+      - 人物参考图 (Portrait Image)
+    - - 15
+      - audio
+      - 驱动音频 (Driving Audio)
+    - - 42
+      - start_time
+      - 音频裁剪起点 (Start Time)
+    - - 42
+      - end_time
+      - 音频裁剪终点 (End Time)
+    - - 5
+      - prompt
+      - 正向提示词 (Positive Prompt)
+    - - 5
+      - negative_prompt
+      - 负向提示词 (Negative Prompt)
+    - - 2
+      - stage_1
+      - 生成模式 (ai2v 图生 / at2v 文生)
+    - - 2
+      - resolution
+      - 视频分辨率 (Resolution)
+    - - 2
+      - seed
+      - 随机种子 (Seed)
+    - - 2
+      - block_num
+      - 显存流式预取块数 (0=全量驻留)
+    outputs:
+    - 4
+app_default: longcat-avatar-16

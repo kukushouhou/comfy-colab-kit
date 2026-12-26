@@ -1355,9 +1355,15 @@ def prepare_workflow(wf, data, default_view):
         n = nodes.get(o["node"])
         if not n:
             raise RuntimeError(f"{wf['id']}: override target {o} not found (upstream workflow changed?)")
-        if len(n.get("widgets_values") or []) > o["widget_index"]:
-            n["widgets_values"][o["widget_index"]] = o["value"]
+        wvals = n.get("widgets_values")
+        if isinstance(wvals, list) and len(wvals) > o["widget_index"]:
+            wvals[o["widget_index"]] = o["value"]
             _sync_subgraph_override(g, n, o["widget_index"], o["value"])
+        elif (isinstance(wvals, list) and len(wvals) == o["widget_index"]
+              and not re.fullmatch(r"[0-9a-f-]{36}", str(n.get("type") or ""))):
+            # Allow appending trailing optional widgets introduced in newer custom node versions
+            # without mutating the vendored upstream workflow JSON.
+            wvals.append(o["value"])
         elif not _apply_proxy_widget_override(g, n, o["widget_index"], o["value"]):
             raise RuntimeError(f"{wf['id']}: override target {o} not found (upstream workflow changed?)")
     remap_models(g, PLAN.get("model_aliases") or {})
@@ -2279,9 +2285,9 @@ def main():
     # custom nodes) overlaps the tail of the download instead of sitting on the critical path.
     # Safe because ComfyUI's filename cache is invalidated by folder mtime (folder_paths.py
     # cached_filename_list_), so the model list refreshes as soon as the files appear.
-    for d in ("checkpoints", "clip", "clip_vision", "configs", "controlnet", "diffusers",
+    for d in ("audio_encoders", "checkpoints", "clip", "clip_vision", "configs", "controlnet", "diffusers",
               "diffusion_models", "embeddings", "gligen", "hypernetworks", "latent_upscale_models",
-              "loras", "model_patches", "scene_models", "style_models", "text_encoders", "unet",
+              "longcat", "loras", "model_patches", "scene_models", "style_models", "text_encoders", "unet",
               "upscale_models", "vae", "vocoders"):
         os.makedirs(f"{COMFY}/models/{d}", exist_ok=True)
     ts("comfy_starting")

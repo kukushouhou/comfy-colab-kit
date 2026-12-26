@@ -154,6 +154,7 @@ class Settings:
         "profiles/examples/qwen-image",
         "profiles/examples/minimax-h3-image",
         "profiles/examples/minimax-h3-video",
+        "profiles/examples/longcat-avatar",
     )
     default_profile: str = "moss-image"
     default_view: str = "app"
