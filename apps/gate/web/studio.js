@@ -424,7 +424,8 @@
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     const vh = window.innerHeight || document.documentElement.clientHeight || 800;
     const rect = liveAnchor.getBoundingClientRect();
-    const menuW = Math.min(268, vw - 20);
+    const maxW = st.cascadeCtx?.mobileDrill ? 436 : 268;
+    const menuW = Math.min(maxW, vw - 20);
     l1.style.width = `${Math.round(menuW)}px`;
     const left = Math.max(10, Math.min(rect.left, vw - menuW - 10));
     l1.style.left = `${Math.round(left)}px`;
@@ -503,20 +504,248 @@
     closeCascadeMenu();
   }
 
-  function buildCascadeTierButtonHtml(p, isSelected) {
-    const wfCount = Array.isArray(p.workflows) ? p.workflows.filter((w) => !w.optional).length : 0;
+  const MODALITY_ORDER = ["img", "vid", "aud", "3d"];
+
+  function deriveWorkflowModalities(prof, wf) {
+    const wfText = `${wf?.id || ""} ${wf?.short_title || ""} ${wf?.title || ""}`;
+    const found = new Set();
+    if (/有声|声道|立体声|音频|配音|\baudio\b|\bstereo\b|\bsound\b|\bvoice\b|\btts\b/i.test(wfText)) {
+      found.add("aud");
+    }
+    if (/(?:^|[\s\-_（(·/])3d(?:$|[\s\-_）)·/])|网格|\bmesh\b|triposr|hunyuan3d/i.test(wfText)) {
+      found.add("3d");
+    }
+    if (/视频|续接|续写|video|t2v|i2v|ti2v|r2v|ref2v|fl2v|v2v|ltxv|wan2/i.test(wfText)) {
+      found.add("vid");
+    }
+    const wfImgText = wfText.replace(/首帧图生视频|图生视频|首帧图|参考图生视频/g, "");
+    if (/文生图|图生图|生图|改图|图像|图片|重绘|海报|排版|上色|放大|修复|t2i|i2i|img2img|inpaint|upscale|(?<!video[-_ ])edit|\bimage\b/i.test(wfImgText)) {
+      found.add("img");
+    }
+    if (!found.size && prof) {
+      const pText = `${prof.id || ""} ${prof.family || ""} ${prof.title || ""} ${prof.description || ""}`;
+      if (/有声|声道|立体声|\baudio\b/i.test(pText)) found.add("aud");
+      if (/(?:^|[\s\-_（(·/])3d(?:$|[\s\-_）)·/])|\bmesh\b/i.test(pText)) found.add("3d");
+      if (/视频|video|ltx|wan\b/i.test(pText)) found.add("vid");
+      const pImgText = pText.replace(/图生视频|文生\/图生/g, "");
+      if (/文生图|图生图|生图|改图|图像|图片|image|flux|sd\b|moss/i.test(pImgText)) found.add("img");
+    }
+    if (!found.size) found.add("img");
+    return MODALITY_ORDER.filter((m) => found.has(m));
+  }
+
+  function deriveProfileModalities(prof) {
+    const found = new Set();
+    const wfs = Array.isArray(prof?.workflows) ? prof.workflows : [];
+    if (wfs.length) {
+      for (const wf of wfs) {
+        for (const m of deriveWorkflowModalities(prof, wf)) found.add(m);
+      }
+    } else {
+      for (const m of deriveWorkflowModalities(prof, null)) found.add(m);
+    }
+    return MODALITY_ORDER.filter((m) => found.has(m));
+  }
+
+  function deriveFamilyModalities(famGroup) {
+    const found = new Set();
+    for (const p of (famGroup?.items || [])) {
+      for (const m of deriveProfileModalities(p)) found.add(m);
+    }
+    return MODALITY_ORDER.filter((m) => found.has(m));
+  }
+
+  function deriveFamilyStyleTags(famGroup) {
+    const out = [];
+    for (const p of (famGroup?.items || [])) {
+      for (const tag of (Array.isArray(p?.tags) ? p.tags : [])) {
+        const s = String(tag || "").trim();
+        if (s && !out.includes(s)) out.push(s);
+      }
+    }
+    return out;
+  }
+
+  function modalityLabel(mod) {
+    if (isZh()) {
+      if (mod === "vid") return "视频";
+      if (mod === "aud") return "有声";
+      if (mod === "3d") return "3D";
+      return "图片";
+    }
+    if (mod === "vid") return "Video";
+    if (mod === "aud") return "Audio";
+    if (mod === "3d") return "3D";
+    return "Image";
+  }
+
+  function renderModalityTagsHtml(mods) {
+    return (mods || []).map((m) => `<span class="kit-mod-tag kit-mod-${esc(m)}">${esc(modalityLabel(m))}</span>`).join("");
+  }
+
+  function renderStyleTagsHtml(tags) {
+    return (Array.isArray(tags) ? tags : [])
+      .map((s) => String(s || "").trim())
+      .filter(Boolean)
+      .map((s) => `<span class="kit-style-tag">${esc(s)}</span>`)
+      .join("");
+  }
+
+  function extractProfileWorkflowChips(prof) {
+    const wfs = Array.isArray(prof?.workflows) ? prof.workflows : [];
+    const baseCounts = new Map();
+    const rawItems = wfs.map((wf) => {
+      const full = String(wf?.title || wf?.id || "").trim();
+      const explicit = String(wf?.short_title || "").trim();
+      const base = explicit || full.split(/[（(]/, 1)[0].trim() || String(wf?.id || "");
+      baseCounts.set(base, (baseCounts.get(base) || 0) + 1);
+      return { wf, full, explicit, base };
+    });
+    const chips = [];
+    const seen = new Set();
+    for (const item of rawItems) {
+      let label = item.base;
+      if (!item.explicit && (baseCounts.get(item.base) || 0) > 1) {
+        const m = item.full.match(/[（(]([^）)]+)[）)]/);
+        if (m && m[1]) {
+          const hint = m[1].split(/[·/]/, 1)[0].trim().split(/\s+/).slice(0, 2).join(" ");
+          if (hint && hint.length <= 16 && !label.includes(hint)) {
+            label = `${label} · ${hint}`;
+          }
+        }
+      }
+      const opt = Boolean(item.wf?.optional);
+      const dedupKey = `${label}|${opt ? "1" : "0"}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      chips.push({
+        label,
+        full: item.full,
+        opt,
+        mods: deriveWorkflowModalities(prof, item.wf),
+      });
+    }
+    return chips;
+  }
+
+  function allTiersShareWorkflows(famGroup) {
+    const items = famGroup?.items || [];
+    if (items.length <= 1) return false;
+    const sigOf = (p) => JSON.stringify(
+      extractProfileWorkflowChips(p).map((c) => [c.label, c.opt, c.mods])
+    );
+    const first = sigOf(items[0]);
+    return items.every((p) => sigOf(p) === first);
+  }
+
+  function allTiersShareTags(famGroup) {
+    const items = famGroup?.items || [];
+    if (items.length <= 1) return true;
+    const sigOf = (p) => JSON.stringify(
+      (Array.isArray(p?.tags) ? p.tags : []).map((s) => String(s || "").trim()).filter(Boolean)
+    );
+    const first = sigOf(items[0]);
+    return items.every((p) => sigOf(p) === first);
+  }
+
+  function renderWorkflowChipsHtml(chips) {
+    if (!Array.isArray(chips) || !chips.length) return "";
+    const primaryOf = (c) => {
+      if (c.mods.includes("vid")) return "vid";
+      if (c.mods.includes("3d")) return "3d";
+      if (c.mods.includes("img")) return "img";
+      if (c.mods.includes("aud")) return "aud";
+      return "img";
+    };
+    const renderFlat = (list) => {
+      const req = list.filter((c) => !c.opt);
+      const opt = list.filter((c) => c.opt);
+      const optPrefix = isZh() ? "可选·" : "Opt·";
+      const optTipPrefix = isZh() ? "按需下载：" : "On-demand: ";
+      return `
+        <div class="kit-wf-chips">
+          ${req.map((c) => `<span class="kit-wf-chip" title="${esc(c.full)}">${esc(c.label)}</span>`).join("")}
+          ${opt.map((c) => `<span class="kit-wf-chip kit-wf-chip-opt" title="${esc(optTipPrefix + c.full)}">${esc(optPrefix + c.label)}</span>`).join("")}
+        </div>
+      `;
+    };
+    const groups = [...new Set(chips.map(primaryOf))];
+    if (groups.length <= 1) return renderFlat(chips);
+    const order = ["img", "vid", "aud", "3d"].filter((g) => groups.includes(g));
+    return `
+      <div class="kit-wf-groups">
+        ${order.map((g) => `
+          <div class="kit-wf-group">
+            <span class="kit-mod-tag kit-mod-${esc(g)}">${esc(modalityLabel(g))}</span>
+            ${renderFlat(chips.filter((c) => primaryOf(c) === g))}
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  function formatProfileBadgesHtml(p) {
+    if (!p) return "";
+    const modHtml = renderModalityTagsHtml(deriveProfileModalities(p));
+    const styleHtml = renderStyleTagsHtml(p.tags);
     const quantHtml = p.quant ? `<span class="kit-quant-badge">${esc(p.quant)}</span>` : "";
+    return `${modHtml}${styleHtml}${quantHtml}`;
+  }
+
+  function formatProfileSummaryLine(p) {
+    if (!p) return "";
+    const chips = extractProfileWorkflowChips(p);
+    const reqLabels = chips.filter((c) => !c.opt).map((c) => c.label);
+    const optCount = chips.filter((c) => c.opt).length;
+    const sizePart = p.size_gb_default != null ? `~${p.size_gb_default} GB` : "";
+    if (reqLabels.length) {
+      const shown = reqLabels.slice(0, 4).join(" / ");
+      const more = reqLabels.length > 4
+        ? (isZh() ? ` 等 ${reqLabels.length} 项` : ` +${reqLabels.length - 4}`)
+        : (optCount > 0 ? (isZh() ? ` (+${optCount} 可选)` : ` (+${optCount} opt)`) : "");
+      return [shown + more, sizePart].filter(Boolean).join(" · ");
+    }
+    return [p.description || "", sizePart].filter(Boolean).join(" · ");
+  }
+
+  function buildCascadeTierButtonHtml(p, isSelected, opts = {}) {
+    const showWorkflows = opts.showWorkflows !== false;
+    const showTierMods = Boolean(opts.showTierMods);
+    const showTierTags = Boolean(opts.showTierTags);
+    const quantHtml = p.quant ? `<span class="kit-quant-badge">${esc(p.quant)}</span>` : "";
+    const modHtml = showTierMods ? renderModalityTagsHtml(deriveProfileModalities(p)) : "";
+    const styleHtml = showTierTags ? renderStyleTagsHtml(p.tags) : "";
     const tierLabel = p.short_title || p.title || p.id;
-    const metaTxt = `${isZh() ? `${wfCount} 个工作流` : `${wfCount} workflows`} · ~${esc(p.size_gb_default)} GB`;
+    const wfHtml = showWorkflows ? renderWorkflowChipsHtml(extractProfileWorkflowChips(p)) : "";
+    const sizeTxt = p.size_gb_default != null ? `~${p.size_gb_default} GB` : "";
     return `
       <button type="button" class="kit-cas-tier ${isSelected ? "active" : ""}" data-cas-pid="${esc(p.id)}">
         <div class="kit-cas-tier-top">
-          <span class="kit-cas-tier-title"><span>${esc(tierLabel)}</span>${quantHtml}</span>
-          ${isSelected ? `<span style="color:var(--y);font-weight:700;font-size:12px">✓</span>` : ""}
+          <span class="kit-cas-tier-title"><span>${esc(tierLabel)}</span>${quantHtml}${modHtml}${styleHtml}</span>
+          <span class="kit-cas-tier-right">
+            ${sizeTxt ? `<span class="kit-cas-tier-size">${esc(sizeTxt)}</span>` : ""}
+            ${isSelected ? `<span style="color:var(--y);font-weight:700;font-size:12px">✓</span>` : ""}
+          </span>
         </div>
         ${p.description ? `<div class="kit-cas-tier-desc">${esc(p.description)}</div>` : ""}
-        <div class="kit-cas-tier-meta">${esc(metaTxt)}</div>
+        ${wfHtml}
       </button>
+    `;
+  }
+
+  function buildCascadeSharedStripHtml(famGroup) {
+    if (!allTiersShareWorkflows(famGroup)) return "";
+    const chips = extractProfileWorkflowChips(famGroup.items[0]);
+    if (!chips.length) return "";
+    const hasOpt = chips.some((c) => c.opt);
+    const stripTitle = isZh()
+      ? (hasOpt ? "包含工作流（实线默认 · 虚线按需）" : "包含工作流")
+      : (hasOpt ? "Workflows (solid: default · dashed: on-demand)" : "Workflows");
+    return `
+      <div class="kit-cas-wf-strip">
+        <div class="kit-cas-wf-strip-lbl">${esc(stripTitle)}</div>
+        ${renderWorkflowChipsHtml(chips)}
+      </div>
     `;
   }
 
@@ -524,12 +753,24 @@
     const ctx = st.cascadeCtx;
     const l2 = $("kit-cascade-l2");
     if (!ctx || !l2 || !famGroup) return;
+    const shared = allTiersShareWorkflows(famGroup);
+    const famModsHtml = renderModalityTagsHtml(deriveFamilyModalities(famGroup));
+    const famStyleHtml = renderStyleTagsHtml(deriveFamilyStyleTags(famGroup));
     l2.innerHTML = `
       <div class="kit-cas-head">
-        <span>${esc(famGroup.name)}</span>
-        <span>${isZh() ? `${famGroup.items.length} 个版本` : `${famGroup.items.length} tier(s)`}</span>
+        <span class="kit-cas-head-left">
+          <span>${esc(famGroup.name)}</span>
+          ${famModsHtml}
+          ${famStyleHtml}
+        </span>
+        <span class="kit-cas-head-cnt">${isZh() ? `${famGroup.items.length} 个版本` : `${famGroup.items.length} tier(s)`}</span>
       </div>
-      ${famGroup.items.map((p) => buildCascadeTierButtonHtml(p, p.id === ctx.currentPid)).join("")}
+      ${shared ? buildCascadeSharedStripHtml(famGroup) : ""}
+      ${famGroup.items.map((p) => buildCascadeTierButtonHtml(p, p.id === ctx.currentPid, {
+        showWorkflows: !shared,
+        showTierMods: !shared && famGroup.items.length > 1,
+        showTierTags: !allTiersShareTags(famGroup),
+      })).join("")}
     `;
     l2.scrollTop = 0;
     l2.hidden = false;
@@ -559,13 +800,23 @@
     // Mobile drill-down into Level 2
     if (isNarrow && ctx.mobileDrill) {
       const famGroup = groups.find((g) => g.name === ctx.activeFamily) || curGroup;
+      const shared = allTiersShareWorkflows(famGroup);
       l2.hidden = true;
       l1.innerHTML = `
         <div class="kit-cas-head">
           <button type="button" class="kit-cas-back" id="kit-cas-back-btn">← ${isZh() ? "返回模型列表" : "Back"}</button>
-          <span>${esc(famGroup.name)}</span>
+          <span class="kit-cas-head-left">
+            <span>${esc(famGroup.name)}</span>
+            ${renderModalityTagsHtml(deriveFamilyModalities(famGroup))}
+            ${renderStyleTagsHtml(deriveFamilyStyleTags(famGroup))}
+          </span>
         </div>
-        ${famGroup.items.map((p) => buildCascadeTierButtonHtml(p, p.id === ctx.currentPid)).join("")}
+        ${shared ? buildCascadeSharedStripHtml(famGroup) : ""}
+        ${famGroup.items.map((p) => buildCascadeTierButtonHtml(p, p.id === ctx.currentPid, {
+          showWorkflows: !shared,
+          showTierMods: !shared && famGroup.items.length > 1,
+          showTierTags: !allTiersShareTags(famGroup),
+        })).join("")}
       `;
       l1.hidden = false;
       positionCascadeL1(ctx.anchorEl);
@@ -613,13 +864,18 @@
         const badgeHtml = g.items.length > 1
           ? `<span class="kit-cas-fam-cnt">${isZh() ? `${g.items.length} 档` : `${g.items.length}`}</span>`
           : (g.items[0].quant ? `<span class="kit-quant-badge">${esc(g.items[0].quant)}</span>` : "");
+        const modHtml = renderModalityTagsHtml(deriveFamilyModalities(g));
+        const styleHtml = renderStyleTagsHtml(deriveFamilyStyleTags(g));
         return `
-          <button type="button" class="kit-cas-item ${hasSelected ? "active" : ""} ${isHovered ? "hovered" : ""}" data-cas-fam-idx="${idx}">
-            <span class="kit-cas-fam-left">
+          <button type="button" class="kit-cas-item kit-cas-fam-row ${hasSelected ? "active" : ""} ${isHovered ? "hovered" : ""}" data-cas-fam-idx="${idx}">
+            <span class="kit-cas-fam-top">
               <span class="kit-cas-fam-name">${esc(g.name)}</span>
-              ${badgeHtml}
+              <span class="kit-cas-fam-right">
+                ${badgeHtml}
+                <span class="kit-cas-fam-cnt">›</span>
+              </span>
             </span>
-            <span class="kit-cas-fam-cnt">›</span>
+            <span class="kit-cas-fam-tags">${modHtml}${styleHtml}</span>
           </button>
         `;
       }).join("")}
@@ -6793,6 +7049,8 @@
   window.kitStudio = {
     getEnabledAccelerators,
     getGpuProfilesForWake,
+    formatProfileBadgesHtml,
+    formatProfileSummaryLine,
     openMainProfileCascade(anchorEl) {
       openCascadeMenu({
         kind: "main",
@@ -6969,6 +7227,10 @@
     openSessionPopoverLogs,
     setMode,
   };
+
+  if (typeof window.renderCustomSelect === "function") {
+    window.renderCustomSelect();
+  }
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", initStudio);

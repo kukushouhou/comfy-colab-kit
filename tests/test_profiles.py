@@ -395,3 +395,46 @@ def test_variants_expand_into_first_class_profiles_and_plans():
     d_bad_map["variants"] = [{"id": "tiny-alt", "title": "Alt", "models_map": {"nope": "sd"}}]
     with pytest.raises(ProfileError, match="unknown base model"):
         parse_profile(d_bad_map, FIXTURES / "tiny")
+
+
+def test_profile_tags_and_workflow_short_title():
+    # Built-in realistic video profile exposes tags and variants inherit them
+    vid = load_profile(EXAMPLES_DIR / "minimax-h3-video")
+    assert vid.tags == ("偏写实",)
+    assert vid.summary()["tags"] == ["偏写实"]
+    assert all(v.tags == ("偏写实",) for v in vid.variants)
+
+    # Custom profile tags inheritance, explicit override, empty override, and workflow short_title
+    d = copy.deepcopy(raw("tiny"))
+    d["tags"] = [" 偏写实 ", "偏写实", "卡通/二次元"]
+    d["workflows"][0]["short_title"] = "示例改图"
+    d["variants"] = [
+        {"id": "tiny-inherit", "title": "Tiny Inherit"},
+        {"id": "tiny-override", "title": "Tiny Override", "tags": ["卡通/二次元"]},
+        {"id": "tiny-clear", "title": "Tiny Clear", "tags": []},
+    ]
+    jsonschema.validate(d, SCHEMA)
+    p = parse_profile(d, FIXTURES / "tiny")
+    assert p.tags == ("偏写实", "卡通/二次元")
+    assert p.summary()["tags"] == ["偏写实", "卡通/二次元"]
+    assert p.summary()["workflows"][0]["short_title"] == "示例改图"
+    vmap = {v.id: v for v in p.variants}
+    assert vmap["tiny-inherit"].tags == ("偏写实", "卡通/二次元")
+    assert vmap["tiny-override"].tags == ("卡通/二次元",)
+    assert vmap["tiny-clear"].tags == ()
+
+    # Invalid tags and short_title types are rejected
+    d_bad_tags = copy.deepcopy(raw("tiny"))
+    d_bad_tags["tags"] = "偏写实"
+    with pytest.raises(ProfileError, match=r"\.tags must be a list of strings"):
+        parse_profile(d_bad_tags, FIXTURES / "tiny")
+
+    d_bad_vtags = copy.deepcopy(raw("tiny"))
+    d_bad_vtags["variants"] = [{"id": "tiny-bad", "title": "Bad", "tags": [123]}]
+    with pytest.raises(ProfileError, match=r"\.tags must be a list of strings"):
+        parse_profile(d_bad_vtags, FIXTURES / "tiny")
+
+    d_bad_wshort = copy.deepcopy(raw("tiny"))
+    d_bad_wshort["workflows"][0]["short_title"] = 42
+    with pytest.raises(ProfileError, match=r"\.short_title must be a string"):
+        parse_profile(d_bad_wshort, FIXTURES / "tiny")

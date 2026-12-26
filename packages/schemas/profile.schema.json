@@ -127,6 +127,13 @@
       "type": "string",
       "description": "Detailed summary of capabilities, workflows, and hardware suitability."
     },
+    "tags": {
+      "type": "array",
+      "description": "Optional specialization or style tags shown alongside modality badges (e.g. 偏写实, 卡通/二次元).",
+      "items": {
+        "type": "string"
+      }
+    },
     "accelerator": {
       "$ref": "#/$defs/acceleratorTier"
     },
@@ -477,6 +484,12 @@
           },
           "description": {
             "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "accelerator": {
             "$ref": "#/$defs/acceleratorTier"

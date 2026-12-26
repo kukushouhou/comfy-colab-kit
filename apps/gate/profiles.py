@@ -76,6 +76,7 @@ class Workflow:
     loras: tuple[str, ...] = ()  # extra LoRA URLs (hf://…) downloaded into models/loras/
     prefetch: bool = False  # download this workflow's models in the background on every wake (else on demand)
     overrides_by_gpu: dict[str, tuple[dict, ...]] = field(default_factory=dict)
+    short_title: str = ""
 
     def effective_overrides(self, accelerator: str | None = None) -> list[dict]:
         """Return widget overrides merged with GPU-specific overrides (matched by (node, widget_index))."""
@@ -130,6 +131,7 @@ class Profile:
     short_title: str = ""
     quant: str = ""
     description: str = ""
+    tags: tuple[str, ...] = ()
     variants: tuple["Profile", ...] = ()
 
     def effective_model_aliases(self, accelerator: str | None = None) -> dict[str, str]:
@@ -191,6 +193,7 @@ class Profile:
             "short_title": self.short_title,
             "quant": self.quant,
             "description": self.description,
+            "tags": list(self.tags),
             "accelerator": self.accelerator,
             "fallback_accelerators": list(self.fallback_accelerators),
             "high_mem": self.high_mem,
@@ -198,8 +201,8 @@ class Profile:
             "app_default": self.app_default,
             "size_gb_default": self.wake_size_gb(),
             "size_gb_all_installed": self.total_size_gb(),
-            "workflows": [{"id": w.id, "title": w.title, "optional": w.optional, "license": w.license,
-                           "prefetch": w.prefetch, "size_gb": self.total_size_gb([w.id]),
+            "workflows": [{"id": w.id, "title": w.title, "short_title": w.short_title, "optional": w.optional,
+                           "license": w.license, "prefetch": w.prefetch, "size_gb": self.total_size_gb([w.id]),
                            "app_inputs": [list(x) for x in w.app_inputs],
                            "app_outputs": list(w.app_outputs)}
                           for w in self.workflows.values()],
@@ -322,12 +325,15 @@ def parse_profile(data: dict, path: Path) -> Profile:
             if gpu not in VALID_ACCELERATORS:
                 raise ProfileError(f"{ctx}.overrides_by_gpu: unknown accelerator {gpu!r}; allowed: {list(VALID_ACCELERATORS)}")
             gpu_overrides[str(gpu)] = _parse_overrides(olist, f"{ctx}.overrides_by_gpu.{gpu}")
+        raw_wshort = w.get("short_title", "")
+        if not isinstance(raw_wshort, str):
+            raise ProfileError(f"{ctx}.short_title must be a string")
         # outputs may be empty: some official templates keep SaveImage inside a subgraph,
         # in which case App mode shows the subgraph's own outputs.
         workflows[wid] = Workflow(wid, str(w.get("title", wid)), url, str(lic), fmt, wm, wn, inputs, outputs,
                                   overrides, bool(w.get("optional", False)),
                                   file, str(w.get("source", "")), loras, bool(w.get("prefetch", False)),
-                                  overrides_by_gpu=gpu_overrides)
+                                  overrides_by_gpu=gpu_overrides, short_title=raw_wshort.strip())
     # a scaffold profile may have no workflows yet; then app_default is optional
     app_default = data.get("app_default") or (None if not workflows else _req(data, "app_default", pid))
     if workflows and app_default not in workflows:
@@ -406,6 +412,10 @@ def parse_profile(data: dict, path: Path) -> Profile:
     raw_desc = data.get("description", "")
     if not isinstance(raw_desc, str):
         raise ProfileError(f"{pid}.description must be a string")
+    raw_tags = data.get("tags") or []
+    if not isinstance(raw_tags, list) or not all(isinstance(x, str) for x in raw_tags):
+        raise ProfileError(f"{pid}.tags must be a list of strings")
+    cleaned_tags = tuple(dict.fromkeys(x.strip() for x in raw_tags if x.strip()))
     base_profile = Profile(
         model_aliases={str(k): str(v) for k, v in aliases.items()},
         fallback_accelerators=tuple(raw_fallbacks),
@@ -415,6 +425,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
         short_title=raw_short_title.strip(),
         quant=raw_quant.strip(),
         description=raw_desc.strip(),
+        tags=cleaned_tags,
         id=pid, title=raw_title, path=path,
         accelerator=accel,
         comfyui_commit=str(_req(comfy, "commit", f"{pid}.comfyui")),
@@ -455,6 +466,13 @@ def parse_profile(data: dict, path: Path) -> Profile:
         vfamily = vfamily_raw.strip()
         vquant = vquant_raw.strip()
         vdesc = vdesc_raw.strip()
+        if "tags" in vraw:
+            vtags_raw = vraw.get("tags") or []
+            if not isinstance(vtags_raw, list) or not all(isinstance(x, str) for x in vtags_raw):
+                raise ProfileError(f"{vctx}.tags must be a list of strings")
+            vtags = tuple(dict.fromkeys(x.strip() for x in vtags_raw if x.strip()))
+        else:
+            vtags = base_profile.tags
         vaccel = str(vraw.get("accelerator", base_profile.accelerator))
         if vaccel not in VALID_ACCELERATORS:
             raise ProfileError(f"{vctx}.accelerator must be one of {list(VALID_ACCELERATORS)}, got {vaccel!r}")
@@ -549,6 +567,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
             short_title=vshort_raw.strip(),
             quant=vquant,
             description=vdesc,
+            tags=vtags,
             accelerator=vaccel,
             fallback_accelerators=vfb,
             high_mem=vhigh,
