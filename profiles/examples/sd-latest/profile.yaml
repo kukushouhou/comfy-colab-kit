@@ -91,7 +91,7 @@ workflows:
       - "提示词"
     - - 40
       - text
-      - "反向提示词"
+      - "不想出现的内容"
     - - 53
       - width
       - "图像宽度"
@@ -120,6 +120,7 @@ workflows:
     inputs:
     - - 2
       - text
+      - "提示词"
     outputs:
     - 11
   note: 'comparison graph: also loads sd3.5_large_turbo (not downloaded); run the TurboX branch'
@@ -140,6 +141,7 @@ workflows:
     inputs:
     - - 3
       - text
+      - "提示词"
     outputs:
     - 7
 - id: sd35m-8step
@@ -159,6 +161,7 @@ workflows:
     inputs:
     - - 3
       - text
+      - "提示词"
     outputs:
     - 11
 app_default: sd35-large

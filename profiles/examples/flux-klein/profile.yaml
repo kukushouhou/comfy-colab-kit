@@ -83,10 +83,10 @@ workflows:
       - 提示词
     - - 75
       - value
-      - 图像宽度 (Width)
+      - 图像宽度
     - - 75
       - value_1
-      - 图像高度 (Height)
+      - 图像高度
     outputs:
     - 9
 - id: flux2-klein-edit-distilled
@@ -104,13 +104,13 @@ workflows:
     inputs:
     - - 76
       - image
-      - 参考底图 (Input Image)
+      - 参考图
     - - 75
       - text
       - 提示词
     - - 75
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 9
 - id: flux2-klein-edit-base
@@ -128,13 +128,13 @@ workflows:
     inputs:
     - - 76
       - image
-      - 参考底图 (Input Image)
+      - 参考图
     - - 75
       - text
       - 提示词
     - - 75
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 9
 - id: flux1-schnell
@@ -154,19 +154,19 @@ workflows:
       - 提示词
     - - 33
       - text
-      - 反向提示词
+      - 不想出现的内容
     - - 27
       - width
-      - 图像宽度 (Width)
+      - 图像宽度
     - - 27
       - height
-      - 图像高度 (Height)
+      - 图像高度
     - - 27
       - batch_size
-      - 生成张数 (Batch Size)
+      - 生成张数
     - - 31
       - seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 9
 app_default: flux2-klein-t2i

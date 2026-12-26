@@ -132,22 +132,22 @@ workflows:
       - 提示词
     - - 267
       - value_5
-      - 提示词自动扩写 (Prompt Enhance)
+      - 自动润色提示词
     - - 267
       - value_2
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 267
       - value_3
-      - 视频高度 (Height)
+      - 视频高度
     - - 267
       - value_4
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 267
       - value_1
-      - 帧率 (FPS)
+      - 视频流畅度
     - - 267
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 75
 - id: ltx23-i2v
@@ -168,28 +168,28 @@ workflows:
     inputs:
     - - 269
       - image
-      - 起始帧参考图 (Start Image)
+      - 参考图
     - - 320
       - value
       - 提示词
     - - 320
       - value_1
-      - 提示词自动扩写 (Prompt Enhance)
+      - 自动润色提示词
     - - 320
       - value_2
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 320
       - value_3
-      - 视频高度 (Height)
+      - 视频高度
     - - 320
       - value_4
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 320
       - value_5
-      - 帧率 (FPS)
+      - 视频流畅度
     - - 320
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 75
 - id: ltx23-flf2v
@@ -208,28 +208,28 @@ workflows:
     inputs:
     - - 31
       - image
-      - 首帧参考图 (Start Image)
+      - 首帧参考图
     - - 39
       - image
-      - 尾帧参考图 (End Image)
+      - 尾帧参考图
     - - 129
       - text
       - 提示词
     - - 129
       - value
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 129
       - value_1
-      - 视频高度 (Height)
+      - 视频高度
     - - 129
       - value_2
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 129
       - value_3
-      - 帧率 (FPS)
+      - 视频流畅度
     - - 129
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 68
 - id: ltx23-ia2v
@@ -251,34 +251,34 @@ workflows:
     inputs:
     - - 269
       - image
-      - 起始帧参考图 (Start Image)
+      - 参考图
     - - 276
       - audio
-      - 驱动音频 (Reference Audio)
+      - 驱动音频
     - - 340
       - value
       - 提示词
     - - 340
       - value_5
-      - 提示词自动扩写 (Prompt Enhance)
+      - 自动润色提示词
     - - 340
       - value_1
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 340
       - value_2
-      - 视频高度 (Height)
+      - 视频高度
     - - 340
       - start_index
-      - 音频起始秒数 (Audio Start)
+      - 音频起始位置（秒）
     - - 340
       - value_4
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 340
       - value_3
-      - 帧率 (FPS)
+      - 视频流畅度
     - - 340
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 341
 - id: ltxv-2b-i2v
@@ -297,25 +297,25 @@ workflows:
     inputs:
     - - 78
       - image
-      - 起始帧参考图 (Start Image)
+      - 参考图
     - - 6
       - text
       - 提示词
     - - 7
       - text
-      - 反向提示词
+      - 不想出现的内容
     - - 77
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 77
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 77
       - length
-      - 视频帧数 (Frames)
+      - 视频时长
     - - 72
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 81
 - id: ltxv-2b-t2v
@@ -337,19 +337,19 @@ workflows:
       - 提示词
     - - 7
       - text
-      - 反向提示词
+      - 不想出现的内容
     - - 70
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 70
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 70
       - length
-      - 视频帧数 (Frames)
+      - 视频时长
     - - 72
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 79
 app_default: ltx23-t2v

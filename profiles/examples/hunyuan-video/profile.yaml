@@ -107,19 +107,19 @@ workflows:
       - 提示词
     - - 93
       - text
-      - 反向提示词
+      - 不想出现的内容
     - - 124
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 124
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 124
       - length
-      - 视频帧数 (Frames)
+      - 视频时长
     - - 129
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 102
 - id: hy15-720p-i2v
@@ -140,25 +140,25 @@ workflows:
     inputs:
     - - 80
       - image
-      - 起始帧参考图 (Start Image)
+      - 参考图
     - - 44
       - text
       - 提示词
     - - 93
       - text
-      - 反向提示词
+      - 不想出现的内容
     - - 78
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 78
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 78
       - length
-      - 视频帧数 (Frames)
+      - 视频时长
     - - 127
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 102
 app_default: hy15-720p-t2v

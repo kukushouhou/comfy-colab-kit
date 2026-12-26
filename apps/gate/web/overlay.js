@@ -302,14 +302,20 @@
 
     let kind = "text";
     if (
+      widgetName === "audio" ||
+      ntype === "LoadAudio" ||
+      (widgetName === "file" && /audio/i.test(ntype + " " + (customLabel || "")))
+    ) {
+      kind = "audio";
+    } else if (
       widgetName === "image" ||
       ntype === "LoadImage" ||
-      (widgetName === "file" && /video|audio|image/i.test(ntype + " " + (customLabel || "")))
+      (widgetName === "file" && /video|image/i.test(ntype + " " + (customLabel || "")))
     ) {
       kind = /video/i.test(ntype + " " + (customLabel || "")) ? "video" : "image";
     } else if (typeof val === "boolean" || wtype === "toggle" || widgetName === "switch") {
       kind = "boolean";
-    } else if (Array.isArray(comboValues) && kind !== "image" && kind !== "video") {
+    } else if (Array.isArray(comboValues) && kind !== "image" && kind !== "video" && kind !== "audio") {
       kind = "combo";
     } else if (
       typeof val === "number" ||
@@ -317,7 +323,11 @@
       String(widgetName).endsWith(".megapixels") ||
       ["width", "height", "seed", "noise_seed", "steps", "denoise", "cfg", "megapixels", "resolution", "length", "batch_size", "strength", "fps", "frame_rate"].includes(widgetName)
     ) {
-      kind = (widgetName === "seed" || widgetName === "noise_seed") ? "seed" : "number";
+      const isSeedField =
+        widgetName === "seed" ||
+        widgetName === "noise_seed" ||
+        /种子|画面编号|\bseed\b/i.test(`${customLabel || ""} ${w?.label || ""} ${node?.title || ""}`);
+      kind = isSeedField ? "seed" : "number";
     } else if (wtype === "customtext" || ["prompt", "text", "replace", "value"].includes(widgetName)) {
       kind = "multiline";
     }
@@ -325,7 +335,7 @@
     const rawLabel = customLabel || w?.label || widgetName;
     const cleanLabel = String(rawLabel)
       .replace(/^正向提示词\s*(\([^)]*\))?$/i, "提示词")
-      .replace(/^负面提示词\s*(\([^)]*\))?$/i, "反向提示词");
+      .replace(/^(负面|负向|反向)提示词\s*(\([^)]*\))?$/i, "不想出现的内容");
 
     return {
       nodeId: node.id,
@@ -413,7 +423,38 @@
         removed += 1;
       }
     }
+    if (removed > 0) stripOrphanedNullClassNodes(compiledOut);
     return removed;
+  }
+
+  function pruneBypassedSourceNodes(compiledOut, bypassNodeIds) {
+    if (!compiledOut || typeof compiledOut !== "object" || !Array.isArray(bypassNodeIds) || bypassNodeIds.length === 0) {
+      return 0;
+    }
+    const bypassSet = new Set(bypassNodeIds.map((x) => String(x)));
+    let pruned = 0;
+    for (const nid of bypassSet) {
+      if (Object.prototype.hasOwnProperty.call(compiledOut, nid)) {
+        delete compiledOut[nid];
+        pruned += 1;
+      }
+    }
+    const scrubLinks = (obj) => {
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+      for (const [k, val] of Object.entries(obj)) {
+        if (Array.isArray(val) && val.length === 2 && typeof val[1] === "number" && bypassSet.has(String(val[0]))) {
+          delete obj[k];
+        } else if (val && typeof val === "object" && !Array.isArray(val)) {
+          scrubLinks(val);
+        }
+      }
+    };
+    for (const entry of Object.values(compiledOut)) {
+      if (entry && typeof entry === "object" && entry.inputs && typeof entry.inputs === "object") {
+        scrubLinks(entry.inputs);
+      }
+    }
+    return pruned;
   }
 
   async function fetchWorkflowJson(fileOrId) {
@@ -776,7 +817,13 @@
         const ntype = String(n.type || "");
         for (const w of n.widgets) {
           if (!w) continue;
-          if (ntype === "LoadImage" || w.name === "image" || /loadvideo|loadimage/i.test(ntype)) {
+          if (
+            ntype === "LoadImage" ||
+            ntype === "LoadAudio" ||
+            w.name === "image" ||
+            w.name === "audio" ||
+            /loadvideo|loadimage|loadaudio/i.test(ntype)
+          ) {
             const rawVals = w.options?.values;
             const vals = Array.isArray(rawVals) ? rawVals : (typeof rawVals === "function" ? (rawVals() || []) : []);
             for (const v of vals) {
@@ -826,8 +873,8 @@
         const nodes = a.graph._nodes || a.graph.nodes || [];
         const resNode = nodes.find((n) => n && n.type === "ResolutionSelector" && Array.isArray(n.widgets));
         if (resNode) {
-          pushIfValid(resNode, findWidget(resNode, "aspect_ratio"), "aspect_ratio", "画幅比例");
-          pushIfValid(resNode, findWidget(resNode, "megapixels"), "megapixels", "画面清晰度 (百万像素 MP)");
+          pushIfValid(resNode, findWidget(resNode, "aspect_ratio"), "aspect_ratio", "画面比例");
+          pushIfValid(resNode, findWidget(resNode, "megapixels"), "megapixels", "画面清晰度");
         } else {
           const mpResizeNode = nodes.find((n) => {
             if (!n || !Array.isArray(n.widgets)) return false;
@@ -840,7 +887,7 @@
           });
           if (mpResizeNode) {
             const mpW = findWidget(mpResizeNode, "resize_type.megapixels") || findWidget(mpResizeNode, "megapixels");
-            pushIfValid(mpResizeNode, mpW, mpW?.name || "megapixels", "画面清晰度 (百万像素 MP)");
+            pushIfValid(mpResizeNode, mpW, mpW?.name || "megapixels", "画面清晰度");
           } else {
             const latentNode = nodes.find((n) => n && /Empty.*Latent/i.test(String(n.type || "")) && Array.isArray(n.widgets));
             if (latentNode) {
@@ -857,6 +904,8 @@
       if (!a || !a.graph) return false;
       const node = findNode(a.graph, nodeId);
       if (!node) return false;
+      // Tradeoff note: clearing a media slot never mutes the live node here; optional empty slots are muted only
+      // for the duration of compileAndSubmit (bypassNodeIds) and restored afterwards, so the Pro graph stays intact.
       const w = findWidget(node, widgetName);
       let wroteAny = false;
       if (w) {
@@ -1000,15 +1049,29 @@
         scanTextGenNodes(a.graph, "");
       }
 
+      const bypassNodeIds = Array.isArray(options.bypassNodeIds) ? options.bypassNodeIds : [];
+      const mutedRestores = [];
+      for (const bId of bypassNodeIds) {
+        const bNode = findNode(a.graph, bId);
+        if (bNode && bNode.mode !== 2) {
+          mutedRestores.push({ node: bNode, prevMode: bNode.mode ?? 0 });
+          bNode.mode = 2;
+        }
+      }
+
       let compiled;
       try {
         compiled = await a.graphToPrompt();
       } finally {
+        for (const m of mutedRestores) {
+          m.node.mode = m.prevMode;
+        }
         for (const r of postCompileRestores) {
           bridge.writeWidgetValue(r.nodeId, r.widgetName, r.value);
         }
       }
       enforceOverridesOnCompiledOutput(a.graph, compiled?.output, effectiveOverrides);
+      pruneBypassedSourceNodes(compiled?.output, bypassNodeIds);
       stripOrphanedNullClassNodes(compiled?.output);
       if (compiled?.output && extraEnhancerSeeds.length > 0) {
         for (const es of extraEnhancerSeeds) {

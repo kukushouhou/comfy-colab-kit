@@ -125,22 +125,22 @@ workflows:
       - 提示词
     - - 405
       - value
-      - 提示词自动扩写 (Prompt Enhance)
+      - 自动润色提示词
     - - 405
       - value_1
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 405
       - value_2
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 405
       - value_3
-      - 视频高度 (Height)
+      - 视频高度
     - - 405
       - value_4
-      - 帧率 (FPS)
+      - 视频流畅度
     - - 405
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 75
 - id: ltx25-i2v
@@ -162,28 +162,28 @@ workflows:
     inputs:
     - - 395
       - image
-      - 起始帧参考图 (Start Image)
+      - 参考图
     - - 398
       - value
       - 提示词
     - - 398
       - value_1
-      - 提示词自动扩写 (Prompt Enhance)
+      - 自动润色提示词
     - - 398
       - value_2
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 398
       - value_3
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 398
       - value_4
-      - 视频高度 (Height)
+      - 视频高度
     - - 398
       - value_5
-      - 帧率 (FPS)
+      - 视频流畅度
     - - 398
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 75
 - id: ltx25-flf2v
@@ -204,31 +204,31 @@ workflows:
     inputs:
     - - 31
       - image
-      - 首帧参考图 (Start Image)
+      - 首帧参考图
     - - 39
       - image
-      - 尾帧参考图 (End Image)
+      - 尾帧参考图
     - - 251
       - value
       - 提示词
     - - 251
       - value_1
-      - 提示词自动扩写 (Prompt Enhance)
+      - 自动润色提示词
     - - 251
       - value_2
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 251
       - value_3
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 251
       - value_4
-      - 视频高度 (Height)
+      - 视频高度
     - - 251
       - value_5
-      - 帧率 (FPS)
+      - 视频流畅度
     - - 251
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 68
 app_default: ltx25-t2v

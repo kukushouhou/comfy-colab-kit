@@ -1347,6 +1347,105 @@ def _apply_proxy_widget_override(g, node, widx, new_val):
     return False
 
 
+TURBO_SHIFT_ON = 5.0    # official Wan 2.2 Lightning 4-step LoRA shift
+TURBO_SHIFT_OFF = 8.0   # official Wan 2.2 standard 20-step shift (see vendored flf2v template nodes 73/74)
+
+
+def _link_turbo_shift_switch(g):
+    """Wan 2.2 14B I2V/T2V subgraph templates route the 4-step-LoRA toggle into steps/CFG/model switches but
+    leave ModelSamplingSD3.shift hard-wired to 5.0 for both branches. The standard 20-step branch needs 8.0;
+    running it at 5.0 with CFG 3.5 on FP8 weights produces banding and identity drift. Add a shift switch
+    driven by the same boolean so turbo OFF uses 8.0 and turbo ON keeps 5.0. Returns the number of patched
+    subgraphs; graphs without this exact shape are left untouched."""
+    patched = 0
+    for sg in (g.get("definitions") or {}).get("subgraphs") or []:
+        nodes = sg.get("nodes") or []
+        links = sg.get("links")
+        if not nodes or not isinstance(links, list) or not all(isinstance(l, dict) for l in links):
+            continue
+        by_id = {n.get("id"): n for n in nodes}
+        link_by_id = {l.get("id"): l for l in links}
+        samplers = [
+            n for n in nodes
+            if n.get("type") == "ModelSamplingSD3"
+            and not any((s.get("name") == "shift") and s.get("link") is not None for s in (n.get("inputs") or []))
+        ]
+        if not samplers:
+            continue
+        cfg_switch = next((
+            n for n in nodes
+            if n.get("type") == "ComfySwitchNode" and "cfg" in str(n.get("title") or "").lower()
+        ), None)
+        if not cfg_switch:
+            continue
+        sw_in = next((s for s in (cfg_switch.get("inputs") or []) if s.get("name") == "switch"), None)
+        sw_link = link_by_id.get(sw_in.get("link")) if sw_in else None
+        bool_node = by_id.get(sw_link.get("origin_id")) if sw_link else None
+        if not bool_node or bool_node.get("type") != "PrimitiveBoolean":
+            continue
+        if not re.search(r"4\s*steps?|lightning|lora", str(bool_node.get("title") or ""), re.I):
+            continue
+
+        state = sg.setdefault("state", {})
+        next_nid = max([int(n.get("id", 0)) for n in nodes if isinstance(n.get("id"), int)] + [int(state.get("lastNodeId") or 0)]) + 1
+        next_lid = max([int(l.get("id", 0)) for l in links] + [int(state.get("lastLinkId") or 0)]) + 1
+
+        def _new_link(origin_id, origin_slot, target_id, target_slot, ltype):
+            nonlocal next_lid
+            lid = next_lid
+            next_lid += 1
+            links.append({"id": lid, "origin_id": origin_id, "origin_slot": origin_slot,
+                          "target_id": target_id, "target_slot": target_slot, "type": ltype})
+            return lid
+
+        bx, by = (cfg_switch.get("pos") or [0, 0])[:2]
+        off_id, on_id, sw_id = next_nid, next_nid + 1, next_nid + 2
+        off_lid = _new_link(off_id, 0, sw_id, 0, "FLOAT")
+        on_lid = _new_link(on_id, 0, sw_id, 1, "FLOAT")
+        bool_lid = _new_link(bool_node["id"], 0, sw_id, 2, "BOOLEAN")
+        bool_out = (bool_node.get("outputs") or [{}])[0]
+        bool_out["links"] = list(bool_out.get("links") or []) + [bool_lid]
+
+        out_lids = []
+        for smp in samplers:
+            inputs = smp.setdefault("inputs", [])
+            slot_idx = next((i for i, s in enumerate(inputs) if s.get("name") == "shift"), None)
+            if slot_idx is None:
+                inputs.append({"localized_name": "shift", "name": "shift", "type": "FLOAT",
+                               "widget": {"name": "shift"}, "link": None})
+                slot_idx = len(inputs) - 1
+            lid = _new_link(sw_id, 0, smp["id"], slot_idx, "FLOAT")
+            inputs[slot_idx]["link"] = lid
+            out_lids.append(lid)
+
+        def _prim(nid, val, dy):
+            return {"id": nid, "type": "PrimitiveFloat", "pos": [bx - 400, by + dy], "size": [300, 60],
+                    "flags": {}, "mode": 0, "inputs": [], "title": "Float (Shift)",
+                    "outputs": [{"localized_name": "FLOAT", "name": "FLOAT", "type": "FLOAT",
+                                 "links": [off_lid if nid == off_id else on_lid]}],
+                    "properties": {"Node name for S&R": "PrimitiveFloat"}, "widgets_values": [val]}
+
+        nodes.append(_prim(off_id, TURBO_SHIFT_OFF, 200))
+        nodes.append(_prim(on_id, TURBO_SHIFT_ON, 280))
+        nodes.append({
+            "id": sw_id, "type": "ComfySwitchNode", "pos": [bx, by + 220], "size": [270, 130],
+            "flags": {}, "mode": 0, "title": "Switch (Shift)",
+            "inputs": [
+                {"localized_name": "on_false", "name": "on_false", "type": "FLOAT", "link": off_lid},
+                {"localized_name": "on_true", "name": "on_true", "type": "FLOAT", "link": on_lid},
+                {"localized_name": "switch", "name": "switch", "type": "BOOLEAN",
+                 "widget": {"name": "switch"}, "link": bool_lid},
+            ],
+            "outputs": [{"localized_name": "output", "name": "output", "type": "FLOAT", "links": out_lids}],
+            "properties": {"Node name for S&R": "ComfySwitchNode"},
+            "widgets_values": [False],
+        })
+        state["lastNodeId"] = sw_id
+        state["lastLinkId"] = next_lid - 1
+        patched += 1
+    return patched
+
+
 def prepare_workflow(wf, data, default_view):
     """Apply declared filename overrides and ComfyUI App-mode metadata; graph otherwise untouched."""
     g = png_workflow(data) if wf["format"] == "png" else json.loads(data)
@@ -1368,6 +1467,7 @@ def prepare_workflow(wf, data, default_view):
             raise RuntimeError(f"{wf['id']}: override target {o} not found (upstream workflow changed?)")
     remap_models(g, PLAN.get("model_aliases") or {})
     _bypass_uninstalled_loras(g, wf)
+    _link_turbo_shift_switch(g)
     wf = _attach_controlnet_ref_image(g, wf)
     wf = _attach_continuation_color_transfer(g, wf)
     decorate_app_nodes(g, wf)

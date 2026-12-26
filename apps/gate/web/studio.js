@@ -108,6 +108,11 @@
     _textDebounceTimer: null,
     openAssetSlotIdx: -1,
     mobilePickerSlotIdx: -1,
+    easyAdvOpen: false,
+    easyFormWarn: "",
+    missingReqSlotKey: "",
+    dimFollowRef: {},
+    refDimsCache: {},
     assetFilterSrc: "all", // 'all' | 'comfy' | 'archive'
     assetSearchQuery: "",
     libraryAssets: [],
@@ -3611,15 +3616,15 @@
         const wname = String(spec?.[1] || "");
         const wlbl = String(spec?.[2] || "");
         if (
-          ["vae_name", "length", "fps", "frame_rate"].includes(wname) ||
-          /视频时长|duration\s*seconds|reference\s*video|control\s*video/i.test(wlbl)
+          ["vae_name", "length", "fps", "frame_rate", "audio"].includes(wname) ||
+          /视频时长|duration\s*seconds|reference\s*video|control\s*video|待续写视频|动作参考视频|驱动音频|配乐音频/i.test(wlbl)
         ) {
           return true;
         }
       }
     }
     if (Array.isArray(widgetsList)) {
-      if (widgetsList.some((w) => w && (w.kind === "video" || isVideoDecoderWidget(w)))) {
+      if (widgetsList.some((w) => w && (w.kind === "video" || w.kind === "audio" || isVideoDecoderWidget(w)))) {
         return true;
       }
     }
@@ -3648,13 +3653,22 @@
     const preferInt8Vae = isFixedInt8Prof || (!isFixedFp16Prof && effGpu === "L4");
     return raw.map((spec) => {
       const [nodeId, widgetName, customLbl] = spec;
+      const rawLbl = String(customLbl || "");
       const isMp = widgetName === "megapixels" || String(widgetName || "").endsWith(".megapixels");
+      const isLongCat = /longcat/i.test(`${prof?.id || ""} ${wf?.id || ""}`);
       let kind = "text";
       let defaultVal = "";
       let options = {};
-      if (widgetName === "image") kind = "image";
-      else if (widgetName === "file") kind = "video";
-      else if (widgetName === "vae_name") {
+      if (widgetName === "image") {
+        kind = "image";
+        defaultVal = isLongCat ? "" : "example.png";
+      } else if (widgetName === "audio") {
+        kind = "audio";
+        defaultVal = isLongCat ? "" : "reference_audio.mp3";
+      } else if (widgetName === "file") {
+        kind = "video";
+        defaultVal = "reference_video.mp4";
+      } else if (widgetName === "vae_name") {
         kind = "combo";
         if (isH3Video) {
           const vals = preferInt8Vae
@@ -3665,14 +3679,44 @@
         } else {
           options = { values: [] };
         }
-      } else if (widgetName === "switch" || widgetName === "switch_1" || /增强|enhancer|自定义/i.test(customLbl || "")) {
+      } else if (widgetName === "stage_1") {
+        kind = "combo";
+        defaultVal = "ai2v";
+        options = { values: ["ai2v", "at2v"] };
+      } else if (widgetName === "resolution" && isLongCat) {
+        kind = "combo";
+        defaultVal = effGpu === "L4" ? "480p" : "720p";
+        options = { values: ["480p", "720p"] };
+      } else if (widgetName === "run_mode") {
+        kind = "combo";
+        defaultVal = "clip_by_clip";
+        options = { values: ["clip_by_clip", "full"] };
+      } else if (widgetName === "choice" || widgetName === "choice_1" || widgetName === "choice_2") {
+        kind = "combo";
+        if (/舞蹈风格|dance\s*style/i.test(rawLbl)) {
+          options = { values: ["Chinese Classic Dance 古典舞", "K-Pop 韩舞", "Street Dance 街舞", "Latin Dance 拉丁舞", "Tap Dance 踢踏舞"] };
+          defaultVal = "Latin Dance 拉丁舞";
+        } else if (/动作幅度|amplitude/i.test(rawLbl)) {
+          options = { values: ["low 低", "medium 中等", "high 高", "max 最大"] };
+          defaultVal = "low 低";
+        } else if (widgetName === "choice_2" || /时长|duration/i.test(rawLbl)) {
+          options = { values: ["5", "10", "15", "20", "25", "30"] };
+          defaultVal = "5";
+        } else {
+          options = { values: ["Fast · fix + lodestones DMD 0.35 · 10 steps", "Balanced · banding fix · 14 steps", "Quality · banding fix · 25 steps", "Quality+ · stronger fix · 25 steps"] };
+          defaultVal = options.values[0];
+        }
+      } else if (
+        widgetName === "switch" ||
+        widgetName === "switch_1" ||
+        (/润色|扩写|增强|enhancer|refine|自定义|4步|4-step|加速\s*lora|生成模式/i.test(rawLbl) && !["choice", "stage_1"].includes(widgetName))
+      ) {
         kind = "boolean";
-        const rawLbl = String(customLbl || "");
-        const isEnh = !/自定义|尺寸|size|\bslg\b/i.test(rawLbl) && (/增强|enhancer|refine|\bpe\b/i.test(rawLbl) || (widgetName === "switch" && (!rawLbl || rawLbl.toLowerCase() === "switch")));
+        const isEnh = !/自定义|尺寸|size|\bslg\b|生成模式|4步|4-step|lora/i.test(rawLbl) && (/润色|扩写|增强|enhancer|refine|\bpe\b/i.test(rawLbl) || (widgetName === "switch" && (!rawLbl || rawLbl.toLowerCase() === "switch")));
         if (isEnh && st.enhancerPref !== null) {
           defaultVal = st.enhancerPref;
         } else {
-          defaultVal = widgetName !== "switch" || isEnh;
+          defaultVal = !/自定义|custom/i.test(rawLbl) && (widgetName !== "switch" || isEnh);
         }
       } else if (widgetName === "aspect_ratio") {
         kind = "combo";
@@ -3687,23 +3731,35 @@
           defaultVal = 4;
           options = { min: 0.25, max: 16, step: 0.1 };
         }
-      } else if (
-        ["width", "height", "denoise", "steps", "length", "batch_size", "strength", "resolution", "value_1"].includes(widgetName) ||
-        (widgetName === "value" && /秒|时长|duration|步数|steps|帧|frames|宽|高|width|height/i.test(customLbl || ""))
-      ) {
-        kind = "number";
-        const isDim = widgetName === "width" || widgetName === "height" || /宽|高|width|height/i.test(customLbl || "");
-        const isDur = /秒|时长|duration/i.test(customLbl || "") || (widgetName === "value_1" && isVideoWf);
-        defaultVal = isDim ? 1024 : (isDur ? 5 : 1);
-      } else if (widgetName === "seed" || widgetName === "noise_seed") {
+      } else if (widgetName === "seed" || widgetName === "noise_seed" || /种子|画面编号|\bseed\b/i.test(rawLbl)) {
         kind = "seed";
         defaultVal = 573390858548243;
-      } else if (["prompt", "text", "replace", "value"].includes(widgetName)) {
+      } else if (
+        ["width", "height", "resize_type.width", "resize_type.height_1", "denoise", "steps", "length", "batch_size", "strength", "resolution", "fps", "frame_rate", "duration", "start_index", "block_num", "context_length", "value_1", "value_2", "value_3", "value_4", "value_5"].includes(widgetName) ||
+        (widgetName === "value" && /秒|时长|duration|步数|steps|帧|frames|宽|高|width|height/i.test(rawLbl))
+      ) {
+        kind = "number";
+        const isW = widgetName === "width" || widgetName === "resize_type.width" || /宽|width/i.test(rawLbl);
+        const isH = widgetName === "height" || widgetName === "resize_type.height_1" || /高|height/i.test(rawLbl);
+        const isDur = /秒|时长|duration/i.test(rawLbl) || (widgetName === "value_1" && isVideoWf && !isH);
+        const isFps = widgetName === "fps" || widgetName === "frame_rate" || /流畅度|帧率|\bfps\b/i.test(rawLbl);
+        if (isW) defaultVal = isVideoWf ? 832 : 1024;
+        else if (isH) defaultVal = isVideoWf ? 480 : 1024;
+        else if (widgetName === "length") defaultVal = 81;
+        else if (isFps) defaultVal = 24;
+        else if (widgetName === "denoise") defaultVal = 0.75;
+        else if (widgetName === "strength") defaultVal = 0.85;
+        else if (widgetName === "start_index") defaultVal = 0;
+        else if (widgetName === "block_num") defaultVal = effGpu === "L4" ? 4 : 0;
+        else if (widgetName === "context_length") defaultVal = 22;
+        else if (isDur) defaultVal = 5;
+        else defaultVal = 1;
+      } else if (["prompt", "negative_prompt", "text", "replace", "value"].includes(widgetName)) {
         kind = "multiline";
       }
       const label = String(customLbl || widgetName)
         .replace(/^正向提示词\s*(\([^)]*\))?$/i, "提示词")
-        .replace(/^负面提示词\s*(\([^)]*\))?$/i, "反向提示词");
+        .replace(/^(负面|负向|反向)提示词\s*(\([^)]*\))?$/i, "不想出现的内容");
       return {
         nodeId,
         widgetName,
@@ -4023,6 +4079,10 @@
     if (!wfId) return;
     flushPendingBridgeWrites(st.mode === "easy");
     st.activeWorkflowId = wfId;
+    st.easyFormWarn = "";
+    st.missingReqSlotKey = "";
+    st.openAssetSlotIdx = -1;
+    st.mobilePickerSlotIdx = -1;
     if (pendingUpload) st.pendingRefUpload = pendingUpload;
     renderWorkflowTabs();
 
@@ -4113,6 +4173,8 @@
         const { uploadedName, previewUrl } = st.pendingRefUpload;
         st.pendingRefUpload = null;
         firstMedia.value = uploadedName;
+        st.easyFormWarn = "";
+        st.missingReqSlotKey = "";
         setSlotUploadedThumb(`${firstMedia.nodeId}:${firstMedia.widgetName}`, previewUrl);
         const mediaKey = `${wf.id}:${firstMedia.nodeId}:${firstMedia.requestedName || firstMedia.widgetName}`;
         if (!isBridgeReady || !writeWidgetToBridge(bridge, firstMedia, uploadedName)) {
@@ -4196,9 +4258,38 @@
   function isEnhancerWidget(w) {
     if (!w || w.kind !== "boolean") return false;
     const lbl = String(w.label || "");
-    if (/自定义|尺寸|size|\bslg\b/i.test(lbl)) return false;
-    if (/增强|enhancer|refine|\bpe\b/i.test(lbl)) return true;
+    if (/自定义|尺寸|size|\bslg\b|生成模式|4步|4-step|lora/i.test(lbl)) return false;
+    if (/润色|扩写|增强|enhancer|refine|\bpe\b/i.test(lbl)) return true;
     return w.requestedName === "switch" && (!lbl || lbl.toLowerCase() === "switch");
+  }
+
+  function isMediaWidget(w) {
+    return Boolean(w && (w.kind === "image" || w.kind === "video" || w.kind === "audio"));
+  }
+
+  function isAudioMimeOrName(mime, fname) {
+    return /^audio\//i.test(mime || "") || /\.(mp3|wav|flac|m4a|ogg|aac)$/i.test(fname || "");
+  }
+
+  function isOptionalMediaSlot(prof, wf, mediaWidgets, mw) {
+    if (!mw) return false;
+    const pid = String(prof?.id || "").toLowerCase();
+    const wid = String(wf?.id || "").toLowerCase();
+    const wTitle = String(wf?.title || "");
+    const mLbl = String(mw.label || "");
+    if (/longcat/i.test(`${pid} ${wid}`) && mw.kind === "image") {
+      const stageW = st.widgets.find((x) => x && (x.requestedName === "stage_1" || x.widgetName === "stage_1"));
+      return String(stageW?.value || "").toLowerCase() === "at2v";
+    }
+    if (/flf2v|首尾帧/i.test(`${wid} ${wTitle}`) || /首帧|尾帧|first\s*frame|last\s*frame|end\s*image/i.test(mLbl)) {
+      return false;
+    }
+    if (mw.kind === "image") {
+      const imgList = (Array.isArray(mediaWidgets) ? mediaWidgets : []).filter((x) => x && x.kind === "image");
+      const imgOrder = imgList.indexOf(mw);
+      return imgOrder >= 1;
+    }
+    return false;
   }
 
   function resolveReferenceTagSpec(prof, wf, mediaWidgets) {
@@ -4214,18 +4305,25 @@
       if (!isImageEdit && !isRefVideo) return null;
       let imgN = 0;
       let vidN = 0;
-      const slotTags = mediaWidgets.map((mw) => {
+      const slotEntries = mediaWidgets.map((mw, idx) => {
+        if (mw.kind === "audio") {
+          return { idx, tag: "", friendly: "", filled: Boolean(String(mw.value || "").trim()) };
+        }
         if (mw.kind === "video") {
           vidN += 1;
-          return `<Video ${vidN}>`;
+          return { idx, tag: `<Video ${vidN}>`, friendly: isZh() ? `视频${vidN}` : `Video ${vidN}`, filled: Boolean(String(mw.value || "").trim()) };
         }
         imgN += 1;
-        return `<Picture ${imgN}>`;
+        return { idx, tag: `<Picture ${imgN}>`, friendly: isZh() ? `图${imgN}` : `Pic ${imgN}`, filled: Boolean(String(mw.value || "").trim()) };
       });
+      const slotTags = slotEntries.map((e) => e.tag);
+      const activeEntries = slotEntries.filter((e) => e.tag && e.filled);
       return {
         scheme: "minimax-h3",
         slotTags,
-        firstTag: slotTags[0] || "<Picture 1>",
+        slotFriendly: slotEntries.map((e) => e.friendly),
+        activeEntries: activeEntries.length > 0 ? activeEntries : slotEntries.filter((e) => e.tag).slice(0, 1),
+        firstTag: slotTags.find(Boolean) || "<Picture 1>",
         hasTagRegex: /<(Picture|Video)\s*\d+>/i,
         autoBindOnEnhancerOff: false,
       };
@@ -4233,14 +4331,21 @@
 
     if (/qwen[-_ ]?image/.test(sig)) {
       let imgN = 0;
-      const slotTags = mediaWidgets.map(() => {
+      const slotEntries = mediaWidgets.map((mw, idx) => {
+        if (mw.kind !== "image") {
+          return { idx, tag: "", friendly: "", filled: Boolean(String(mw.value || "").trim()) };
+        }
         imgN += 1;
-        return `<image${imgN}>`;
+        return { idx, tag: `<image${imgN}>`, friendly: isZh() ? `图${imgN}` : `Img ${imgN}`, filled: Boolean(String(mw.value || "").trim()) };
       });
+      const slotTags = slotEntries.map((e) => e.tag);
+      const activeEntries = slotEntries.filter((e) => e.tag && e.filled);
       return {
         scheme: "qwen-image",
         slotTags,
-        firstTag: slotTags[0] || "<image1>",
+        slotFriendly: slotEntries.map((e) => e.friendly),
+        activeEntries: activeEntries.length > 0 ? activeEntries : slotEntries.filter((e) => e.tag).slice(0, 1),
+        firstTag: slotTags.find(Boolean) || "<image1>",
         hasTagRegex: /<image\s*\d+>/i,
         autoBindOnEnhancerOff: true,
         formatAutoBound(raw) {
@@ -4252,8 +4357,15 @@
     return null;
   }
 
+  function isNegativePromptWidget(w) {
+    if (!w || (w.kind !== "multiline" && w.kind !== "text")) return false;
+    const lbl = String(w.label || "");
+    const req = String(w.requestedName || w.widgetName || "");
+    return /不想出现|反向|负面|负向|negative/i.test(lbl) || req === "negative_prompt";
+  }
+
   function isPrimaryPromptWidget(w) {
-    return w.kind === "multiline" && !/反向|负面|negative/i.test(w.label);
+    return Boolean(w && w.kind === "multiline" && !isNegativePromptWidget(w));
   }
 
   async function uploadFileToComfy(file) {
@@ -4303,10 +4415,19 @@
     const bridge = getBridge();
     const optVals = Array.isArray(mw?.options?.values) ? mw.options.values : [];
     const bridgeVals = (bridge && typeof bridge.listComfyInputFiles === "function") ? bridge.listComfyInputFiles() : [];
+    const isMediaMatch = (fname, mime = "") => {
+      if (mw?.kind === "audio") {
+        return isAudioMimeOrName(mime, fname) || isVideoMimeOrName(mime, fname);
+      }
+      if (mw?.kind === "video") {
+        return isVideoMimeOrName(mime, fname);
+      }
+      return !isVideoMimeOrName(mime, fname) && !isAudioMimeOrName(mime, fname);
+    };
     for (const raw of [...optVals, ...bridgeVals]) {
       const fname = String(raw || "").trim();
       if (!fname || seenComfy.has(fname)) continue;
-      if (mw?.kind === "image" && /\.(mp4|webm|mov|mkv|wav|mp3)$/i.test(fname)) continue;
+      if (!isMediaMatch(fname)) continue;
       seenComfy.add(fname);
       items.push({
         key: `comfy:${fname}`,
@@ -4318,8 +4439,7 @@
     }
     for (const a of st.libraryAssets) {
       if (!a || !a.id) continue;
-      const isVid = isVideoMimeOrName(a.mime, a.filename);
-      if (mw?.kind === "image" && isVid) continue;
+      if (!isMediaMatch(a.filename || "", a.mime || "")) continue;
       items.push({
         key: `arch:${a.id}`,
         src: "archive",
@@ -4351,6 +4471,8 @@
     setSlotUploadedThumb(wkey, previewUrl);
     st.openAssetSlotIdx = -1;
     st.mobilePickerSlotIdx = -1;
+    st.easyFormWarn = "";
+    st.missingReqSlotKey = "";
     setWidgetVal(mw, optimisticName, true);
 
     const aid = asset.id || asset.assetId;
@@ -4375,14 +4497,22 @@
       return true;
     });
     const curVal = String(mw.value || "");
+    const isAudSlot = mw?.kind === "audio";
+    const isVidSlot = mw?.kind === "video";
+    const uploadBtnTxt = isZh()
+      ? (isAudSlot ? "+ 上传音频" : (isVidSlot ? "+ 上传视频" : "+ 上传本地图"))
+      : "+ Upload";
 
     const gridHtml = filtered.length > 0
       ? filtered.map((it, i) => {
           const isAct = curVal === it.filename || (it.sha256 && curVal.includes(it.sha256.slice(0, 10)));
+          const thumbInner = isAudSlot
+            ? `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font:700 18px var(--mono);color:var(--y)">♪</div>`
+            : `<img src="${esc(it.thumbUrl)}" data-fallback-src="${esc(it.assetUrl || it.url || it.thumbUrl)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy">`;
           return `
             <button type="button" class="easy-asset-item ${isAct ? "active" : ""}" data-pick-slot="${slotIdx}" data-pick-idx="${i}" title="${esc(it.filename)}">
               <div class="easy-asset-thumb-box">
-                <img src="${esc(it.thumbUrl)}" data-fallback-src="${esc(it.assetUrl || it.url || it.thumbUrl)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy">
+                ${thumbInner}
                 <span class="easy-asset-badge">${it.src === "comfy" ? (isZh() ? "实例" : "VM") : (isZh() ? "归档" : "Arch")}</span>
               </div>
               <div class="easy-asset-fname">${esc(it.filename)}</div>
@@ -4396,13 +4526,13 @@
       html: `
         <div class="easy-asset-toolbar">
           <input type="text" class="easy-asset-search" id="easy-asset-search-inp" value="${esc(st.assetSearchQuery)}" placeholder="${isZh() ? "搜索素材文件名…" : "Search filename…"}">
-          <button type="button" class="easy-asset-upload-btn" data-trigger-upload="${slotIdx}">${isZh() ? "+ 上传本地图" : "+ Upload"}</button>
+          <button type="button" class="easy-asset-upload-btn" data-trigger-upload="${slotIdx}">${uploadBtnTxt}</button>
         </div>
         <div class="easy-asset-filters">
           <div class="easy-asset-pills">
             <button type="button" class="easy-asset-pill ${st.assetFilterSrc === "all" ? "active" : ""}" data-asset-filter="all">${isZh() ? "全部" : "All"} (${allItems.length})</button>
-            <button type="button" class="easy-asset-pill ${st.assetFilterSrc === "comfy" ? "active" : ""}" data-asset-filter="comfy">${isZh() ? "实例 input" : "VM input"}</button>
-            <button type="button" class="easy-asset-pill ${st.assetFilterSrc === "archive" ? "active" : ""}" data-asset-filter="archive">${isZh() ? "历史归档" : "Archive"}</button>
+            <button type="button" class="easy-asset-pill ${st.assetFilterSrc === "comfy" ? "active" : ""}" data-asset-filter="comfy">${isZh() ? "已有素材" : "VM input"}</button>
+            <button type="button" class="easy-asset-pill ${st.assetFilterSrc === "archive" ? "active" : ""}" data-asset-filter="archive">${isZh() ? "历史作品" : "Archive"}</button>
           </div>
           <span class="easy-asset-count">${filtered.length} ${isZh() ? "项" : "items"}</span>
         </div>
@@ -4420,27 +4550,369 @@
     );
   }
 
+  function cleanEasyLabel(rawLbl, w) {
+    let s = String(rawLbl || w?.label || w?.widgetName || "").trim();
+    if (!isZh()) return s;
+    const low = s.toLowerCase();
+    const directMap = {
+      prompt: "提示词",
+      positive_prompt: "提示词",
+      text: "提示词",
+      value: "提示词",
+      negative_prompt: "不想出现的内容",
+      image: "参考图",
+      audio: "配乐音频",
+      file: "参考视频",
+      width: "画面宽度",
+      "resize_type.width": "画面宽度",
+      height: "画面高度",
+      "resize_type.height_1": "画面高度",
+      aspect_ratio: "画面比例",
+      megapixels: "画面清晰度",
+      "resize_type.megapixels": "画面清晰度",
+      resolution: "画面清晰度",
+      length: "视频时长",
+      duration: "时长（秒）",
+      fps: "视频流畅度",
+      frame_rate: "视频流畅度",
+      batch_size: "生成张数",
+      denoise: "画面改动幅度",
+      strength: "动作跟随强度",
+      seed: "固定画面编号",
+      noise_seed: "固定画面编号",
+      vae_name: "画面解码方式",
+      choice: "生成模式",
+      stage_1: "数字人生成方式",
+      run_mode: "续写方式",
+      block_num: "显存省用档位",
+      context_length: "衔接连贯帧数",
+      filename_prefix: "保存文件名前缀",
+    };
+    if (directMap[low]) return directMap[low];
+    // Strip trailing ASCII/English parenthetical suffix like " (Width)" or " (4-Step LoRA)" while keeping Chinese "（含音频描述）"
+    s = s.replace(/\s*\([A-Za-z0-9 _./&+-]+\)\s*$/, "").trim();
+    if (/^启用\s*4\s*步加速\s*lora$/i.test(s)) return "生成模式";
+    if (/^(随机种子|种子)$/.test(s)) return "固定画面编号";
+    if (/^(反向提示词|负面提示词|负向提示词)$/.test(s)) return "不想出现的内容";
+    if (/^(提示词增强|提示词自动扩写)$/.test(s)) return "自动润色提示词";
+    if (/^(视频时长秒数|最终视频时长|视频帧数)$/.test(s)) return "视频时长";
+    if (/^(分辨率百万像素|画面清晰度\s*\(百万像素\s*MP\))$/i.test(s)) return "画面清晰度";
+    if (/^画幅比例$/.test(s)) return "画面比例";
+    if (/^视频解码器$/.test(s)) return "画面解码方式";
+    if (/^帧率$/.test(s)) return "视频流畅度";
+    return s;
+  }
+
+  function isCustomSizeSwitchWidget(w) {
+    if (!w || w.kind !== "boolean") return false;
+    return /自定义.*尺寸|custom.*size/i.test(`${w.label || ""} ${w.widgetName || ""} ${w.requestedName || ""}`);
+  }
+
+  function isTurboModeBoolWidget(w) {
+    if (!w || w.kind !== "boolean" || isEnhancerWidget(w) || isCustomSizeSwitchWidget(w)) return false;
+    const sig = `${w.label || ""} ${w.widgetName || ""} ${w.requestedName || ""}`;
+    return /生成模式|4\s*步|4-?step|4steps|turbo|加速\s*lora/i.test(sig);
+  }
+
+  function isWidthWidget(w) {
+    if (!w || w.kind !== "number") return false;
+    const req = String(w.requestedName || w.widgetName || "");
+    const act = String(w.widgetName || "");
+    if (req === "width" || act === "width" || req === "resize_type.width" || act === "resize_type.width") return true;
+    return /图像宽度|视频宽度|画面宽度|\bwidth\b/i.test(String(w.label || ""));
+  }
+
+  function isHeightWidget(w) {
+    if (!w || w.kind !== "number") return false;
+    const req = String(w.requestedName || w.widgetName || "");
+    const act = String(w.widgetName || "");
+    if (req === "height" || act === "height" || req === "resize_type.height_1" || act === "resize_type.height_1") return true;
+    return /图像高度|视频高度|画面高度|\bheight\b/i.test(String(w.label || ""));
+  }
+
+  function isFrameLengthWidget(w, isVideoWf) {
+    return Boolean(isVideoWf && w && w.kind === "number" && (w.requestedName === "length" || w.widgetName === "length"));
+  }
+
+  function isDurationSecondsWidget(w, isVideoWf) {
+    if (!isVideoWf || !w || w.kind !== "number" || isFrameLengthWidget(w, isVideoWf)) return false;
+    const lbl = String(w.label || "");
+    if (/音|乐|裁剪|起始|截取|audio|music|start/i.test(lbl)) return false;
+    if (/视频时长|^时长$|duration\s*seconds|final\s*duration/i.test(lbl)) return true;
+    const req = String(w.requestedName || w.widgetName || "");
+    return req === "duration";
+  }
+
+  function isUnitStrengthWidget(w) {
+    if (!w || w.kind !== "number") return false;
+    const req = String(w.requestedName || w.widgetName || "");
+    const act = String(w.widgetName || "");
+    if (["denoise", "strength"].includes(req) || ["denoise", "strength"].includes(act)) return true;
+    return /改动幅度|重绘幅度|跟随强度|control\s*strength|\bdenoise\b/i.test(String(w.label || ""));
+  }
+
+  function isSecondaryMoreSettingWidget(w) {
+    if (!w) return false;
+    if (w.kind === "seed") return true;
+    if (isNegativePromptWidget(w)) return true;
+    if (isVideoDecoderWidget(w)) return true;
+    const req = String(w.requestedName || w.widgetName || "");
+    const act = String(w.widgetName || "");
+    if (["fps", "frame_rate", "batch_size", "block_num", "context_length", "filename_prefix"].includes(req)) return true;
+    if (["fps", "frame_rate", "batch_size", "block_num", "context_length", "filename_prefix"].includes(act)) return true;
+    return /视频流畅度|帧率|\bfps\b|生成张数|batch\s*size|显存|上下文帧数|连贯帧数|文件名前缀/i.test(String(w.label || ""));
+  }
+
+  function resolveWorkflowFps(prof, wf, widgetsList) {
+    const fpsW = (Array.isArray(widgetsList) ? widgetsList : []).find((x) => {
+      if (!x || x.kind !== "number") return false;
+      const r = String(x.requestedName || x.widgetName || "");
+      return r === "fps" || r === "frame_rate" || /流畅度|帧率|\bfps\b/i.test(String(x.label || ""));
+    });
+    const liveFps = Number(fpsW?.value);
+    if (Number.isFinite(liveFps) && liveFps >= 8 && liveFps <= 120) return liveFps;
+    const sig = `${prof?.id || ""} ${wf?.id || ""}`.toLowerCase();
+    if (/wan-animate|dancer/.test(sig)) return 30;
+    if (/hy15|hunyuan|wan22-ti2v-5b|ltxv|ltx2/.test(sig)) return 24;
+    if (/wan/.test(sig)) return 16;
+    return 24;
+  }
+
+  function secondsToAlignedFrames(sec, fps) {
+    const raw = Math.max(1, Number(sec) || 5) * Math.max(8, Number(fps) || 24);
+    // Snap to 8n + 1 (which is also 4(2n) + 1), satisfying LTX-Video (8n+1), Wan (4n+1), and HunyuanVideo (4n+1).
+    return Math.max(9, Math.round(raw / 8) * 8 + 1);
+  }
+
+  function framesToDisplaySeconds(frames, fps) {
+    const f = Math.max(1, Number(frames) || 81);
+    const rate = Math.max(8, Number(fps) || 24);
+    const sec = Math.max(1, (f - 1) / rate);
+    return Math.abs(sec - Math.round(sec)) < 0.16 ? Math.round(sec) : Number(sec.toFixed(1));
+  }
+
+  const EASY_RATIO_SPECS = [
+    { id: "16:9", nameZh: "横屏", nameEn: "Wide", wBox: 16, hBox: 10, ratio: 16 / 9 },
+    { id: "9:16", nameZh: "竖屏", nameEn: "Vertical", wBox: 10, hBox: 16, ratio: 9 / 16 },
+    { id: "1:1",  nameZh: "方图", nameEn: "Square", wBox: 13, hBox: 13, ratio: 1 },
+    { id: "4:3",  nameZh: "横版", nameEn: "Standard", wBox: 15, hBox: 11, ratio: 4 / 3 },
+    { id: "3:4",  nameZh: "竖版", nameEn: "Portrait", wBox: 11, hBox: 15, ratio: 3 / 4 },
+  ];
+
+  function snapDimToStep(val, step, minV = 64, maxV = 8192) {
+    const s = Math.max(8, Number(step) || 16);
+    const snapped = Math.round(Number(val) / s) * s;
+    return Math.min(maxV, Math.max(minV, snapped));
+  }
+
+  // Reference-image natural size cache, keyed by preview URL. Video I2V nodes (e.g. WanImageToVideo) center-crop
+  // the start image to the requested width/height, so a fixed ratio that differs from the photo cuts off heads.
+  function getRefImageDims(mw) {
+    if (!mw || mw.kind !== "image") return null;
+    const curName = String(mw.value || "").trim();
+    if (!curName) return null;
+    const key = `${mw.nodeId}:${mw.widgetName}`;
+    const url = st.uploadedThumbs[key] || `/view?filename=${encodeURIComponent(curName)}&type=input`;
+    const cached = st.refDimsCache[url];
+    if (cached && cached.w > 0 && cached.h > 0) return cached;
+    if (cached === undefined && typeof Image !== "undefined") {
+      st.refDimsCache[url] = "loading";
+      const img = new Image();
+      img.onload = () => {
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          st.refDimsCache[url] = { w: img.naturalWidth, h: img.naturalHeight };
+          // Avoid wiping an in-progress text edit / IME composition; the size is applied on the next render or at Run.
+          const ae = document.activeElement;
+          const formEl = $("easy-form-scroll");
+          const typing = Boolean(ae && formEl && formEl.contains(ae) && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && ae.type !== "checkbox" && ae.type !== "range");
+          if (st.mode === "easy" && !typing) renderEasyControls();
+        } else {
+          st.refDimsCache[url] = "failed";
+        }
+      };
+      // Tradeoff note: a failed probe only disables auto-follow for this image (keeps current size); never blocks Run.
+      img.onerror = () => { st.refDimsCache[url] = "failed"; };
+      img.src = url;
+    }
+    return null;
+  }
+
+  function computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW) {
+    const base = tierObj.dims["1:1"] || [1024, 1024];
+    const area = base[0] * base[1];
+    const r = Math.min(3, Math.max(1 / 3, refDims.w / refDims.h));
+    const wRaw = Math.sqrt(area * r);
+    return [
+      snapDimToStep(wRaw, alignStep, widthW.options.min ?? 64, widthW.options.max ?? 8192),
+      snapDimToStep(area / wRaw, alignStep, heightW.options.min ?? 64, heightW.options.max ?? 8192),
+    ];
+  }
+
+  function nativeVideoSeconds(prof, wf) {
+    const sig = `${prof?.id || ""} ${prof?.family || ""} ${wf?.id || ""}`.toLowerCase();
+    if (/wan|hunyuan|hy15/.test(sig)) return 5;
+    return 8;
+  }
+
+  function getDimensionClarityTiers(isVideoWf, alignStep) {
+    if (isVideoWf) {
+      const hdShort = alignStep >= 32 ? 704 : 720;
+      return [
+        {
+          id: "sd",
+          title: isZh() ? "流畅标清" : "Standard 480p",
+          sub: isZh() ? "480p · 省显存速度快" : "Faster & lower VRAM",
+          dims: { "16:9": [832, 480], "9:16": [480, 832], "1:1": [640, 640], "4:3": [736, 544], "3:4": [544, 736] },
+        },
+        {
+          id: "hd",
+          title: isZh() ? "高清画质" : "HD 720p",
+          sub: isZh() ? "720p · 细节更清晰" : "Sharper details",
+          dims: { "16:9": [1280, hdShort], "9:16": [hdShort, 1280], "1:1": [960, 960], "4:3": [1088, 832], "3:4": [832, 1088] },
+        },
+      ];
+    }
+    return [
+      {
+        id: "sd",
+        title: isZh() ? "标准画质" : "Standard 1K",
+        sub: isZh() ? "1K · 快速出图" : "~1 MP fast",
+        dims: { "16:9": [1344, 768], "9:16": [768, 1344], "1:1": [1024, 1024], "4:3": [1152, 864], "3:4": [864, 1152] },
+      },
+      {
+        id: "hd",
+        title: isZh() ? "高清画质" : "High 1.5K",
+        sub: isZh() ? "1.5K · 细节更佳" : "~1.7 MP sharp",
+        dims: { "16:9": [1664, 960], "9:16": [960, 1664], "1:1": [1280, 1280], "4:3": [1472, 1120], "3:4": [1120, 1472] },
+      },
+      {
+        id: "fhd",
+        title: isZh() ? "超清精绘" : "Ultra 2K",
+        sub: isZh() ? "2K · 大幅面高精" : "~2.3 MP ultra",
+        dims: { "16:9": [1920, 1088], "9:16": [1088, 1920], "1:1": [1536, 1536], "4:3": [1728, 1312], "3:4": [1312, 1728] },
+      },
+    ];
+  }
+
+  function detectRatioAndClarity(curW, curH, isVideoWf, alignStep) {
+    const w = Math.max(64, Number(curW) || (isVideoWf ? 832 : 1024));
+    const h = Math.max(64, Number(curH) || (isVideoWf ? 480 : 1024));
+    const r = w / h;
+    let bestRatio = "";
+    let bestDiff = Infinity;
+    for (const sp of EASY_RATIO_SPECS) {
+      const diff = Math.abs(Math.log(r / sp.ratio));
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestRatio = sp.id;
+      }
+    }
+    const matchedRatio = bestDiff <= 0.085 ? bestRatio : "";
+    const tiers = getDimensionClarityTiers(isVideoWf, alignStep);
+    const area = w * h;
+    let bestTier = tiers[0].id;
+    let bestAreaDiff = Infinity;
+    const refRatio = matchedRatio || "1:1";
+    for (const t of tiers) {
+      const [tw, th] = t.dims[refRatio] || t.dims["1:1"];
+      const d = Math.abs(Math.log(area / (tw * th)));
+      if (d < bestAreaDiff) {
+        bestAreaDiff = d;
+        bestTier = t.id;
+      }
+    }
+    return { matchedRatio, matchedTier: bestAreaDiff <= 0.28 ? bestTier : "", fallbackRatio: bestRatio || "16:9", fallbackTier: bestTier };
+  }
+
+  function formatComboOptionDisplay(w, rawVal) {
+    const s = String(rawVal ?? "");
+    if (!isZh()) return s;
+    const req = String(w?.requestedName || w?.widgetName || "");
+    const lbl = String(w?.label || "");
+    if (req === "stage_1") {
+      if (s === "ai2v") return "图音驱动（参考图 + 音频）";
+      if (s === "at2v") return "纯音文生（仅音频 + 提示词）";
+    }
+    if (req === "run_mode") {
+      if (s === "clip_by_clip") return "分段顺滑续写";
+      if (s === "full" || s === "single_pass") return "单次完整续写";
+    }
+    if (req === "choice_2" || (/视频时长/.test(lbl) && /^\d+(\.\d+)?$/.test(s))) {
+      return `${s} 秒`;
+    }
+    if (/^low\s*低$/i.test(s)) return "轻柔微动";
+    if (/^medium\s*中等$/i.test(s)) return "自然适中";
+    if (/^high\s*高$/i.test(s)) return "大幅舒展";
+    if (/^max\s*最大$/i.test(s)) return "全力爆发";
+    if (/Chinese Classic Dance\s*古典舞/i.test(s)) return "古典舞";
+    if (/K-Pop\s*韩舞/i.test(s)) return "韩舞";
+    if (/Street Dance\s*街舞/i.test(s)) return "街舞";
+    if (/Latin Dance\s*拉丁舞/i.test(s)) return "拉丁舞";
+    if (/Tap Dance\s*踢踏舞/i.test(s)) return "踢踏舞";
+    if (/steps/i.test(s) && /deband|banding|quality|fast|balanced/i.test(s)) {
+      const mStep = s.match(/(\d+)\s*steps/i);
+      const stepSuffix = mStep ? `（${mStep[1]}步）` : "";
+      if (/fast\s*alt/i.test(s)) return `快速备选${stepSuffix}`;
+      if (/fast/i.test(s)) return `快速出图${stepSuffix}`;
+      if (/balanced/i.test(s)) return `均衡画质${stepSuffix}`;
+      if (/deband\+|quality\+|stronger/i.test(s)) return `强效抗色带精绘${stepSuffix}`;
+      return `标准高画质${stepSuffix}`;
+    }
+    if (req === "aspect_ratio") {
+      const code = s.split(/\s+/)[0];
+      const mapAr = { "1:1": "方图 1:1", "16:9": "横屏 16:9", "9:16": "竖屏 9:16", "4:3": "横版 4:3", "3:4": "竖版 3:4", "3:2": "横版 3:2", "2:3": "竖版 2:3" };
+      if (mapAr[code]) return mapAr[code];
+    }
+    return s.replace(/\s*\([A-Za-z0-9 _./&+-]+\)\s*$/, "").trim() || s;
+  }
+
   function formatEnhancerHintText(enhancerWidget, refTagSpec, promptVal) {
     if (!refTagSpec || !enhancerWidget) return "";
     const hasTag = refTagSpec.hasTagRegex.test(String(promptVal || ""));
     if (enhancerWidget.value) {
       return isZh()
-        ? "已开启提示词增强：自动将简短指令改写为详细英文视觉描述（每次随机种子，避免扩写缓存锁死）。"
-        : "Prompt Enhancer ON: expands short instructions into detailed English captions with fresh random seed.";
+        ? "已开启自动润色：自动把简短描述扩写为丰富的画面细节。"
+        : "Prompt Enhancer ON: expands short instructions into detailed captions.";
     }
     if (hasTag) {
       return isZh()
-        ? "已关闭提示词增强：已包含图片引用标签，将跳过扩写模型直接送入生图底模。"
-        : "Prompt Enhancer OFF: reference tag detected; prompt will be sent directly to the image model.";
+        ? "已关闭自动润色：按你写的提示词与素材代称原样生成。"
+        : "Prompt Enhancer OFF: reference tag detected; prompt passes straight to the model.";
     }
     if (refTagSpec.autoBindOnEnhancerOff) {
       return isZh()
-        ? `已关闭提示词增强：未写 ${refTagSpec.firstTag} 时，提交将自动绑定第一张参考图。`
-        : `Prompt Enhancer OFF: ${refTagSpec.firstTag} will be bound automatically on Run if omitted.`;
+        ? "已关闭自动润色：按你写的提示词原样生成，提交时自动关联第 1 张参考图。"
+        : `Prompt Enhancer OFF: ${refTagSpec.firstTag} will be bound automatically on Run.`;
     }
     return isZh()
-      ? `已关闭提示词增强：提示词将原样直通生图底模（多图编辑可点击上方 + ${refTagSpec.firstTag} 指定目标图）。`
-      : `Prompt Enhancer OFF: prompt passes straight to the base model (use + ${refTagSpec.firstTag} for multi-ref).`;
+      ? "已关闭自动润色：按你写的提示词原样生成。"
+      : "Prompt Enhancer OFF: prompt passes straight to the base model.";
+  }
+
+  function syncEasyFormWarnBanner() {
+    const warnBox = $("easy-form-warn");
+    if (!warnBox) return;
+    if (st.easyFormWarn) {
+      warnBox.textContent = st.easyFormWarn;
+      warnBox.hidden = false;
+    } else {
+      warnBox.textContent = "";
+      warnBox.hidden = true;
+    }
+  }
+
+  function getSlotDisplayTitle(mw, mediaWidgets, idx, isOpt) {
+    const cleaned = cleanEasyLabel(mw?.label, mw);
+    const sameKindCount = mediaWidgets.filter((x) => x.kind === mw.kind).length;
+    let base = cleaned;
+    if (!base || (sameKindCount > 1 && base === "参考图")) {
+      const imgIdx = mediaWidgets.filter((x) => x.kind === "image").indexOf(mw);
+      base = imgIdx >= 0 ? (isZh() ? `参考图 ${imgIdx + 1}` : `Reference ${imgIdx + 1}`) : `${isZh() ? "参考素材" : "Media"} ${idx + 1}`;
+    }
+    if (isOpt && isZh() && !/可选/.test(base)) {
+      return `${base}（可选）`;
+    }
+    return base;
   }
 
   function renderEasyControls() {
@@ -4449,19 +4921,29 @@
 
     const prof = activeProfileObj();
     const curWf = prof?.workflows?.find((w) => w.id === st.activeWorkflowId) || prof?.workflows?.[0] || null;
-    const mediaWidgets = st.widgets.filter((w) => w.kind === "image" || w.kind === "video");
+    const isVideoWf = isVideoWorkflowContext(prof, curWf, st.widgets);
+    const mediaWidgets = st.widgets.filter(isMediaWidget);
     const enhancerWidget = st.widgets.find(isEnhancerWidget) || null;
     const mainPrompt = st.widgets.find(isPrimaryPromptWidget) || null;
     const refTagSpec = resolveReferenceTagSpec(prof, curWf, mediaWidgets);
     const otherWidgets = st.widgets.filter(
-      (w) => w !== enhancerWidget && w !== mainPrompt && w.kind !== "image" && w.kind !== "video"
+      (w) => w !== enhancerWidget && w !== mainPrompt && !isMediaWidget(w)
     );
+
+    syncEasyFormWarnBanner();
+
+    const fileAcceptFor = (mw) => {
+      if (mw?.kind === "audio") return "audio/*,video/*";
+      if (mw?.kind === "video") return "video/*";
+      return "image/*";
+    };
 
     // Mobile Page-Jump Sub-View for Asset Picker (when mobilePickerSlotIdx >= 0)
     if (isMobileViewport() && st.mobilePickerSlotIdx >= 0 && mediaWidgets[st.mobilePickerSlotIdx]) {
       const slotIdx = st.mobilePickerSlotIdx;
       const mw = mediaWidgets[slotIdx];
-      const slotLbl = mediaWidgets.length > 1 ? `${isZh() ? "参考图" : "Ref"} ${slotIdx + 1}` : (mw.label || (isZh() ? "参考图" : "Reference"));
+      const isOpt = isOptionalMediaSlot(prof, curWf, mediaWidgets, mw);
+      const slotLbl = getSlotDisplayTitle(mw, mediaWidgets, slotIdx, isOpt);
       const pickerData = renderAssetLibraryBodyHtml(mw, slotIdx);
       formEl.innerHTML = `
         <div class="easy-field easy-mobile-picker-view">
@@ -4470,7 +4952,7 @@
             <span class="easy-lbl">${esc(isZh() ? `选择${slotLbl}` : `Select ${slotLbl}`)}</span>
           </div>
           ${pickerData.html}
-          <input type="file" accept="${mw.kind === "video" ? "video/*,image/*" : "image/*"}" hidden data-ref-file="${slotIdx}">
+          <input type="file" accept="${fileAcceptFor(mw)}" hidden data-ref-file="${slotIdx}">
         </div>
       `;
       bindAssetLibraryEvents(formEl, mediaWidgets, slotIdx, pickerData.filtered);
@@ -4478,17 +4960,37 @@
     }
 
     const htmlParts = [];
+    const advParts = [];
     const desktopPopoversMap = new Map();
 
-    // 1. Reference Image / Video Slots (Desktop: DropZone + Anchored Floating Dropdown; Mobile: Jump to Sub-Page)
+    // 1. Reference Image / Video / Audio Slots (Hand pointer cursor + one-click ✕ clear + optional slot support)
     if (mediaWidgets.length > 0) {
+      const hasMultiKinds = new Set(mediaWidgets.map((m) => m.kind)).size > 1;
+      const sectionLbl = isZh()
+        ? (hasMultiKinds || mediaWidgets[0].kind !== "image" ? "参考素材" : "参考图")
+        : "Reference";
       const slotsHtml = mediaWidgets.map((mw, idx) => {
         const key = `${mw.nodeId}:${mw.widgetName}`;
-        const curName = String(mw.value || "");
-        const thumbUrl = st.uploadedThumbs[key] || (curName ? `/view?filename=${encodeURIComponent(curName)}&type=input` : "");
+        const curName = String(mw.value || "").trim();
         const hasVal = Boolean(curName);
-        const slotLbl = mediaWidgets.length > 1 ? `${isZh() ? "参考图" : "Ref"} ${idx + 1}` : (mw.label || (isZh() ? "参考图" : "Reference"));
+        const isOpt = isOptionalMediaSlot(prof, curWf, mediaWidgets, mw);
+        const slotTitle = getSlotDisplayTitle(mw, mediaWidgets, idx, isOpt);
+        const emptyPrompt = isZh()
+          ? (isOpt ? `点击选择${slotTitle.replace(/（可选）$/, "")}（可选，不选则跳过）` : `点击选择${slotTitle}`)
+          : (isOpt ? `Choose ${slotTitle} (optional)` : `Choose ${slotTitle}`);
         const isOpen = !isMobileViewport() && st.openAssetSlotIdx === idx;
+        const isMissingReq = !hasVal && st.missingReqSlotKey === key;
+        const thumbUrl = mw.kind === "audio"
+          ? ""
+          : (st.uploadedThumbs[key] || (hasVal ? `/view?filename=${encodeURIComponent(curName)}&type=input` : ""));
+        const thumbHtml = hasVal
+          ? (mw.kind === "audio"
+              ? `<div class="easy-ref-thumb" style="color:var(--y);font-size:16px">♪</div>`
+              : (thumbUrl
+                  ? `<img class="easy-ref-thumb" src="${esc(thumbUrl)}" alt="" onerror="this.style.display='none'">`
+                  : `<div class="easy-ref-thumb">${mw.kind === "video" ? "▶" : "✓"}</div>`))
+          : `<div class="easy-ref-thumb">+</div>`;
+
         let popoverHtml = "";
         if (isOpen) {
           const pData = renderAssetLibraryBodyHtml(mw, idx);
@@ -4496,34 +4998,37 @@
           popoverHtml = `
             <div class="easy-ref-popover" data-ref-popover="${idx}">
               <div class="easy-asset-head">
-                <span>${isZh() ? "选择参考素材" : "Select Reference Asset"}</span>
+                <span>${esc(isZh() ? `选择${slotTitle}` : `Select ${slotTitle}`)}</span>
                 <button type="button" class="easy-asset-close" data-close-asset-pop="1" aria-label="关闭">✕</button>
               </div>
               ${pData.html}
             </div>
           `;
         }
-        const slotTag = refTagSpec?.slotTags?.[idx] || "";
+        const friendlyTag = refTagSpec?.slotFriendly?.[idx] || refTagSpec?.slotTags?.[idx] || "";
+        const rawTag = refTagSpec?.slotTags?.[idx] || "";
+        const nameLine = hasVal
+          ? (mediaWidgets.length > 1 ? `${slotTitle}：${curName}` : curName)
+          : emptyPrompt;
         return `
           <div class="easy-ref-slot" data-ref-slot-wrap="${idx}">
-            <div class="easy-ref-card ${hasVal ? "filled" : ""} ${isOpen ? "open" : ""}" data-ref-idx="${idx}">
-              ${thumbUrl
-                ? `<img class="easy-ref-thumb" src="${esc(thumbUrl)}" alt="" onerror="this.style.display='none'">`
-                : `<div class="easy-ref-thumb">+</div>`}
+            <div class="easy-ref-card ${hasVal ? "filled" : ""} ${isOpen ? "open" : ""} ${isMissingReq ? "missing-req" : ""}" data-ref-idx="${idx}">
+              ${thumbHtml}
               <div class="easy-ref-meta">
-                <div class="easy-ref-name" title="${esc(curName || slotLbl)}">${esc(hasVal ? curName : slotLbl)}</div>
+                <div class="easy-ref-name" title="${esc(hasVal ? curName : emptyPrompt)}">${esc(nameLine)}</div>
                 <div class="easy-ref-actions">
                   <button type="button" class="easy-ref-link" data-open-library="${idx}">
                     ${isMobileViewport()
                       ? (isZh() ? "打开素材库 →" : "Asset Library →")
-                      : (isOpen ? (isZh() ? "收起素材库 ▲" : "Hide Library ▲") : (isZh() ? "从素材库选择 ▾" : "Choose Asset ▾"))}
+                      : (isOpen ? (isZh() ? "收起素材库 ▲" : "Hide Library ▲") : (hasVal ? (isZh() ? "更换素材 ▾" : "Change ▾") : (isZh() ? "从素材库选择 ▾" : "Choose Asset ▾")))}
                   </button>
                   <span style="color:var(--muted)">·</span>
                   <button type="button" class="easy-ref-link muted" data-trigger-upload="${idx}">${isZh() ? "上传本地" : "Upload"}</button>
                 </div>
               </div>
-              ${slotTag ? `<span class="easy-ref-tag-badge" title="${esc(isZh() ? `提示词引用标签 ${slotTag}` : `Prompt tag ${slotTag}`)}">${esc(slotTag)}</span>` : ""}
-              <input type="file" accept="${mw.kind === "video" ? "video/*,image/*" : "image/*"}" hidden data-ref-file="${idx}">
+              ${(friendlyTag && hasVal) ? `<span class="easy-ref-tag-badge" title="${esc(isZh() ? `在提示词中代表该素材 (${rawTag})` : `Prompt tag ${rawTag}`)}">${esc(friendlyTag)}</span>` : ""}
+              ${hasVal ? `<button type="button" class="easy-ref-clear-btn" data-clear-ref="${idx}" title="${esc(isZh() ? "清除已选素材" : "Clear selection")}" aria-label="${esc(isZh() ? "清除已选素材" : "Clear selection")}">✕</button>` : ""}
+              <input type="file" accept="${fileAcceptFor(mw)}" hidden data-ref-file="${idx}">
             </div>
             ${popoverHtml}
           </div>
@@ -4532,40 +5037,42 @@
       htmlParts.push(`
         <div class="easy-field">
           <div class="easy-field-head">
-            <span class="easy-lbl">${isZh() ? (mediaWidgets[0].kind === "video" ? "参考媒体" : "参考图") : "Reference"}</span>
-            <span style="font-size:11px;color:var(--muted)">${isMobileViewport() ? "" : (isZh() ? "支持拖放图片" : "Drag & drop")}</span>
+            <span class="easy-lbl">${esc(sectionLbl)}</span>
+            <span style="font-size:11px;color:var(--muted)">${isMobileViewport() ? "" : (isZh() ? "点击选择或拖放文件" : "Click or drag file")}</span>
           </div>
           <div class="easy-ref-list">${slotsHtml}</div>
         </div>
       `);
     }
 
-    // 2. Main Prompt ("提示词") + Optional Prompt Enhancer Switch + Reference Quick-Insert Tags
+    // 2. Main Prompt + Optional Auto-Polish Switch + Active Reference Quick-Insert Tags
     if (mainPrompt) {
       const enhHtml = enhancerWidget ? `
         <button type="button" class="easy-switch-btn" id="easy-enh-btn" role="switch" aria-checked="${Boolean(enhancerWidget.value)}">
-          <span>${isZh() ? "提示词增强" : "Prompt Enhancer"}</span>
+          <span>${isZh() ? "自动润色提示词" : "Auto-Polish"}</span>
           <span class="easy-switch-track ${enhancerWidget.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
         </button>
       ` : "";
-      const refTagsBarHtml = refTagSpec ? `
+      const activeRefEntries = refTagSpec?.activeEntries || [];
+      const refTagsBarHtml = activeRefEntries.length > 0 ? `
         <div class="easy-ref-tag-bar" id="easy-ref-tag-bar">
-          <span class="easy-ref-tag-lbl">${isZh() ? "点击插入引用：" : "Insert tag:"}</span>
-          ${refTagSpec.slotTags.map((tg) => `<button type="button" class="easy-ref-tag-pill" data-insert-ref-tag="${esc(tg)}">+ ${esc(tg)}</button>`).join("")}
+          <span class="easy-ref-tag-lbl">${isZh() ? "插入已选素材：" : "Insert ref:"}</span>
+          ${activeRefEntries.map((ent) => `<button type="button" class="easy-ref-tag-pill" data-insert-ref-tag="${esc(ent.tag)}" title="${esc(ent.tag)}">+ ${esc(ent.friendly || ent.tag)}</button>`).join("")}
         </div>
       ` : "";
       const hintTxt = formatEnhancerHintText(enhancerWidget, refTagSpec, mainPrompt.value);
       const enhHintHtml = (refTagSpec && enhancerWidget)
         ? `<div class="easy-enh-hint" id="easy-enh-hint" ${hintTxt ? "" : "hidden"}>${esc(hintTxt)}</div>`
         : "";
+      const mainLbl = cleanEasyLabel(mainPrompt.label, mainPrompt) || (isZh() ? "提示词" : "Prompt");
       htmlParts.push(`
         <div class="easy-field">
           <div class="easy-field-head">
-            <label class="easy-lbl" for="easy-main-prompt">${esc(mainPrompt.label || "提示词")}</label>
+            <label class="easy-lbl" for="easy-main-prompt">${esc(mainLbl)}</label>
             ${enhHtml}
           </div>
           ${refTagsBarHtml}
-          <textarea id="easy-main-prompt" class="easy-textarea" rows="4" placeholder="${isZh() ? "输入画面描述…" : "Describe what to generate…"}">${esc(mainPrompt.value ?? "")}</textarea>
+          <textarea id="easy-main-prompt" class="easy-textarea" rows="4" placeholder="${isZh() ? "用大白话描述你想要的画面、动作或镜头…" : "Describe what to generate…"}">${esc(mainPrompt.value ?? "")}</textarea>
           ${enhHintHtml}
         </div>
       `);
@@ -4573,7 +5080,7 @@
       htmlParts.push(`
         <div class="easy-field">
           <div class="easy-field-head">
-            <span class="easy-lbl">${isZh() ? "提示词增强" : "Prompt Enhancer"}</span>
+            <span class="easy-lbl">${isZh() ? "自动润色提示词" : "Auto-Polish"}</span>
             <button type="button" class="easy-switch-btn" id="easy-enh-btn" role="switch" aria-checked="${Boolean(enhancerWidget.value)}">
               <span class="easy-switch-track ${enhancerWidget.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
             </button>
@@ -4582,37 +5089,317 @@
       `);
     }
 
-    // 3. Remaining Controls (group width & height side-by-side cleanly)
-    const widthW = otherWidgets.find((w) => w.requestedName === "width" || w.widgetName === "width");
-    const heightW = otherWidgets.find((w) => w.requestedName === "height" || w.widgetName === "height");
-    const pairedSet = (widthW && heightW) ? new Set([widthW, heightW]) : new Set();
+    // 3. Beginner-Friendly Controls + Bottom Collapsible "更多设置"
+    const widthW = otherWidgets.find(isWidthWidget) || null;
+    const heightW = otherWidgets.find((w) => w !== widthW && isHeightWidget(w)) || null;
+    const customSizeSw = (widthW && heightW) ? (otherWidgets.find(isCustomSizeSwitchWidget) || null) : null;
+    const pairedSet = (widthW && heightW) ? new Set([widthW, heightW, ...(customSizeSw ? [customSizeSw] : [])]) : new Set();
     let pairRendered = false;
 
     for (const w of otherWidgets) {
+      const wkey = `${w.nodeId}:${w.widgetName}`;
+      const cleanLbl = cleanEasyLabel(w.label, w);
+
+      // 3a. Paired Width + Height -> Visual Aspect Ratio + Clarity Cards (+ Custom Pixel Boxes inside 更多设置)
       if (pairedSet.has(w)) {
         if (pairRendered) continue;
         pairRendered = true;
-        htmlParts.push(`
-          <div class="easy-num-pair">
+        const wKeyStr = `${widthW.nodeId}:${widthW.widgetName}`;
+        const hKeyStr = `${heightW.nodeId}:${heightW.widgetName}`;
+        const alignStep = Math.max(16, Number(widthW.options?.step) || 16, Number(heightW.options?.step) || 16);
+        let curW = Number(widthW.value ?? (isVideoWf ? 832 : 1024));
+        let curH = Number(heightW.value ?? (isVideoWf ? 480 : 1024));
+        let det = detectRatioAndClarity(curW, curH, isVideoWf, alignStep);
+        const tiers = getDimensionClarityTiers(isVideoWf, alignStep);
+        const customSizeEnabled = customSizeSw ? Boolean(customSizeSw.value) : true;
+        const refImgSlot = customSizeSw ? null : (mediaWidgets.find((m) => m.kind === "image") || null);
+        const wfKey = curWf?.id || st.activeWorkflowId || "";
+        const followRef = Boolean(refImgSlot) && st.dimFollowRef[wfKey] !== false;
+        const refDims = followRef ? getRefImageDims(refImgSlot) : null;
+        if (followRef && refDims) {
+          const tierObj = tiers.find((t) => t.id === (det.matchedTier || det.fallbackTier)) || tiers[0];
+          const [fw, fh] = computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW);
+          if (fw !== curW || fh !== curH) {
+            setWidgetVal(widthW, fw, false);
+            setWidgetVal(heightW, fh, false);
+            curW = fw;
+            curH = fh;
+            det = detectRatioAndClarity(curW, curH, isVideoWf, alignStep);
+          }
+        }
+
+        if (customSizeSw) {
+          const swKey = `${customSizeSw.nodeId}:${customSizeSw.widgetName}`;
+          htmlParts.push(`
             <div class="easy-field">
-              <label class="easy-lbl">${esc(widthW.label || "宽度")}</label>
-              <input type="number" class="easy-input" data-wkey="${widthW.nodeId}:${esc(widthW.widgetName)}" value="${esc(widthW.value ?? 1024)}" step="${widthW.options.step || 16}" min="${widthW.options.min ?? 64}" max="${widthW.options.max ?? 8192}">
+              <span class="easy-lbl">${isZh() ? "输出画面尺寸" : "Output Size"}</span>
+              <div class="easy-pill-choices">
+                <button type="button" class="easy-choice-pill ${!customSizeEnabled ? "active" : ""}" data-bool-set-key="${esc(swKey)}" data-bool-val="0">${isZh() ? "跟随参考图比例（推荐）" : "Match Reference"}</button>
+                <button type="button" class="easy-choice-pill ${customSizeEnabled ? "active" : ""}" data-bool-set-key="${esc(swKey)}" data-bool-val="1">${isZh() ? "自定义比例与清晰度" : "Custom Ratio & Size"}</button>
+              </div>
+            </div>
+          `);
+        }
+
+        if (customSizeEnabled) {
+          const refBtnHtml = refImgSlot ? `
+            <button type="button" class="easy-ratio-btn ${followRef ? "active" : ""}" data-dim-ratio="ref">
+              <span class="easy-ratio-shape" style="width:12px;height:12px;border-style:dashed"></span>
+              <span class="easy-ratio-name">${isZh() ? "跟随原图" : "Match Image"}</span>
+              <span class="easy-ratio-code">${isZh() ? "不裁剪" : "no crop"}</span>
+            </button>
+          ` : "";
+          const ratioBtnsHtml = refBtnHtml + EASY_RATIO_SPECS.map((sp) => `
+            <button type="button" class="easy-ratio-btn ${!followRef && det.matchedRatio === sp.id ? "active" : ""}" data-dim-ratio="${sp.id}">
+              <span class="easy-ratio-shape" style="width:${sp.wBox}px;height:${sp.hBox}px"></span>
+              <span class="easy-ratio-name">${esc(isZh() ? sp.nameZh : sp.nameEn)}</span>
+              <span class="easy-ratio-code">${sp.id}</span>
+            </button>
+          `).join("");
+
+          const clarityCardsHtml = tiers.map((t) => `
+            <button type="button" class="easy-clarity-card ${det.matchedTier === t.id ? "active" : ""}" data-dim-clarity="${t.id}">
+              <div class="easy-card-title">${esc(t.title)}</div>
+              <div class="easy-card-sub">${esc(t.sub)}</div>
+            </button>
+          `).join("");
+
+          const pxReadout = `${curW} × ${curH}${(!followRef && !det.matchedRatio) ? (isZh() ? "（自定义）" : " (custom)") : ""}`;
+          const cropWarn = (refImgSlot && !followRef && String(refImgSlot.value || "").trim())
+            ? (() => {
+                const rd = getRefImageDims(refImgSlot);
+                if (!rd) return "";
+                const diff = Math.abs(Math.log((rd.w / rd.h) / (curW / curH)));
+                return diff > 0.08
+                  ? `<div class="easy-mp-warn">${esc(isZh() ? "所选比例与参考图不一致，参考图会被裁掉一部分。" : "Ratio differs from the reference image; part of it will be cropped.")}</div>`
+                  : "";
+              })()
+            : "";
+          htmlParts.push(`
+            <div class="easy-field">
+              <div class="easy-field-head">
+                <span class="easy-lbl">${isZh() ? "画面比例" : "Aspect Ratio"}</span>
+                <span style="font:500 11.5px var(--mono);color:var(--muted)">${esc(pxReadout)}</span>
+              </div>
+              <div class="easy-ratio-grid" style="grid-template-columns:repeat(${refImgSlot ? 6 : 5},minmax(0,1fr))">${ratioBtnsHtml}</div>
+              ${cropWarn}
             </div>
             <div class="easy-field">
-              <label class="easy-lbl">${esc(heightW.label || "高度")}</label>
-              <input type="number" class="easy-input" data-wkey="${heightW.nodeId}:${esc(heightW.widgetName)}" value="${esc(heightW.value ?? 1024)}" step="${heightW.options.step || 16}" min="${heightW.options.min ?? 64}" max="${heightW.options.max ?? 8192}">
+              <span class="easy-lbl">${isZh() ? "画面清晰度" : "Quality & Resolution"}</span>
+              <div class="easy-clarity-grid ${tiers.length >= 3 ? "cols-3" : ""}">${clarityCardsHtml}</div>
+            </div>
+          `);
+
+          advParts.push(`
+            <div class="easy-num-pair">
+              <div class="easy-field">
+                <label class="easy-lbl">${isZh() ? "自定义宽度（像素）" : "Custom Width (px)"}</label>
+                <input type="number" class="easy-input" data-wkey="${esc(wKeyStr)}" data-rerender-change="1" data-dim-custom="1" value="${esc(curW)}" step="${alignStep}" min="${widthW.options.min ?? 64}" max="${widthW.options.max ?? 8192}">
+              </div>
+              <div class="easy-field">
+                <label class="easy-lbl">${isZh() ? "自定义高度（像素）" : "Custom Height (px)"}</label>
+                <input type="number" class="easy-input" data-wkey="${esc(hKeyStr)}" data-rerender-change="1" data-dim-custom="1" value="${esc(curH)}" step="${alignStep}" min="${heightW.options.min ?? 64}" max="${heightW.options.max ?? 8192}">
+              </div>
+            </div>
+          `);
+        }
+        continue;
+      }
+
+      // 3b. 4-Step Acceleration Boolean -> Human-Intent "生成模式" Dual Cards
+      if (isTurboModeBoolWidget(w)) {
+        const isFast = Boolean(w.value);
+        htmlParts.push(`
+          <div class="easy-field">
+            <span class="easy-lbl">${isZh() ? "生成模式" : "Generation Mode"}</span>
+            <div class="easy-mode-grid">
+              <button type="button" class="easy-mode-card ${isFast ? "active" : ""}" data-bool-set-key="${esc(wkey)}" data-bool-val="1">
+                <div class="easy-card-top">
+                  <span class="easy-card-title">${isZh() ? "快速出片" : "Fast"}</span>
+                  <span class="easy-card-tag">${isZh() ? "推荐" : "Default"}</span>
+                </div>
+                <div class="easy-card-sub">${isZh() ? "速度快" : "Fastest"}</div>
+              </button>
+              <button type="button" class="easy-mode-card ${!isFast ? "active" : ""}" data-bool-set-key="${esc(wkey)}" data-bool-val="0">
+                <div class="easy-card-top">
+                  <span class="easy-card-title">${isZh() ? "标准精绘" : "Standard"}</span>
+                </div>
+                <div class="easy-card-sub">${isZh() ? "约 5 倍耗时" : "About 5× slower"}</div>
+              </button>
             </div>
           </div>
         `);
         continue;
       }
 
-      const wkey = `${w.nodeId}:${w.widgetName}`;
-      if (w.kind === "boolean") {
+      // 3c. Aspect Ratio Combo (ResolutionSelector) -> Visual Aspect Ratio Grid
+      if (w.kind === "combo" && (w.requestedName === "aspect_ratio" || w.widgetName === "aspect_ratio") && Array.isArray(w.options.values)) {
+        const vals = w.options.values;
+        const specByCode = new Map(EASY_RATIO_SPECS.map((s) => [s.id, s]));
+        const extraShapes = { "3:2": [15, 10, "横版", "Photo"], "2:3": [10, 15, "竖版", "Portrait"] };
+        if (vals.length <= 7 && vals.every((v) => /^\d+:\d+/.test(String(v)))) {
+          const btns = vals.map((v) => {
+            const code = String(v).split(/\s+/)[0];
+            const sp = specByCode.get(code);
+            const ex = extraShapes[code];
+            const wb = sp ? sp.wBox : (ex ? ex[0] : 13);
+            const hb = sp ? sp.hBox : (ex ? ex[1] : 13);
+            const nm = sp ? (isZh() ? sp.nameZh : sp.nameEn) : (ex ? (isZh() ? ex[2] : ex[3]) : code);
+            return `
+              <button type="button" class="easy-ratio-btn ${String(w.value) === String(v) ? "active" : ""}" data-combo-key="${esc(wkey)}" data-val="${esc(v)}">
+                <span class="easy-ratio-shape" style="width:${wb}px;height:${hb}px"></span>
+                <span class="easy-ratio-name">${esc(nm)}</span>
+                <span class="easy-ratio-code">${esc(code)}</span>
+              </button>
+            `;
+          }).join("");
+          htmlParts.push(`
+            <div class="easy-field">
+              <span class="easy-lbl">${esc(cleanLbl)}</span>
+              <div class="easy-ratio-grid" style="grid-template-columns:repeat(${Math.min(5, vals.length)},minmax(0,1fr))">${btns}</div>
+            </div>
+          `);
+          continue;
+        }
+      }
+
+      // 3d. Megapixel Widget -> Beginner Clarity Tier Cards (+ Custom MP Box in 更多设置)
+      if (isMegapixelWidget(w)) {
+        const fallbackMp = isVideoWf ? 0.8 : 1;
+        const curMp = Number(w.value ?? fallbackMp);
+        const minMp = isVideoWf
+          ? (typeof w.options.min === "number" ? Math.min(w.options.min, 0.2) : 0.2)
+          : (typeof w.options.min === "number" ? Math.min(w.options.min, 0.25) : 0.25);
+        const maxMp = typeof w.options.max === "number" ? w.options.max : 16;
+        const tierCards = isVideoWf
+          ? [
+              { val: 0.4, title: isZh() ? "流畅标清" : "480p", sub: isZh() ? "480p · 省显存速度快" : "Fast & light" },
+              { val: 0.6, title: isZh() ? "均衡清晰" : "576p", sub: isZh() ? "576p · 速度画质均衡" : "Balanced" },
+              { val: 0.8, title: isZh() ? "高清画质" : "720p HD", sub: isZh() ? "720p · 细节清晰" : "Sharp HD" },
+              { val: 1.0, title: isZh() ? "超清画质" : "768p", sub: isZh() ? "768p · 需较大显存" : "Max native" },
+            ]
+          : [
+              { val: 1, title: isZh() ? "标准画质" : "Standard 1K", sub: isZh() ? "1K · 快速出图" : "1 MP" },
+              { val: 2, title: isZh() ? "高清画质" : "High 2K", sub: isZh() ? "2K · 细节清晰" : "2 MP" },
+              { val: 4, title: isZh() ? "超清精绘" : "Ultra 4K", sub: isZh() ? "4K · 大图高细节" : "4 MP" },
+            ].filter((it) => it.val >= minMp - 1e-6 && it.val <= maxMp + 1e-6);
+
+        const cardsHtml = tierCards.map((it) => `
+          <button type="button" class="easy-clarity-card ${Math.abs(curMp - it.val) < 0.04 ? "active" : ""}" data-mp-key="${esc(wkey)}" data-mp-val="${it.val}">
+            <div class="easy-card-title">${esc(it.title)}</div>
+            <div class="easy-card-sub">${esc(it.sub)}</div>
+          </button>
+        `).join("");
+        const showOverVideoCeiling = isVideoWf && Number.isFinite(curMp) && curMp > 1.05;
+        const warnTxt = isZh()
+          ? "当前清晰度超出视频模型 768p 舒适上限，耗时将大幅增加且容易显存不足。"
+          : "Above the 768p native video canvas ceiling; step time grows rapidly and may exhaust VRAM.";
+        htmlParts.push(`
+          <div class="easy-field">
+            <span class="easy-lbl">${esc(cleanLbl)}</span>
+            <div class="easy-clarity-grid ${!isVideoWf && tierCards.length === 3 ? "cols-3" : ""}">${cardsHtml}</div>
+            ${isVideoWf ? `<div class="easy-mp-warn" data-mp-warn="${esc(wkey)}" ${showOverVideoCeiling ? "" : "hidden"}>${esc(warnTxt)}</div>` : ""}
+          </div>
+        `);
+        advParts.push(`
+          <div class="easy-field">
+            <div class="easy-field-head">
+              <label class="easy-lbl">${isZh() ? "自定义清晰度（百万像素）" : "Custom Megapixels"}</label>
+              <span data-mp-readout="${esc(wkey)}" style="font:600 11.5px var(--mono);color:var(--y)">${Number.isFinite(curMp) ? curMp : fallbackMp} MP</span>
+            </div>
+            <input type="number" class="easy-input" data-wkey="${esc(wkey)}" data-rerender-change="1" ${isVideoWf ? 'data-video-mp="1"' : ""} value="${esc(w.value ?? fallbackMp)}" step="${isVideoWf ? 0.05 : 0.1}" min="${minMp}" max="${maxMp}">
+          </div>
+        `);
+        continue;
+      }
+
+      // 3e. Video Duration (Seconds OR Frame Count unified into Seconds Pills!)
+      if (isDurationSecondsWidget(w, isVideoWf) || isFrameLengthWidget(w, isVideoWf)) {
+        const isFrames = isFrameLengthWidget(w, isVideoWf);
+        const fps = isFrames ? resolveWorkflowFps(prof, curWf, st.widgets) : 24;
+        const curSec = isFrames
+          ? framesToDisplaySeconds(w.value ?? 81, fps)
+          : Math.max(1, Number(w.value ?? 5));
+        const nativeSec = nativeVideoSeconds(prof, curWf);
+        const pillSecs = nativeSec <= 5 ? [3, 5] : [3, 5, 8];
+        const pillsHtml = pillSecs.map((sec) => {
+          const active = Math.abs(curSec - sec) <= 0.35;
+          const lblTxt = isZh() ? `${sec} 秒${sec === 5 ? "（推荐）" : ""}` : `${sec}s${sec === 5 ? " (Best)" : ""}`;
+          return `<button type="button" class="easy-choice-pill ${active ? "active" : ""}" data-dur-key="${esc(wkey)}" data-dur-sec="${sec}" data-dur-frames="${isFrames ? "1" : "0"}" data-dur-fps="${fps}">${esc(lblTxt)}</button>`;
+        }).join("");
+        const overSafe = curSec > nativeSec + 0.2;
+        const durWarnTxt = isZh()
+          ? `超过 ${nativeSec} 秒后人物容易变形、动作失效，耗时成倍增加。`
+          : `Beyond ${nativeSec}s, subjects may deform and motion may fail; render time grows sharply.`;
         htmlParts.push(`
           <div class="easy-field">
             <div class="easy-field-head">
-              <span class="easy-lbl">${esc(w.label)}</span>
+              <span class="easy-lbl">${isZh() ? "视频时长" : "Video Duration"}</span>
+              <span style="font:600 11.5px var(--mono);color:var(--y)">${esc(isZh() ? `${curSec} 秒` : `${curSec}s`)}</span>
+            </div>
+            <div class="easy-pill-choices">${pillsHtml}</div>
+            ${overSafe ? `<div class="easy-mp-warn">${esc(durWarnTxt)}</div>` : ""}
+          </div>
+        `);
+        if (isFrames) {
+          advParts.push(`
+            <div class="easy-field">
+              <label class="easy-lbl">${isZh() ? `自定义视频总帧数（约 ${fps} 帧/秒）` : `Custom Frame Count (~${fps} fps)`}</label>
+              <input type="number" class="easy-input" data-wkey="${esc(wkey)}" data-rerender-change="1" value="${esc(w.value ?? 81)}" step="${w.options.step || 4}" min="${w.options.min ?? 9}" max="${w.options.max ?? 481}">
+            </div>
+          `);
+        } else {
+          advParts.push(`
+            <div class="easy-field">
+              <label class="easy-lbl">${isZh() ? "自定义视频时长（秒）" : "Custom Duration (s)"}</label>
+              <input type="number" class="easy-input" data-wkey="${esc(wkey)}" data-rerender-change="1" value="${esc(w.value ?? 5)}" step="${w.options.step || 1}" min="${w.options.min ?? 1}" max="${w.options.max ?? 30}">
+            </div>
+          `);
+        }
+        continue;
+      }
+
+      // 3f. 0..1 Redraw / Control Strength -> 3-Tier Buttons + Percentage Slider
+      if (isUnitStrengthWidget(w)) {
+        const rawNum = Number(w.value ?? 0.75);
+        const curFloat = Number.isFinite(rawNum) ? Math.min(1, Math.max(0.05, rawNum)) : 0.75;
+        const pct = Math.round(curFloat * 100);
+        const isCtrl = /跟随|control|strength/i.test(`${w.label || ""} ${w.requestedName || ""}`);
+        const tiers = isCtrl
+          ? [
+              { val: 0.5, label: isZh() ? "轻度参考" : "Light" },
+              { val: 0.8, label: isZh() ? "均衡跟随" : "Balanced" },
+              { val: 1.0, label: isZh() ? "严格跟随" : "Strict" },
+            ]
+          : [
+              { val: 0.35, label: isZh() ? "微调细节" : "Subtle" },
+              { val: 0.65, label: isZh() ? "适中改绘" : "Balanced" },
+              { val: 0.85, label: isZh() ? "大幅重绘" : "Strong" },
+            ];
+        const tierBtns = tiers.map((t) =>
+          `<button type="button" class="easy-choice-pill ${Math.abs(curFloat - t.val) <= 0.08 ? "active" : ""}" data-unit-pill="${esc(wkey)}" data-unit-val="${t.val}">${esc(t.label)}</button>`
+        ).join("");
+        htmlParts.push(`
+          <div class="easy-field">
+            <div class="easy-field-head">
+              <span class="easy-lbl">${esc(cleanLbl)}</span>
+              <span data-unit-readout="${esc(wkey)}" style="font:600 11.5px var(--mono);color:var(--y)">${pct}%</span>
+            </div>
+            <div class="easy-pill-choices">${tierBtns}</div>
+            <input type="range" class="easy-range-slider" data-unit-slider="${esc(wkey)}" min="10" max="100" step="5" value="${pct}">
+          </div>
+        `);
+        continue;
+      }
+
+      // 3g. Generic Widget Renderer (routed either to primary form or to collapsible 更多设置)
+      const targetBucket = isSecondaryMoreSettingWidget(w) ? advParts : htmlParts;
+
+      if (w.kind === "boolean") {
+        targetBucket.push(`
+          <div class="easy-field">
+            <div class="easy-field-head">
+              <span class="easy-lbl">${esc(cleanLbl)}</span>
               <button type="button" class="easy-switch-btn" data-bool-key="${esc(wkey)}" role="switch" aria-checked="${Boolean(w.value)}">
                 <span class="easy-switch-track ${w.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
               </button>
@@ -4629,58 +5416,54 @@
           const pills = items.map((it) =>
             `<button type="button" class="easy-choice-pill ${String(w.value) === String(it.value) ? "active" : ""}" data-combo-key="${esc(wkey)}" data-val="${esc(it.value)}" title="${esc(it.value)}">${esc(it.shortLabel)}</button>`
           ).join("");
-          htmlParts.push(`
+          targetBucket.push(`
             <div class="easy-field">
               <div class="easy-field-head">
-                <span class="easy-lbl">${esc(w.label)}</span>
-                ${curItem?.badge ? `<span style="font:600 11.5px var(--mono);color:var(--y)">${esc(curItem.badge)}</span>` : ""}
+                <span class="easy-lbl">${esc(cleanLbl)}</span>
               </div>
               <div class="easy-pill-choices">${pills}</div>
             </div>
           `);
         } else {
           const opts = items.map((it) =>
-            `<option value="${esc(it.value)}" ${String(w.value) === String(it.value) ? "selected" : ""}>${esc(it.fullLabel)}</option>`
+            `<option value="${esc(it.value)}" ${String(w.value) === String(it.value) ? "selected" : ""}>${esc(it.shortLabel || it.fullLabel)}</option>`
           ).join("");
-          htmlParts.push(`
+          targetBucket.push(`
             <div class="easy-field">
-              <div class="easy-field-head">
-                <label class="easy-lbl">${esc(w.label)}</label>
-                ${curItem?.badge ? `<span style="font:600 11.5px var(--mono);color:var(--y)">${esc(curItem.badge)}</span>` : ""}
-              </div>
+              <label class="easy-lbl">${esc(cleanLbl)}</label>
               <select class="easy-select" data-select-key="${esc(wkey)}" title="${esc(curItem?.value || "")}">${opts}</select>
             </div>
           `);
         }
       } else if (w.kind === "combo" && Array.isArray(w.options.values)) {
         const vals = w.options.values;
-        const shortPills = vals.length <= 7 && vals.every((v) => String(v).length <= 16);
+        const mapped = vals.map((v) => ({ raw: v, disp: formatComboOptionDisplay(w, v) }));
+        const shortPills = mapped.length <= 7 && mapped.every((it) => it.disp.length <= 18);
         if (shortPills) {
-          const pills = vals.map((v) => {
-            const disp = String(v).replace(/\s*\([^)]*\)\s*$/, "");
-            return `<button type="button" class="easy-choice-pill ${String(w.value) === String(v) ? "active" : ""}" data-combo-key="${esc(wkey)}" data-val="${esc(v)}">${esc(disp)}</button>`;
-          }).join("");
-          htmlParts.push(`
+          const pills = mapped.map((it) =>
+            `<button type="button" class="easy-choice-pill ${String(w.value) === String(it.raw) ? "active" : ""}" data-combo-key="${esc(wkey)}" data-val="${esc(it.raw)}">${esc(it.disp)}</button>`
+          ).join("");
+          targetBucket.push(`
             <div class="easy-field">
-              <span class="easy-lbl">${esc(w.label)}</span>
+              <span class="easy-lbl">${esc(cleanLbl)}</span>
               <div class="easy-pill-choices">${pills}</div>
             </div>
           `);
         } else {
-          const opts = vals.map((v) => `<option value="${esc(v)}" ${String(w.value) === String(v) ? "selected" : ""}>${esc(v)}</option>`).join("");
-          htmlParts.push(`
+          const opts = mapped.map((it) => `<option value="${esc(it.raw)}" ${String(w.value) === String(it.raw) ? "selected" : ""}>${esc(it.disp)}</option>`).join("");
+          targetBucket.push(`
             <div class="easy-field">
-              <label class="easy-lbl">${esc(w.label)}</label>
+              <label class="easy-lbl">${esc(cleanLbl)}</label>
               <select class="easy-select" data-select-key="${esc(wkey)}">${opts}</select>
             </div>
           `);
         }
       } else if (w.kind === "seed") {
         const locked = Boolean(st.seedLocked[wkey]);
-        htmlParts.push(`
+        targetBucket.push(`
           <div class="easy-field">
             <div class="easy-field-head">
-              <label class="easy-lbl">${esc(w.label || "随机种子")}</label>
+              <label class="easy-lbl">${esc(cleanLbl || (isZh() ? "固定画面编号" : "Seed"))}</label>
               <label class="ntf-chk-lbl" style="font-size:12px">
                 <input type="checkbox" data-seed-lock="${esc(wkey)}" ${locked ? "" : "checked"}>
                 <span>${isZh() ? "每次随机" : "Randomize"}</span>
@@ -4689,70 +5472,62 @@
             <input type="number" class="easy-input" data-wkey="${esc(wkey)}" value="${esc(w.value ?? 1)}" ${locked ? "" : "disabled"}>
           </div>
         `);
-      } else if (isMegapixelWidget(w)) {
-        const isVideoWf = isVideoWorkflowContext(prof, curWf, st.widgets);
-        const fallbackMp = isVideoWf ? 0.8 : 1;
-        const curMp = Number(w.value ?? fallbackMp);
-        const minMp = isVideoWf
-          ? (typeof w.options.min === "number" ? Math.min(w.options.min, 0.2) : 0.2)
-          : (typeof w.options.min === "number" ? Math.min(w.options.min, 0.25) : 0.25);
-        const maxMp = typeof w.options.max === "number" ? w.options.max : 16;
-        const presetItems = isVideoWf
-          ? [
-              { val: 0.4, label: "0.4 MP · 480p" },
-              { val: 0.6, label: "0.6 MP · 576p" },
-              { val: 0.8, label: isZh() ? "0.8 MP · 高清" : "0.8 MP · HD" },
-              { val: 1.0, label: "1.0 MP · 768p" },
-            ]
-          : [0.5, 1, 2, 4, 8, 16].map((v) => ({ val: v, label: `${v} MP` }));
-        const candidates = presetItems.filter((it) => it.val >= minMp - 1e-6 && it.val <= maxMp + 1e-6);
-        const pillsHtml = candidates.map((it) =>
-          `<button type="button" class="easy-choice-pill ${Math.abs(curMp - it.val) < 0.02 ? "active" : ""}" data-mp-key="${esc(wkey)}" data-mp-val="${it.val}">${esc(it.label)}</button>`
-        ).join("");
-        const showOverVideoCeiling = isVideoWf && Number.isFinite(curMp) && curMp > 1.05;
-        const warnTxt = isZh()
-          ? "超出视频模型 1.0 MP (768p) 原生画布上限，单步采样耗时将成倍增加且易耗尽显存。"
-          : "Above the 1.0 MP (768p) native video canvas ceiling; step time grows quadratically and may exhaust VRAM.";
-        htmlParts.push(`
-          <div class="easy-field">
-            <div class="easy-field-head">
-              <label class="easy-lbl">${esc(w.label)}</label>
-              <span data-mp-readout="${esc(wkey)}" style="font:600 11.5px var(--mono);color:var(--y)">${Number.isFinite(curMp) ? curMp : fallbackMp} MP</span>
-            </div>
-            <div class="easy-pill-choices">${pillsHtml}</div>
-            <input type="number" class="easy-input" data-wkey="${esc(wkey)}" ${isVideoWf ? 'data-video-mp="1"' : ""} value="${esc(w.value ?? fallbackMp)}" step="${isVideoWf ? 0.05 : 0.1}" min="${minMp}" max="${maxMp}">
-            ${isVideoWf ? `<div class="easy-mp-warn" data-mp-warn="${esc(wkey)}" ${showOverVideoCeiling ? "" : "hidden"}>${esc(warnTxt)}</div>` : ""}
-          </div>
-        `);
       } else if (w.kind === "number") {
         const isFloat = !Number.isInteger(Number(w.value)) || ["denoise", "cfg", "megapixels", "strength"].includes(w.requestedName);
-        htmlParts.push(`
+        targetBucket.push(`
           <div class="easy-field">
-            <label class="easy-lbl">${esc(w.label)}</label>
+            <label class="easy-lbl">${esc(cleanLbl)}</label>
             <input type="number" class="easy-input" data-wkey="${esc(wkey)}" value="${esc(w.value ?? 0)}" step="${w.options.step || (isFloat ? 0.05 : 1)}" ${w.options.min != null ? `min="${w.options.min}"` : ""} ${w.options.max != null ? `max="${w.options.max}"` : ""}>
           </div>
         `);
       } else if (w.kind === "multiline") {
-        htmlParts.push(`
+        const ph = isNegativePromptWidget(w)
+          ? (isZh() ? "填写不希望出现在画面里的元素（可留空）…" : "Things to avoid (optional)…")
+          : "";
+        targetBucket.push(`
           <div class="easy-field">
-            <label class="easy-lbl">${esc(w.label)}</label>
-            <textarea class="easy-textarea" rows="2" data-text-key="${esc(wkey)}">${esc(w.value ?? "")}</textarea>
+            <label class="easy-lbl">${esc(cleanLbl)}</label>
+            <textarea class="easy-textarea" rows="2" data-text-key="${esc(wkey)}" ${ph ? `placeholder="${esc(ph)}"` : ""}>${esc(w.value ?? "")}</textarea>
           </div>
         `);
       } else {
-        htmlParts.push(`
+        targetBucket.push(`
           <div class="easy-field">
-            <label class="easy-lbl">${esc(w.label)}</label>
+            <label class="easy-lbl">${esc(cleanLbl)}</label>
             <input type="text" class="easy-input" data-text-key="${esc(wkey)}" value="${esc(w.value ?? "")}">
           </div>
         `);
       }
     }
 
+    if (advParts.length > 0) {
+      const anySeedLocked = st.widgets.some((w) => w.kind === "seed" && st.seedLocked[`${w.nodeId}:${w.widgetName}`]);
+      const advSummary = isZh()
+        ? `${anySeedLocked ? "已固定画面编号" : "每次随机画面"} · ${st.easyAdvOpen ? "收起 ▴" : "展开微调 ▾"}`
+        : `${anySeedLocked ? "Fixed seed" : "Random seed"} · ${st.easyAdvOpen ? "Hide ▴" : "More ▾"}`;
+      htmlParts.push(`
+        <div class="easy-adv-box">
+          <button type="button" class="easy-adv-toggle" id="easy-adv-toggle-btn" aria-expanded="${Boolean(st.easyAdvOpen)}">
+            <span class="easy-adv-title">${isZh() ? "更多设置" : "More Settings"}</span>
+            <span class="easy-adv-summary">${esc(advSummary)}</span>
+          </button>
+          ${st.easyAdvOpen ? `<div class="easy-adv-body">${advParts.join("")}</div>` : ""}
+        </div>
+      `);
+    }
+
     formEl.innerHTML = htmlParts.join("");
 
     // Bind events
     const findByKey = (k) => st.widgets.find((w) => `${w.nodeId}:${w.widgetName}` === k);
+
+    const advToggleBtn = $("easy-adv-toggle-btn");
+    if (advToggleBtn) {
+      advToggleBtn.onclick = () => {
+        st.easyAdvOpen = !st.easyAdvOpen;
+        renderEasyControls();
+      };
+    }
 
     const mainTa = $("easy-main-prompt");
     const updateEnhHintDom = () => {
@@ -4810,6 +5585,22 @@
       };
     }
 
+    formEl.querySelectorAll("[data-clear-ref]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.clearRef);
+        const mw = mediaWidgets[idx];
+        if (!mw) return;
+        const wkey = `${mw.nodeId}:${mw.widgetName}`;
+        clearSlotUploadedThumb(wkey);
+        if (st.openAssetSlotIdx === idx) st.openAssetSlotIdx = -1;
+        if (st.mobilePickerSlotIdx === idx) st.mobilePickerSlotIdx = -1;
+        st.easyFormWarn = "";
+        st.missingReqSlotKey = "";
+        setWidgetVal(mw, "", true);
+      };
+    });
+
     formEl.querySelectorAll("[data-ref-idx]").forEach((card) => {
       const idx = Number(card.dataset.refIdx);
       const mw = mediaWidgets[idx];
@@ -4844,6 +5635,86 @@
       bindSlotFileInputs(formEl, mediaWidgets);
     }
 
+    if (widthW && heightW) {
+      const alignStep = Math.max(16, Number(widthW.options?.step) || 16, Number(heightW.options?.step) || 16);
+      const applyDimPreset = (nextRatio, nextTier) => {
+        const wfKey = curWf?.id || st.activeWorkflowId || "";
+        if (nextRatio === "ref") {
+          st.dimFollowRef[wfKey] = true;
+          renderEasyControls();
+          return;
+        }
+        if (nextRatio) st.dimFollowRef[wfKey] = false;
+        const curW = Number(widthW.value ?? (isVideoWf ? 832 : 1024));
+        const curH = Number(heightW.value ?? (isVideoWf ? 480 : 1024));
+        const det = detectRatioAndClarity(curW, curH, isVideoWf, alignStep);
+        const tiers = getDimensionClarityTiers(isVideoWf, alignStep);
+        const tId = nextTier || det.matchedTier || det.fallbackTier || tiers[0].id;
+        const tierObj = tiers.find((t) => t.id === tId) || tiers[0];
+        const refSlot = mediaWidgets.find((m) => m.kind === "image") || null;
+        const followNow = !nextRatio && refSlot && !otherWidgets.some(isCustomSizeSwitchWidget) && st.dimFollowRef[wfKey] !== false;
+        const refDims = followNow ? getRefImageDims(refSlot) : null;
+        let pair;
+        if (refDims) {
+          pair = computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW);
+        } else {
+          const rId = nextRatio || det.matchedRatio || det.fallbackRatio || "16:9";
+          pair = tierObj.dims[rId] || tierObj.dims["1:1"];
+        }
+        const wNext = snapDimToStep(pair[0], alignStep, widthW.options.min ?? 64, widthW.options.max ?? 8192);
+        const hNext = snapDimToStep(pair[1], alignStep, heightW.options.min ?? 64, heightW.options.max ?? 8192);
+        setWidgetVal(widthW, wNext, false);
+        setWidgetVal(heightW, hNext, true);
+      };
+      formEl.querySelectorAll("[data-dim-ratio]").forEach((btn) => {
+        btn.onclick = () => applyDimPreset(btn.dataset.dimRatio, "");
+      });
+      formEl.querySelectorAll("[data-dim-clarity]").forEach((btn) => {
+        btn.onclick = () => applyDimPreset("", btn.dataset.dimClarity);
+      });
+    }
+
+    formEl.querySelectorAll("[data-dur-key]").forEach((pill) => {
+      pill.onclick = () => {
+        const w = findByKey(pill.dataset.durKey);
+        if (!w) return;
+        const sec = Number(pill.dataset.durSec);
+        if (!Number.isFinite(sec)) return;
+        if (pill.dataset.durFrames === "1") {
+          const fps = Number(pill.dataset.durFps) || 24;
+          setWidgetVal(w, secondsToAlignedFrames(sec, fps), true);
+        } else {
+          setWidgetVal(w, sec, true);
+        }
+      };
+    });
+
+    formEl.querySelectorAll("[data-unit-pill]").forEach((pill) => {
+      pill.onclick = () => {
+        const w = findByKey(pill.dataset.unitPill);
+        if (!w) return;
+        const v = Number(pill.dataset.unitVal);
+        if (Number.isFinite(v)) setWidgetVal(w, v, true);
+      };
+    });
+
+    formEl.querySelectorAll("[data-unit-slider]").forEach((rng) => {
+      rng.oninput = () => {
+        const w = findByKey(rng.dataset.unitSlider);
+        if (!w) return;
+        const pct = Number(rng.value);
+        if (!Number.isFinite(pct)) return;
+        const v = Number((pct / 100).toFixed(2));
+        const k = cssEsc(rng.dataset.unitSlider);
+        const ro = formEl.querySelector(`[data-unit-readout="${k}"]`);
+        if (ro) ro.textContent = `${pct}%`;
+        formEl.querySelectorAll(`[data-unit-pill="${k}"]`).forEach((p) => {
+          p.classList.toggle("active", Math.abs(v - Number(p.dataset.unitVal)) <= 0.08);
+        });
+        setWidgetVal(w, v, false);
+      };
+    });
+
     formEl.querySelectorAll("[data-mp-key]").forEach((pill) => {
       pill.onclick = () => {
         const w = findByKey(pill.dataset.mpKey);
@@ -4860,6 +5731,13 @@
       };
     });
 
+    formEl.querySelectorAll("[data-bool-set-key]").forEach((btn) => {
+      btn.onclick = () => {
+        const w = findByKey(btn.dataset.boolSetKey);
+        if (w) setWidgetVal(w, btn.dataset.boolVal === "1", true);
+      };
+    });
+
     formEl.querySelectorAll("[data-combo-key]").forEach((pill) => {
       pill.onclick = () => {
         const w = findByKey(pill.dataset.comboKey);
@@ -4870,7 +5748,7 @@
     formEl.querySelectorAll("[data-select-key]").forEach((sel) => {
       sel.onchange = () => {
         const w = findByKey(sel.dataset.selectKey);
-        if (w) setWidgetVal(w, sel.value, isVideoDecoderWidget(w));
+        if (w) setWidgetVal(w, sel.value, isVideoDecoderWidget(w) || sel.dataset.selectKey.endsWith(":stage_1"));
       };
     });
 
@@ -4890,7 +5768,7 @@
         const ro = formEl.querySelector(`[data-mp-readout="${k}"]`);
         if (ro) ro.textContent = `${n} MP`;
         formEl.querySelectorAll(`[data-mp-key="${k}"]`).forEach((p) => {
-          p.classList.toggle("active", Math.abs(n - Number(p.dataset.mpVal)) < 0.02);
+          p.classList.toggle("active", Math.abs(n - Number(p.dataset.mpVal)) < 0.04);
         });
         const warnEl = formEl.querySelector(`[data-mp-warn="${k}"]`);
         if (warnEl) warnEl.hidden = !(n > 1.05);
@@ -4904,7 +5782,10 @@
         const n = Number(inp.value);
         if (!Number.isNaN(n)) {
           syncMpUi(n);
-          setWidgetVal(w, n, false);
+          if (inp.dataset.dimCustom === "1") {
+            st.dimFollowRef[curWf?.id || st.activeWorkflowId || ""] = false;
+          }
+          setWidgetVal(w, n, inp.dataset.rerenderChange === "1");
         }
       };
     });
@@ -4963,6 +5844,8 @@
       setSlotUploadedThumb(wkey, localUrl);
       st.openAssetSlotIdx = -1;
       st.mobilePickerSlotIdx = -1;
+      if ("easyFormWarn" in st) st.easyFormWarn = "";
+      if ("missingReqSlotKey" in st) st.missingReqSlotKey = "";
       setWidgetVal(mw, uploadedName, true);
       refreshAssetLibrary();
     } catch (err) {
@@ -5035,6 +5918,8 @@
           clearSlotUploadedThumb(`${mw.nodeId}:${mw.widgetName}`);
           st.openAssetSlotIdx = -1;
           st.mobilePickerSlotIdx = -1;
+          st.easyFormWarn = "";
+          st.missingReqSlotKey = "";
           setWidgetVal(mw, item.filename, true);
         } else {
           applyArchivedAssetToWidget(mw, item);
@@ -5069,7 +5954,7 @@
       if (enhancerWidget) {
         mobEnhWrap.innerHTML = `
           <button type="button" class="easy-switch-btn" id="easy-mob-enh-btn">
-            <span>${isZh() ? "提示词增强" : "Enhancer"}</span>
+            <span>${isZh() ? "自动润色" : "Auto-Polish"}</span>
             <span class="easy-switch-track ${enhancerWidget.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
           </button>
         `;
@@ -5102,6 +5987,30 @@
       return;
     }
     flushPendingBridgeWrites(true);
+    // Re-render once so a reference-image size probe that finished while typing is applied before submit.
+    if (st.mode === "easy") renderEasyControls();
+    const profPre = activeProfileObj();
+    const curWfPre = profPre?.workflows?.find((w) => w.id === st.activeWorkflowId) || profPre?.workflows?.[0] || null;
+    const mediaWidgetsPre = st.widgets.filter(isMediaWidget);
+    for (let i = 0; i < mediaWidgetsPre.length; i += 1) {
+      const mw = mediaWidgetsPre[i];
+      if (!String(mw.value || "").trim() && !isOptionalMediaSlot(profPre, curWfPre, mediaWidgetsPre, mw)) {
+        const slotTitle = getSlotDisplayTitle(mw, mediaWidgetsPre, i, false);
+        st.missingReqSlotKey = `${mw.nodeId}:${mw.widgetName}`;
+        st.easyFormWarn = isZh()
+          ? `请先选择「${slotTitle}」后再运行`
+          : `Please select "${slotTitle}" before running.`;
+        renderEasyControls();
+        if (typeof window.showToast === "function") window.showToast(st.easyFormWarn);
+        return;
+      }
+    }
+    if (st.easyFormWarn || st.missingReqSlotKey) {
+      st.easyFormWarn = "";
+      st.missingReqSlotKey = "";
+      syncEasyFormWarnBanner();
+    }
+
     const bridge = getBridge();
     if (!bridge || !bridge.isReady()) {
       alert(isZh() ? "ComfyUI 引擎正在完成初始化，请稍候 1~2 秒再试" : "ComfyUI engine is still initializing, please retry in a moment.");
@@ -5115,10 +6024,14 @@
     try {
       const prof = activeProfileObj();
       const curWf = prof?.workflows?.find((w) => w.id === st.activeWorkflowId) || prof?.workflows?.[0] || null;
-      const mediaWidgets = st.widgets.filter((w) => w.kind === "image" || w.kind === "video");
+      const mediaWidgets = st.widgets.filter(isMediaWidget);
       const enhancerWidget = st.widgets.find(isEnhancerWidget) || null;
       const mainPrompt = st.widgets.find(isPrimaryPromptWidget) || null;
       const refTagSpec = resolveReferenceTagSpec(prof, curWf, mediaWidgets);
+      const bypassNodeIds = mediaWidgets
+        .filter((mw) => !String(mw.value || "").trim() && isOptionalMediaSlot(prof, curWf, mediaWidgets, mw))
+        .map((mw) => mw.nodeId);
+      const bypassNodeSet = new Set(bypassNodeIds.map((x) => String(x)));
 
       const seedTargets = st.widgets
         .filter((w) => w.kind === "seed" && !st.seedLocked[`${w.nodeId}:${w.widgetName}`])
@@ -5129,6 +6042,7 @@
       for (const w of st.widgets) {
         const wkey = `${w.nodeId}:${w.widgetName}`;
         if (w.kind === "seed" && unlockedSeedKeys.has(wkey)) continue;
+        if (isMediaWidget(w) && bypassNodeSet.has(String(w.nodeId))) continue;
         let effectiveVal = w.value;
         let restoreVal;
         if (
@@ -5157,6 +6071,7 @@
       const isEnhOff = Boolean(enhancerWidget && !enhancerWidget.value);
       const res = await bridge.compileAndSubmit({
         widgetValues,
+        bypassNodeIds,
         disableEnhancer: isEnhOff,
         randomizeSeeds: seedTargets.length > 0,
         randomizeEnhancerSeed: !isEnhOff,
@@ -5239,9 +6154,11 @@
     const previewUrl = asset.thumb_url || asset.url || `/_gate/archive/assets/${encodeURIComponent(asset.id)}`;
     const optimisticName = computeOptimisticStagedName(asset);
 
-    const hasMediaSlot = st.widgets.some((w) => w.kind === "image" || w.kind === "video");
-    if (hasMediaSlot) {
-      const mw = st.widgets.find((w) => w.kind === "image" || w.kind === "video");
+    const isVidAsset = isVideoMimeOrName(asset.mime, asset.filename);
+    const wantKind = isVidAsset ? "video" : "image";
+    const compatSlots = st.widgets.filter((w) => w.kind === wantKind || (!isVidAsset && w.kind === "video"));
+    if (compatSlots.length > 0) {
+      const mw = compatSlots.find((w) => !String(w.value || "").trim()) || compatSlots[0];
       await applyArchivedAssetToWidget(mw, asset);
     } else {
       const prof = activeProfileObj();
@@ -7905,6 +8822,9 @@
     st.seedLocked = {};
     st.openAssetSlotIdx = -1;
     st.mobilePickerSlotIdx = -1;
+    st.easyFormWarn = "";
+    st.missingReqSlotKey = "";
+    st.refDimsCache = {};
     st.pendingRefUpload = null;
     st.liveProgress = null;
     st.liveStage = null;
@@ -8135,6 +9055,8 @@
       st._libReqSeq = (st._libReqSeq || 0) + 1;
       st.openAssetSlotIdx = -1;
       st.mobilePickerSlotIdx = -1;
+      st.easyFormWarn = "";
+      st.missingReqSlotKey = "";
       st.pendingRefUpload = null;
       st.jobs = [];
       st.selectedJobId = "";
@@ -8144,8 +9066,8 @@
       st._heroStagesSig = "";
       st.libraryAssets = [];
       for (const w of st.widgets) {
-        if (w.kind === "image" || w.kind === "video") {
-          w.value = "";
+        if (isMediaWidget(w)) {
+          setWidgetVal(w, "", false);
         }
       }
       if (st.mode === "easy" && st.widgets.length) {

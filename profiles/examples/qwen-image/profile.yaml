@@ -120,16 +120,16 @@ workflows:
       - "提示词"
     - - 459
       - switch
-      - "提示词增强"
+      - "自动润色提示词"
     - - 13
       - aspect_ratio
-      - "画幅比例"
+      - "画面比例"
     - - 13
       - megapixels
-      - "画面清晰度 (百万像素 MP)"
+      - "画面清晰度"
     - - 459
       - seed
-      - "随机种子 (Seed)"
+      - "固定画面编号"
 - id: qwen21-t2i
   title: 高画质文生图（标准未蒸馏 INT8 · 官方模板）
   source: https://huggingface.co/Comfy-Org/Qwen-Image-2.1
@@ -149,16 +149,16 @@ workflows:
       - "提示词"
     - - 459
       - switch
-      - "提示词增强"
+      - "自动润色提示词"
     - - 13
       - aspect_ratio
-      - "画幅比例"
+      - "画面比例"
     - - 13
       - megapixels
-      - "画面清晰度 (百万像素 MP)"
+      - "画面清晰度"
     - - 459
       - seed
-      - "随机种子 (Seed)"
+      - "固定画面编号"
 - id: qwen21-turbo-edit
   title: 极速图像编辑（Turbo 蒸馏加速 INT8 · 单参考图）
   source: https://huggingface.co/Comfy-Org/Qwen-Image-2.1
@@ -182,7 +182,7 @@ workflows:
       - "提示词"
     - - 459
       - switch_1
-      - "提示词增强"
+      - "自动润色提示词"
     - - 459
       - switch
       - "自定义输出尺寸"
@@ -194,7 +194,7 @@ workflows:
       - "图像高度"
     - - 459
       - seed
-      - "随机种子 (Seed)"
+      - "固定画面编号"
 - id: qwen21-edit
   title: 高画质图像编辑（标准未蒸馏 INT8 · 双参考图）
   source: https://huggingface.co/Comfy-Org/Qwen-Image-2.1
@@ -221,7 +221,7 @@ workflows:
       - "提示词"
     - - 459
       - switch_1
-      - "提示词增强"
+      - "自动润色提示词"
     - - 459
       - switch
       - "自定义输出尺寸"
@@ -233,7 +233,7 @@ workflows:
       - "图像高度"
     - - 459
       - seed
-      - "随机种子 (Seed)"
+      - "固定画面编号"
 app_default: qwen21-turbo-t2i
 variants:
 - id: qwen-image-w4a8

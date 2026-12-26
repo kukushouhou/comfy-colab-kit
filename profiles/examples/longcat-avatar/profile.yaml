@@ -158,34 +158,34 @@ workflows:
     inputs:
     - - 7
       - image
-      - 人物参考图 (Portrait Image)
+      - 人物参考图
     - - 15
       - audio
-      - 驱动音频 (Driving Audio)
+      - 驱动音频
     - - 42
       - start_time
-      - 音频裁剪起点 (Start Time)
+      - 音频裁剪起点
     - - 42
       - end_time
-      - 音频裁剪终点 (End Time)
+      - 音频裁剪终点
     - - 5
       - prompt
-      - 正向提示词 (Positive Prompt)
+      - 提示词
     - - 5
       - negative_prompt
-      - 负向提示词 (Negative Prompt)
+      - 不想出现的内容
     - - 2
       - stage_1
-      - 生成模式 (ai2v 图生 / at2v 文生)
+      - 数字人生成方式
     - - 2
       - resolution
-      - 视频分辨率 (Resolution)
+      - 画面清晰度
     - - 2
       - seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     - - 2
       - block_num
-      - 显存流式预取块数 (0=全量驻留)
+      - 显存省用档位
     outputs:
     - 4
 app_default: longcat-avatar-16

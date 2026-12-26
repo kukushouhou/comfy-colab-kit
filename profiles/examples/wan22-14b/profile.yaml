@@ -195,25 +195,25 @@ workflows:
     inputs:
     - - 97
       - image
-      - 起始帧参考图 (Start Image)
+      - 参考图
     - - 129
       - text
       - 提示词
     - - 129
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 129
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 129
       - value_1
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 129
       - value
-      - 启用 4步加速 LoRA (4-Step LoRA)
+      - 生成模式
     - - 129
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 108
 - id: wan22-14b-t2v
@@ -242,16 +242,16 @@ workflows:
       - 提示词
     - - 128
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 128
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 128
       - value
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 128
       - value_1
-      - 启用 4步加速 LoRA (4-Step LoRA)
+      - 生成模式
     outputs:
     - 80
 - id: wan22-14b-flf2v
@@ -273,28 +273,28 @@ workflows:
     inputs:
     - - 80
       - image
-      - 首帧参考图 (Start Image)
+      - 首帧参考图
     - - 89
       - image
-      - 尾帧参考图 (End Image)
+      - 尾帧参考图
     - - 90
       - text
       - 提示词
     - - 78
       - text
-      - 反向提示词
+      - 不想出现的内容
     - - 81
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 81
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 81
       - length
-      - 视频帧数 (Frames)
+      - 视频时长
     - - 84
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 83
 - id: wan-animate2
@@ -314,28 +314,28 @@ workflows:
     inputs:
     - - 189
       - image
-      - 目标角色参考图 (Reference Image)
+      - 人物参考图
     - - 240
       - file
-      - 动作驱动视频 (Pose Video)
+      - 动作参考视频
     - - 605
       - value
-      - 人物外观与背景描述 (Character Prompt)
+      - 人物与场景描述
     - - 604
       - value
-      - 动作与场景提示词 (Motion Prompt)
+      - 动作描述
     - - 261
       - resize_type.width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 261
       - resize_type.height_1
-      - 视频高度 (Height)
+      - 视频高度
     - - 261
       - length
-      - 视频帧数 (Frames)
+      - 视频时长
     - - 261
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 246
     - 292
@@ -358,31 +358,31 @@ workflows:
     inputs:
     - - 547
       - image
-      - 舞者参考图 (Dancer Image)
+      - 舞者参考图
     - - 548
       - audio
-      - 驱动音乐 (Reference Music)
+      - 配乐音频
     - - 696
       - choice
-      - 舞蹈风格 (Dance Style)
+      - 舞蹈风格
     - - 696
       - choice_1
-      - 动作幅度 (Motion Amplitude)
+      - 动作幅度
     - - 696
       - value
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 696
       - value_1
-      - 视频高度 (Height)
+      - 视频高度
     - - 696
       - duration
-      - 音频截取时长秒数 (Audio Duration)
+      - 截取音乐时长（秒）
     - - 696
       - choice_2
-      - 最终视频时长 (Final Duration)
+      - 视频时长
     - - 696
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 699
 app_default: wan22-14b-i2v

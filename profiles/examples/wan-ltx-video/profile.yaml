@@ -87,22 +87,22 @@ workflows:
       - 提示词
     - - 7
       - text
-      - 反向提示词
+      - 不想出现的内容
     - - 56
       - image
-      - 起始帧参考图 (Start Image)
+      - 参考图
     - - 55
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 55
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 55
       - length
-      - 视频帧数 (Frames)
+      - 视频时长
     - - 3
       - seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 58
 - id: wan21-t2v-1-3b
@@ -124,19 +124,19 @@ workflows:
       - 提示词
     - - 7
       - text
-      - 反向提示词
+      - 不想出现的内容
     - - 40
       - width
-      - 视频宽度 (Width)
+      - 视频宽度
     - - 40
       - height
-      - 视频高度 (Height)
+      - 视频高度
     - - 40
       - length
-      - 视频帧数 (Frames)
+      - 视频时长
     - - 3
       - seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 50
 app_default: wan22-ti2v-5b

@@ -372,7 +372,7 @@ def test_prepare_extender_latent_workflow(monkeypatch):
     assert by_id[30]["widgets_values"][1] == 0.8
     assert by_id[4]["widgets_values"][0] == "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
     assert by_id[5]["widgets_values"][0] == "minimax_h3_sol_vae_fp16.safetensors"
-    assert by_id[5]["title"] == "视频解码器 (Video Decoder)"
+    assert by_id[5]["title"] == "画面解码方式"
     assert by_id[3]["widgets_values"][0] == "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors"
     assert by_id[13]["mode"] == 4
     assert all("widgets" not in n for n in g["nodes"])
@@ -446,7 +446,7 @@ def test_decorate_app_nodes_preserves_primitive_boolean_and_int_types(monkeypatc
     # Node 61 is PrimitiveBoolean (value = True): backing slot MUST be BOOLEAN, never STRING
     slot_61 = next(s for s in by_id[61]["inputs"] if s.get("name") == "value")
     assert slot_61["type"] == "BOOLEAN"
-    assert slot_61["label"] == "提示词增强"
+    assert slot_61["label"] == "自动润色提示词"
     assert slot_61["widget"] == {"name": "value"}
 
     # Node 43 is PrimitiveStringMultiline: backing slot stays STRING
@@ -1078,11 +1078,11 @@ def test_minimax_h3_video_dual_vae_prepare_across_top_and_subgraph_workflows(mon
                 vae_nid = 5 if wid == "h3-extender-latent" else 119
                 vnode = by_id[vae_nid]
                 assert vnode["widgets_values"][0] == expected_sol, (wid, accel)
-                assert vnode["title"] == "视频解码器 (Video Decoder)", (wid, accel)
+                assert vnode["title"] == "画面解码方式", (wid, accel)
                 assert [vae_nid, "vae_name"] in linear_inputs, (wid, accel)
                 assert any(
                     sl.get("widget", {}).get("name") == "vae_name"
-                    and sl.get("label") == "视频解码器 (Video Decoder)"
+                    and sl.get("label") == "画面解码方式"
                     and sl.get("type") == "COMBO"
                     for sl in vnode.get("inputs", [])
                 ), (wid, accel)
@@ -1093,7 +1093,7 @@ def test_minimax_h3_video_dual_vae_prepare_across_top_and_subgraph_workflows(mon
                 assert [sg_nid, "vae_name"] in linear_inputs, (wid, accel)
                 sg = g["definitions"]["subgraphs"][0]
                 vae_inp = next(inp for inp in sg["inputs"] if inp.get("name") == "vae_name")
-                assert vae_inp["label"] == "视频解码器 (Video Decoder)", (wid, accel)
+                assert vae_inp["label"] == "画面解码方式", (wid, accel)
                 inner_id = 119 if wid == "h3-t2v" else 11
                 inner_vae = next(sn for sn in sg["nodes"] if sn["id"] == inner_id)
                 assert inner_vae["widgets_values"][0] == expected_sol, (wid, accel)
@@ -1945,6 +1945,215 @@ def test_studio_upload_rollback_blob_revoke_and_reset_epoch_isolation():
     res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
     assert res.returncode == 0, res.stderr
     assert "UPLOAD_AND_EPOCH_OK" in res.stdout
+
+
+def test_easy_mode_beginner_controls_optional_media_bypass_and_validation():
+    """Verify beginner-friendly controls, frame<->second conversion, optional 2nd image bypass pruning, and empty-required interception."""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+    overlay_src = (ROOT / "apps/gate/web/overlay.js").read_text(encoding="utf-8")
+
+    ov_cls_start = overlay_src.index("function classifyWidget(")
+    ov_cls_end = overlay_src.index("function getRegisteredNodeTypes(")
+    ov_prune_start = overlay_src.index("function pruneBypassedSourceNodes(")
+    ov_prune_end = overlay_src.index("async function fetchWorkflowJson(")
+
+    st_enh_start = studio_src.index("function isEnhancerWidget(")
+    st_enh_end = studio_src.index("async function uploadFileToComfy(")
+    st_lbl_start = studio_src.index("function isMegapixelWidget(")
+    st_lbl_end = studio_src.index("function renderEasyControls(")
+    st_run_start = studio_src.index("async function runEasyGeneration(")
+    st_run_end = studio_src.index("// ── Easy Mode: Hero Preview Stage")
+
+    harness = f"""
+    const isZh = () => true;
+    const esc = (s) => String(s ?? "");
+    const $ = () => null;
+    let activeProf = {{ id: "qwen-image", family: "Qwen-Image 2.1", workflows: [] }};
+    let curStatus = {{ state: "ready", models: {{ fetching: [], on_demand: [] }} }};
+    const activeProfileObj = () => activeProf;
+    const currentStatus = () => curStatus;
+    const currentActiveProjectId = () => "default";
+    const isVideoDecoderWidget = (w) => w && w.widgetName === "vae_name";
+    const flushPendingBridgeWrites = () => {{}};
+    const triggerOnDemandFetch = async () => {{}};
+    const buildPipelinePlanFromPrompt = () => ({{ stages: [] }});
+    const cacheJobPipelinePlan = () => {{}};
+    const refreshEasyJobs = async () => {{}};
+    let renderCalls = 0;
+    const renderEasyControls = () => {{ renderCalls += 1; }};
+    let submittedPayload = null;
+    const getBridge = () => ({{
+      isReady: () => true,
+      compileAndSubmit: async (opts) => {{
+        submittedPayload = opts;
+        return {{ job_id: "j-1", prompt_id: "p-1", compiled_prompt: {{}} }};
+      }},
+    }});
+    const window = {{ showToast: () => {{}} }};
+    const st = {{
+      submitting: false,
+      activeWorkflowId: "qwen21-edit",
+      widgets: [],
+      seedLocked: {{}},
+      easyFormWarn: "",
+      missingReqSlotKey: "",
+      mobileDrawerOpen: false,
+      mobilePickerSlotIdx: -1,
+      openAssetSlotIdx: -1,
+      selectedJobId: "",
+    }};
+
+    {overlay_src[ov_cls_start:ov_cls_end]}
+    {overlay_src[ov_prune_start:ov_prune_end]}
+    {studio_src[st_enh_start:st_enh_end]}
+    {studio_src[st_lbl_start:st_lbl_end]}
+    {studio_src[st_run_start:st_run_end]}
+
+    // 1) overlay.js classifyWidget: LoadAudio -> audio, PrimitiveInt titled Seed -> seed
+    const audW = classifyWidget({{ id: 548, type: "LoadAudio" }}, {{ name: "audio", value: "song.mp3", options: {{ values: ["song.mp3"] }} }}, "audio", "配乐音频");
+    if (audW.kind !== "audio") throw new Error("Expected audio kind, got " + JSON.stringify(audW));
+    const seedPrim = classifyWidget({{ id: 14, type: "PrimitiveInt", title: "Seed" }}, {{ name: "value", value: 7 }}, "value", "固定画面编号");
+    if (seedPrim.kind !== "seed") throw new Error("Expected seed kind on PrimitiveInt Seed, got " + JSON.stringify(seedPrim));
+
+    // 2) overlay.js pruneBypassedSourceNodes: cleans both dotted keys and nested autogrow dicts
+    const compiled = {{
+      "470": {{ class_type: "LoadImage", inputs: {{ image: "ref1.png" }} }},
+      "475": {{ class_type: "LoadImage", inputs: {{ image: "" }} }},
+      "459:474": {{
+        class_type: "TextEncodeQwenImage21",
+        inputs: {{
+          prompt: "hello",
+          "images.image_1": ["470", 0],
+          "images.image_2": ["475", 0],
+        }},
+      }},
+      "459:485": {{
+        class_type: "BatchImagesNode",
+        inputs: {{
+          images: {{
+            image0: ["470", 0],
+            image1: ["475", 0],
+          }},
+        }},
+      }},
+    }};
+    pruneBypassedSourceNodes(compiled, [475]);
+    if ("475" in compiled) throw new Error("Bypassed node 475 still in compiled output");
+    if ("images.image_2" in compiled["459:474"].inputs || !("images.image_1" in compiled["459:474"].inputs)) {{
+      throw new Error("Dotted link scrub failed: " + JSON.stringify(compiled["459:474"].inputs));
+    }}
+    if ("image1" in compiled["459:485"].inputs.images || !("image0" in compiled["459:485"].inputs.images)) {{
+      throw new Error("Nested link scrub failed: " + JSON.stringify(compiled["459:485"].inputs));
+    }}
+
+    // 3) Frame <-> Second alignment satisfies 8n+1 (and 4n+1) across 16fps and 24fps
+    for (const [sec, fps, expFrames] of [[5, 16, 81], [3, 16, 49], [8, 16, 129], [5, 24, 121], [3, 24, 73], [8, 24, 193]]) {{
+      const fr = secondsToAlignedFrames(sec, fps);
+      if (fr !== expFrames || (fr - 1) % 8 !== 0) throw new Error(`Bad frame math for ${{sec}}s@${{fps}}fps: ${{fr}}`);
+      if (framesToDisplaySeconds(fr, fps) !== sec) throw new Error(`Roundtrip sec mismatch for ${{fr}}@${{fps}}fps`);
+    }}
+
+    // 4) Plain-Chinese label & combo translators
+    if (cleanEasyLabel("起始帧参考图 (Start Image)") !== "起始帧参考图") throw new Error("Failed stripping English suffix");
+    if (cleanEasyLabel("启用 4步加速 LoRA (4-Step LoRA)") !== "生成模式") throw new Error("Failed mapping 4-step LoRA label");
+    if (formatComboOptionDisplay({{ requestedName: "choice" }}, "DeBand Fast · 10 steps") !== "快速出图（10步）") {{
+      throw new Error("Failed translating MOSS combo option");
+    }}
+
+    // 4b) Follow-reference sizing keeps the photo's aspect ratio (no center-crop) at the chosen clarity area
+    const sdTier = {{ dims: {{ "1:1": [640, 640] }} }};
+    const wW = {{ options: {{}} }};
+    const hW = {{ options: {{}} }};
+    const [pw, ph] = computeRefFollowDims({{ w: 768, h: 1024 }}, sdTier, 16, wW, hW);
+    if (pw % 16 || ph % 16 || Math.abs(pw / ph - 0.75) > 0.04 || ph <= pw) {{
+      throw new Error(`Portrait follow dims wrong: ${{pw}}x${{ph}}`);
+    }}
+    if (nativeVideoSeconds({{ id: "wan22-14b" }}, {{ id: "wan22-14b-i2v" }}) !== 5) throw new Error("Wan native 5s");
+    if (nativeVideoSeconds({{ id: "ltx-video" }}, {{ id: "ltx23-i2v" }}) !== 8) throw new Error("LTX native 8s");
+
+    // 5) Optional vs Required media slots + runEasyGeneration validation & bypass
+    const wfEdit = {{ id: "qwen21-edit", title: "双图编辑" }};
+    activeProf.workflows = [wfEdit];
+    const m1 = {{ nodeId: 470, widgetName: "image", kind: "image", label: "参考图 1", value: "" }};
+    const m2 = {{ nodeId: 475, widgetName: "image", kind: "image", label: "参考图 2", value: "" }};
+    const pW = {{ nodeId: 459, widgetName: "prompt", kind: "multiline", label: "提示词", value: "swap outfit" }};
+    st.widgets = [m1, m2, pW];
+    if (isOptionalMediaSlot(activeProf, wfEdit, [m1, m2], m1) !== false) throw new Error("Slot 1 must be required");
+    if (isOptionalMediaSlot(activeProf, wfEdit, [m1, m2], m2) !== true) throw new Error("Slot 2 must be optional");
+
+    const wfFlf = {{ id: "wan22-14b-flf2v", title: "首尾帧过渡视频" }};
+    const flfEnd = {{ nodeId: 89, widgetName: "image", kind: "image", label: "尾帧参考图", value: "" }};
+    if (isOptionalMediaSlot({{ id: "wan22-14b" }}, wfFlf, [m1, flfEnd], flfEnd) !== false) {{
+      throw new Error("End frame in FLF2V must be required, never optional!");
+    }}
+
+    (async () => {{
+      // 5a) Empty required Slot 1 blocks submission with friendly warning
+      await runEasyGeneration();
+      if (submittedPayload !== null) throw new Error("Should not submit when required reference image is empty");
+      if (!st.easyFormWarn.includes("参考图 1") || st.missingReqSlotKey !== "470:image") {{
+        throw new Error("Missing friendly required-slot warning: " + JSON.stringify(st));
+      }}
+
+      // 5b) Filled Slot 1 + Cleared Optional Slot 2 submits cleanly with bypassNodeIds=[475]
+      m1.value = "portrait.png";
+      m2.value = "";
+      await runEasyGeneration();
+      if (!submittedPayload || JSON.stringify(submittedPayload.bypassNodeIds) !== JSON.stringify([475])) {{
+        throw new Error("Expected bypassNodeIds=[475], got " + JSON.stringify(submittedPayload));
+      }}
+      if (submittedPayload.widgetValues.some((x) => x.nodeId === 475)) {{
+        throw new Error("Bypassed empty optional media node 475 should not be written in widgetValues");
+      }}
+      if (st.easyFormWarn !== "" || st.missingReqSlotKey !== "") {{
+        throw new Error("Warning was not cleared after valid run");
+      }}
+      console.log("EASY_BEGINNER_CONTROLS_OK");
+    }})().catch((e) => {{
+      console.error(e);
+      process.exit(1);
+    }});
+    """
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, res.stderr
+    assert "EASY_BEGINNER_CONTROLS_OK" in res.stdout
+
+
+@pytest.mark.parametrize("wf_file,bool_id,sampler_ids", [
+    ("official_video_wan2_2_14B_i2v.json", 131, (103, 104)),
+    ("official_video_wan2_2_14B_t2v.json", 129, (82, 86)),
+])
+def test_wan22_turbo_toggle_also_switches_shift(wf_file, bool_id, sampler_ids):
+    raw = (ROOT / "profiles/examples/wan22-14b/workflows" / wf_file).read_text(encoding="utf-8")
+    g = json.loads(raw)
+    assert setup._link_turbo_shift_switch(g) == 1
+    sg = g["definitions"]["subgraphs"][0]
+    nodes = {n["id"]: n for n in sg["nodes"]}
+    links = {l["id"]: l for l in sg["links"]}
+    sw = next(n for n in sg["nodes"] if n.get("title") == "Switch (Shift)")
+    on_false, on_true, switch = (s["link"] for s in sw["inputs"])
+    assert nodes[links[on_false]["origin_id"]]["widgets_values"] == [8.0]
+    assert nodes[links[on_true]["origin_id"]]["widgets_values"] == [5.0]
+    assert links[switch]["origin_id"] == bool_id and switch in nodes[bool_id]["outputs"][0]["links"]
+    for sid in sampler_ids:
+        shift_slot = next(s for s in nodes[sid]["inputs"] if s["name"] == "shift")
+        lk = links[shift_slot["link"]]
+        assert lk["origin_id"] == sw["id"] and lk["target_id"] == sid
+        assert lk["target_slot"] == nodes[sid]["inputs"].index(shift_slot)
+    assert len(links) == len(sg["links"])  # unique link ids
+    assert sg["state"]["lastNodeId"] == max(nodes) and sg["state"]["lastLinkId"] == max(links)
+    # idempotent: second pass finds the samplers already linked
+    assert setup._link_turbo_shift_switch(g) == 0
+    # graphs without the turbo boolean shape are untouched
+    flf = json.loads((ROOT / "profiles/examples/wan22-14b/workflows/official_video_wan2_2_14B_flf2v.json").read_text(encoding="utf-8"))
+    before = json.dumps(flf, sort_keys=True)
+    assert setup._link_turbo_shift_switch(flf) == 0 and json.dumps(flf, sort_keys=True) == before
+
 
 
 

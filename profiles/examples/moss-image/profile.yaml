@@ -164,14 +164,19 @@ workflows:
     inputs:
     - - 6
       - value
+      - "提示词"
     - - 1
       - choice
+      - "生成模式"
     - - 14
       - value
+      - "固定画面编号"
     - - 15
       - width
+      - "图像宽度"
     - - 15
       - height
+      - "图像高度"
     outputs:
     - 18
 - id: akhaliq-4step
@@ -190,14 +195,19 @@ workflows:
     inputs:
     - - 3
       - text
+      - "提示词"
     - - 4
       - text
+      - "不想出现的内容"
     - - 6
       - width
+      - "图像宽度"
     - - 6
       - height
+      - "图像高度"
     - - 7
       - seed
+      - "固定画面编号"
     outputs:
     - 9
 - id: official-t2i
@@ -215,18 +225,22 @@ workflows:
     inputs:
     - - 18
       - value
+      - "提示词"
     - - 18
       - text
+      - "不想出现的内容"
     - - 18
       - switch
+      - "自动润色提示词"
     - - 19
       - aspect_ratio
-      - "画幅比例"
+      - "画面比例"
     - - 19
       - megapixels
-      - "画面清晰度 (百万像素 MP)"
+      - "画面清晰度"
     - - 18
       - seed
+      - "固定画面编号"
     outputs:
     - 9
 - id: official-layout
@@ -244,14 +258,16 @@ workflows:
     inputs:
     - - 18
       - value
+      - "提示词"
     - - 18
       - text
+      - "不想出现的内容"
     - - 19
       - aspect_ratio
-      - "画幅比例"
+      - "画面比例"
     - - 19
       - megapixels
-      - "画面清晰度 (百万像素 MP)"
+      - "画面清晰度"
     outputs:
     - 9
 - id: matlowai-presets
@@ -280,18 +296,25 @@ workflows:
     inputs:
     - - 6
       - value
+      - "提示词"
     - - 8
       - text
+      - "不想出现的内容"
     - - 1
       - choice
+      - "生成模式"
     - - 22
       - value
+      - "固定画面编号"
     - - 23
       - width
+      - "图像宽度"
     - - 23
       - height
+      - "图像高度"
     - - 23
       - batch_size
+      - "生成张数"
     outputs:
     - 26
 - id: matlowai-img2img
@@ -320,16 +343,22 @@ workflows:
     inputs:
     - - 30
       - image
+      - "参考图"
     - - 6
       - value
+      - "提示词"
     - - 8
       - text
+      - "不想出现的内容"
     - - 20
       - denoise
+      - "画面改动幅度"
     - - 1
       - choice
+      - "生成模式"
     - - 22
       - value
+      - "固定画面编号"
     outputs:
     - 26
 - id: kijai-4step
@@ -352,12 +381,16 @@ workflows:
     inputs:
     - - 3
       - text
+      - "提示词"
     - - 6
       - width
+      - "图像宽度"
     - - 6
       - height
+      - "图像高度"
     - - 7
       - seed
+      - "固定画面编号"
     outputs:
     - 9
 - id: official-base-t2i
@@ -398,10 +431,13 @@ workflows:
     inputs:
     - - 6
       - image
+      - "参考图"
     - - 9
       - text
+      - "提示词"
     - - 10
       - text
+      - "不想出现的内容"
     outputs:
     - 16
 - id: chinoll-edit-multi
@@ -429,10 +465,13 @@ workflows:
     inputs:
     - - 6
       - image
+      - "参考图 1"
     - - 19
       - image
+      - "参考图 2"
     - - 9
       - text
+      - "提示词"
     outputs:
     - 16
 app_default: matlowai-presets

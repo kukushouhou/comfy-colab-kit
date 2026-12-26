@@ -334,25 +334,25 @@ workflows:
       - 提示词（含音频描述）
     - - 137
       - image
-      - 参考图 1 (Reference Image 1)
+      - 参考图 1
     - - 139
       - image
-      - 参考图 2 (Reference Image 2)
+      - 参考图 2
     - - 115
       - aspect_ratio
-      - 画幅比例 (Aspect Ratio)
+      - 画面比例
     - - 115
       - megapixels
-      - 分辨率百万像素 (Megapixels)
+      - 画面清晰度
     - - 132
       - value
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 119
       - vae_name
-      - 视频解码器 (Video Decoder)
+      - 画面解码方式
     - - 129
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 92
 - id: h3-i2v
@@ -399,25 +399,25 @@ workflows:
     inputs:
     - - 114
       - image
-      - 首帧参考图 (First Frame)
+      - 参考图
     - - 105
       - prompt
       - 提示词（含音频描述）
     - - 115
       - aspect_ratio
-      - 画幅比例 (Aspect Ratio)
+      - 画面比例
     - - 115
       - megapixels
-      - 分辨率百万像素 (Megapixels)
+      - 画面清晰度
     - - 105
       - value_1
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 105
       - vae_name
-      - 视频解码器 (Video Decoder)
+      - 画面解码方式
     - - 105
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 92
 - id: h3-extend
@@ -469,25 +469,25 @@ workflows:
     inputs:
     - - 114
       - image
-      - 续接首帧图 (Continuation Start Frame)
+      - 续接首帧图
     - - 105
       - prompt
-      - 续接提示词与音频描述 (Continuation Prompt & Audio)
+      - 提示词（含音频描述）
     - - 115
       - aspect_ratio
-      - 画幅比例 (Aspect Ratio)
+      - 画面比例
     - - 115
       - megapixels
-      - 分辨率百万像素 (Megapixels)
+      - 画面清晰度
     - - 105
       - value_1
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 105
       - vae_name
-      - 视频解码器 (Video Decoder)
+      - 画面解码方式
     - - 105
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 92
 - id: h3-extender-latent
@@ -533,22 +533,22 @@ workflows:
     inputs:
     - - 27
       - file
-      - 参考驱动视频 (Reference Video)
+      - 待续写视频
     - - 30
       - megapixels
-      - 分辨率百万像素 (Megapixels)
+      - 画面清晰度
     - - 1
       - run_mode
-      - 续写运行模式 (Run Mode)
+      - 续写方式
     - - 1
       - context_length
-      - Latent 动作上下文帧数 (Motion Context)
+      - 衔接连贯帧数
     - - 5
       - vae_name
-      - 视频解码器 (Video Decoder)
+      - 画面解码方式
     - - 2
       - filename_prefix
-      - 输出文件名前缀 (Output Prefix)
+      - 保存文件名前缀
     outputs:
     - 2
 - id: h3-controlnet
@@ -601,28 +601,28 @@ workflows:
     inputs:
     - - 174
       - file
-      - 控制参考视频 (Control Video)
+      - 动作参考视频
     - - 138
       - value
       - 提示词（含音频描述）
     - - 172
       - strength
-      - ControlNet 强度 (Control Strength)
+      - 动作跟随强度
     - - 115
       - aspect_ratio
-      - 画幅比例 (Aspect Ratio)
+      - 画面比例
     - - 115
       - megapixels
-      - 分辨率百万像素 (Megapixels)
+      - 画面清晰度
     - - 132
       - value
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 119
       - vae_name
-      - 视频解码器 (Video Decoder)
+      - 画面解码方式
     - - 129
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 707
 - id: h3-t2v
@@ -673,19 +673,19 @@ workflows:
       - 提示词（含音频描述）
     - - 115
       - aspect_ratio
-      - 画幅比例 (Aspect Ratio)
+      - 画面比例
     - - 115
       - megapixels
-      - 分辨率百万像素 (Megapixels)
+      - 画面清晰度
     - - 140
       - value_1
-      - 视频时长秒数 (Duration Seconds)
+      - 视频时长
     - - 140
       - vae_name
-      - 视频解码器 (Video Decoder)
+      - 画面解码方式
     - - 140
       - noise_seed
-      - 随机种子 (Seed)
+      - 固定画面编号
     outputs:
     - 92
 app_default: h3-r2v
