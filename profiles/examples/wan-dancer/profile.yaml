@@ -2,9 +2,9 @@
 # Official Comfy-Org template (MIT, vendored unchanged); weights are referenced by URL from Comfy-Org & Kijai.
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: wan-dancer
-family: Wan-Dancer
-title: Wan-Dancer 音乐舞蹈版
-short_title: 音乐舞蹈版
+family: Wan 2.2
+title: Wan 2.2 Dancer 音乐舞蹈版
+short_title: Dancer 音乐舞蹈版
 quant: FP8
 description: 14B 全局+局部双阶分层架构 · 参考图 + 音乐驱动长时长连贯舞蹈视频 · 至少 40GB 显存
 accelerator: A100

@@ -2,7 +2,7 @@
 # Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Comfy-Org (Alibaba Wan Team, Apache-2.0).
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: wan22-14b
-family: Wan
+family: Wan 2.2
 title: Wan 2.2 14B 加速版
 short_title: 14B 加速版
 quant: FP8

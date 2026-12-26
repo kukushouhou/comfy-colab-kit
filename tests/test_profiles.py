@@ -341,7 +341,7 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         "moss-image-bf16-full": ("MOSS-Image", "BF16", 33.12, {"sft-bf16", "te-bf16", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
         "qwen-image-w4a8": ("Qwen-Image 2.1", "W4A8", 20.08, {"q21-turbo-int8", "q3vl-8b-w4a8", "pe-t2i-w4a8", "q21-vae"}),
         "qwen-image-bf16": ("Qwen-Image 2.1", "BF16", 33.74, {"q21-turbo-int8", "q3vl-8b-bf16", "pe-t2i", "q21-vae"}),
-        "wan22-14b-fp16": ("Wan", "FP16", 66.35, {"wan22-i2v-high-fp16", "wan22-i2v-low-fp16", "wan22-i2v-lora-high", "wan22-i2v-lora-low", "umt5-xxl-fp16", "wan21-vae"}),
+        "wan22-14b-fp16": ("Wan 2.2", "FP16", 66.35, {"wan22-i2v-high-fp16", "wan22-i2v-low-fp16", "wan22-i2v-lora-high", "wan22-i2v-lora-low", "umt5-xxl-fp16", "wan21-vae"}),
         "ltx-video-heretic": ("LTX-2.3", "FP8", 40.01, {"ltx23-dev-fp8", "ltx23-distilled-lora", "ltx23-spatial-upscaler", "gemma3-12b-fp4", "gemma-heretic-lora"}),
         "ltx-video-bf16": ("LTX-2.3", "BF16", 69.76, {"ltx23-dev-bf16", "ltx23-distilled-lora", "ltx23-spatial-upscaler", "gemma3-12b-bf16", "gemma-abliterated-lora"}),
         "ltx25-video-heretic": ("LTX-2.5", "INT8", 39.73, {"ltx25-uncensored-int8", "ltx25-gemma4-12b-uncensored-int8", "gemma4-e2b-int8", "ltx25-video-vae", "ltx25-audio-vae", "ltx25-spatial-upscaler"}),
