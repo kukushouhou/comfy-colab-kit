@@ -2415,6 +2415,9 @@
     const canExtendAny = Boolean(s.can_extend_any !== false && (s.you?.owner || !(s.owner_only || []).includes("extend")));
     const canSwitch = Boolean(s.you?.owner || !(s.owner_only || []).includes("switch"));
     const canStop = s.can_stop !== false;
+    // Offer "关机并锁定" only while this browser has an encrypted project unlocked. It is part of
+    // structKey, so the 1s popover refresh rebuilds the footer when projects are (un)locked.
+    const canStopLock = Boolean(canStop && window.kitProjects?.hasUnlockedEncrypted?.());
     const canUpgrade = isUpgradeUiEnabled(s);
     const upgState = effectiveUpgradeState(s);
     const acfg = s.auto_stop || {};
@@ -2426,7 +2429,7 @@
 
     const structKey = [
       st.sessTab, gpu, vram, Boolean(s.high_mem), prof.id, prof.title, prof.quant,
-      standbyGpu, Boolean(cu), canExtendAny, canSwitch, canStop, canUpgrade, upgState, st.sessExtBusy,
+      standbyGpu, Boolean(cu), canExtendAny, canSwitch, canStop, canStopLock, canUpgrade, upgState, st.sessExtBusy,
       st.sessExtMsg, st.sessStopConfirm, st.sessSwitchTarget, st.sessSwitchLoading,
       st.sessSwitchBusy, st.sessSwitchErr, Boolean(st.sessSwitchPreview),
       isWarn, busyQueue, isZh() ? "zh" : "en",
@@ -2681,11 +2684,21 @@
       <div class="sess-foot">
         <span style="min-width:0">${esc(policyParts.join(" · "))}</span>
         ${canStop ? `
-          <button type="button" class="sess-stop-btn ${st.sessStopConfirm ? "confirming" : ""}" id="sess-pop-stop-btn">
-            ${esc(st.sessStopConfirm
-              ? (isZh() ? "确认关机" : "Confirm?")
-              : (isZh() ? "关机" : "Stop"))}
+          <span style="display:inline-flex;gap:6px;flex-shrink:0">
+          <button type="button" class="sess-stop-btn ${st.sessStopConfirm === "stop" ? "confirming" : ""}" id="sess-pop-stop-btn">
+            ${esc(st.sessStopConfirm === "stop"
+              ? (isZh() ? (canStopLock ? "确认仅关机" : "确认关机") : "Confirm?")
+              : (isZh() ? (canStopLock ? "仅关机" : "关机") : (canStopLock ? "Stop only" : "Stop")))}
           </button>
+          ${canStopLock ? `
+          <button type="button" class="sess-stop-btn ${st.sessStopConfirm === "lock" ? "confirming" : ""}" id="sess-pop-stop-lock-btn" style="display:inline-flex;align-items:center;gap:4px">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+            ${esc(st.sessStopConfirm === "lock"
+              ? (isZh() ? "确认关机并锁定" : "Confirm?")
+              : (isZh() ? "关机并锁定" : "Stop & lock"))}
+          </button>
+          ` : ""}
+          </span>
         ` : ""}
       </div>
     `;
@@ -2831,12 +2844,12 @@
         requestSessionExtend(st.sessExtUnit === "hour" ? n * 60 : n);
       };
     }
-    const stopBtn = pop.querySelector("#sess-pop-stop-btn");
-    if (stopBtn) {
-      stopBtn.onclick = async (e) => {
+    const bindStop = (btn, kind) => {
+      if (!btn) return;
+      btn.onclick = async (e) => {
         e.stopPropagation();
-        if (!st.sessStopConfirm) {
-          st.sessStopConfirm = true;
+        if (st.sessStopConfirm !== kind) {
+          st.sessStopConfirm = kind;
           if (st._sessStopTimer) clearTimeout(st._sessStopTimer);
           st._sessStopTimer = setTimeout(() => {
             st.sessStopConfirm = false;
@@ -2849,13 +2862,17 @@
         st.sessStopConfirm = false;
         st.sessOpen = false;
         pop.hidden = true;
+        const lock = kind === "lock";
         try {
-          await gateApi("/_gate/stop", { method: "POST" });
+          if (window.kitProjects?.stopGpu) await window.kitProjects.stopGpu(lock);
+          else await gateApi("/_gate/stop", { method: "POST", body: JSON.stringify(lock ? { lock_projects: true } : {}) });
         } catch (err) {
           alert(err.message);
         }
       };
-    }
+    };
+    bindStop(pop.querySelector("#sess-pop-stop-btn"), "stop");
+    bindStop(pop.querySelector("#sess-pop-stop-lock-btn"), "lock");
     if (savedFocusId) {
       const nextFocusEl = pop.querySelector(`#${savedFocusId}`);
       if (nextFocusEl) {

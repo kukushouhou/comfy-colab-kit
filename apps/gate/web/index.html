@@ -140,6 +140,8 @@ body.app-ready{height:100vh;height:100dvh;overflow:hidden}
 .btn-panel-stop:hover{background:rgba(239,68,68,0.22);border-color:rgba(239,68,68,0.4)}
 .btn-panel-stop.confirming{background:var(--bad);color:#fff;border-color:var(--bad);box-shadow:0 4px 16px rgba(255,107,74,.5);animation:pulse-red 1.5s infinite}
 .btn-panel-stop:disabled{opacity:0.4;cursor:not-allowed !important}
+.panel-stop-row{display:flex;gap:8px}
+.panel-stop-row .btn-panel-stop{flex:1 1 0;min-width:0;width:auto;white-space:nowrap}
 .user-popover-section{display:flex;flex-direction:column;gap:10px}
 .section-title-row{display:flex;align-items:center;justify-content:space-between}
 .section-title{font-size:10.5px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em}
@@ -716,12 +718,20 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
                 <span class="panel-metric-val" id="panel-cu-balance">—</span>
               </div>
             </div>
+            <div class="panel-stop-row">
             <button type="button" class="btn-panel-stop" id="panel-stop-btn">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/>
               </svg>
               <span id="panel-stop-txt">关机</span>
             </button>
+            <button type="button" class="btn-panel-stop" id="panel-stop-lock-btn" style="display:none">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+              </svg>
+              <span id="panel-stop-lock-txt">关机并锁定</span>
+            </button>
+            </div>
           </div>
 
           <div class="user-popover-section">
@@ -853,6 +863,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
       </button>
       <div class="sleep-web-actions" id="sleep-web-actions" hidden></div>
       <button class="ghost" id="stop" hidden>Stop · release GPU</button>
+      <button class="ghost" id="stop-lock" hidden><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:6px"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span id="stop-lock-txt">Stop &amp; lock · release GPU</span></button>
       <div class="err" id="err" role="alert"></div>
     </div>
     <div class="hunt-panel" id="hunt-panel" hidden></div>
@@ -1304,7 +1315,7 @@ const I18N={
   gpu_active_lbl:"Allocated GPU",
   wake_btn:"Wake",retry_btn:"Retry",starting_btn:"Starting…",
   wake_disabled_hint:"Only owners can wake the GPU",
-  stop_btn:"Stop · release GPU",stop_confirm:"Stop and release the GPU?",
+  stop_btn:"Stop · release GPU",stop_confirm:"Stop and release the GPU?",stop_only_btn:"Stop only · release GPU",stop_lock_btn:"Stop & lock · release GPU",
   header_stop:"Stop",header_stop_title:"Stop · release GPU",
   stop_disabled_hint:"Only the session initiator or owner can stop the session",
   dock_confirm:"Confirm stop?",dock_stopping:"Stopping…",
@@ -1352,7 +1363,7 @@ const I18N={
   gpu_active_lbl:"当前分配 GPU",
   wake_btn:"唤醒",retry_btn:"重试",starting_btn:"启动中…",
   wake_disabled_hint:"仅管理员可开机唤醒 GPU",
-  stop_btn:"关机 · 释放 GPU",stop_confirm:"确定要停机并释放 GPU 吗？",
+  stop_btn:"关机 · 释放 GPU",stop_confirm:"确定要停机并释放 GPU 吗？",stop_only_btn:"仅关机 · 释放 GPU",stop_lock_btn:"关机并锁定 · 释放 GPU",
   header_stop:"关机",header_stop_title:"关机 · 释放 GPU",
   stop_disabled_hint:"仅开机者或管理员可关机释放 GPU",
   dock_confirm:"确认关机?",dock_stopping:"停机中…",
@@ -2670,6 +2681,7 @@ function render(){
    ownerSec.style.display="none";
   }
  }
+ syncStopLockButtons();
  if(typeof updateQueueBadge==="function")updateQueueBadge();
  if(window.kitStudio)window.kitStudio.onRender(now);
 }
@@ -2705,37 +2717,112 @@ $("stop").onclick=async()=>{
  if($("stop").disabled||(S&&S.can_stop===false))return;
  const pureHunt=S&&S.state==="allocating"&&!S.accelerator;
  if(!pureHunt&&!confirm(t("stop_confirm")))return;
- try{await api("/_gate/stop",{method:"POST"})}catch(e){$("err").textContent=e.message}
+ try{await requestGateStop(false)}catch(e){$("err").textContent=e.message}
 };
+$("stop-lock").onclick=async()=>{
+ if($("stop-lock").disabled||(S&&S.can_stop===false))return;
+ if(!confirm(stopLockConfirmText()))return;
+ try{await requestGateStop(true)}catch(e){$("err").textContent=e.message}
+};
+
+// Encrypted projects this browser has unlocked: decides whether "Stop & lock" is offered at all.
+function unlockedEncryptedProjects(){
+ return (projectState.list||[]).filter(p=>p&&p.mode!=="open"&&p.unlocked);
+}
+function stopLockConfirmText(){
+ const zh=lang==="zh",list=unlockedEncryptedProjects();
+ if(list.length===1)return zh?`确定关机并锁定「${projectDisplayName(list[0])}」吗？`:`Stop and lock "${projectDisplayName(list[0])}"?`;
+ return zh?`确定关机并锁定 ${list.length} 个加密项目吗？`:`Stop and lock ${list.length} encrypted projects?`;
+}
+// Shared by every stop entry (wake card, user menu, top-bar session popover in studio.js).
+async function requestGateStop(lockProjects){
+ const names=new Map(unlockedEncryptedProjects().map(p=>[p.id,projectDisplayName(p)]));
+ const res=await api("/_gate/stop",{method:"POST",body:JSON.stringify(lockProjects?{lock_projects:true}:{})});
+ // If releasing the GPU fails after the server already locked the projects, the list here stays
+ // stale until the next refreshProjects (menu open / job event); the server side is already safe,
+ // so no extra recovery path is added.
+ if(!lockProjects)return res;
+ const ids=Array.isArray(res&&res.locked_project_ids)?res.locked_project_ids:[];
+ ids.forEach(evictArchiveProjectCache);
+ await refreshProjects();
+ syncStopLockButtons();
+ const zh=lang==="zh";
+ if(ids.length===1){
+  const nm=names.get(ids[0])||"";
+  showToast(zh?`已关机并锁定「${nm}」`:`Stopped and locked "${nm}"`);
+ }else if(ids.length>1){
+  showToast(zh?`已关机并锁定 ${ids.length} 个加密项目`:`Stopped and locked ${ids.length} encrypted projects`);
+ }else{
+  showToast(zh?"已关机":"Stopped");
+ }
+ return res;
+}
+// Shows the second button only while an encrypted project is unlocked; the plain one is then renamed "仅关机".
+function syncStopLockButtons(){
+ const zh=lang==="zh";
+ const lockable=unlockedEncryptedProjects().length>0;
+ const pureHunt=Boolean(S&&S.state==="allocating"&&!S.accelerator);
+ const stopBtn=$("stop"),lockBtn=$("stop-lock");
+ if(stopBtn&&lockBtn){
+  // While still hunting (no GPU yet) the button means "取消抢卡", so no lock variant is offered.
+  const show=!stopBtn.hidden&&!pureHunt&&lockable;
+  lockBtn.hidden=!show;
+  lockBtn.disabled=stopBtn.disabled;
+  lockBtn.title=stopBtn.title;
+  if($("stop-lock-txt"))$("stop-lock-txt").textContent=t("stop_lock_btn");
+  if(!pureHunt)stopBtn.textContent=show?t("stop_only_btn"):t("stop_btn");
+ }
+ const pStop=$("panel-stop-btn"),pLock=$("panel-stop-lock-btn");
+ if(pStop&&pLock){
+  const show=pStop.style.display!=="none"&&lockable;
+  pLock.style.display=show?"inline-flex":"none";
+  if(!pLock.classList.contains("confirming"))pLock.disabled=(S&&S.can_stop===false);
+  if(!pStop.classList.contains("confirming")&&$("panel-stop-txt"))$("panel-stop-txt").textContent=show?(zh?"仅关机":"Stop only"):(zh?"关机":"Stop");
+  if(!pLock.classList.contains("confirming")&&$("panel-stop-lock-txt"))$("panel-stop-lock-txt").textContent=zh?"关机并锁定":"Stop & lock";
+ }
+}
 
 let panelConfirmTimer=null;
 function resetPanelStop(){
  if(panelConfirmTimer){clearTimeout(panelConfirmTimer);panelConfirmTimer=null;}
- const btn=$("panel-stop-btn"),txt=$("panel-stop-txt");
- if(btn){btn.classList.remove("confirming");btn.disabled=(S&&S.can_stop===false);}
- if(txt){txt.textContent=lang==="zh"?"关机":"Stop";}
+ ["panel-stop-btn","panel-stop-lock-btn"].forEach(id=>{
+  const btn=$(id);
+  if(btn){btn.classList.remove("confirming");btn.disabled=(S&&S.can_stop===false);}
+ });
+ syncStopLockButtons();
 }
-const pStopBtn=$("panel-stop-btn");
-if(pStopBtn){
- pStopBtn.onclick=async(e)=>{
+function bindPanelStopButton(btnId,txtId,lockProjects){
+ const btn=$(btnId);
+ if(!btn)return;
+ btn.onclick=async(e)=>{
   e.stopPropagation();
-  const btn=$("panel-stop-btn"),txt=$("panel-stop-txt");
+  const txt=$(txtId);
   if(btn.disabled||(S&&S.can_stop===false))return;
   if(!btn.classList.contains("confirming")){
+   resetPanelStop();
    btn.classList.add("confirming");
-   txt.textContent=lang==="zh"?"确认关机":"Confirm?";
+   const zh=lang==="zh";
+   if(txt)txt.textContent=lockProjects?(zh?"确认关机并锁定":"Confirm?"):(unlockedEncryptedProjects().length?(zh?"确认仅关机":"Confirm?"):(zh?"确认关机":"Confirm?"));
    panelConfirmTimer=setTimeout(resetPanelStop,4000);
    return;
   }
   if(panelConfirmTimer){clearTimeout(panelConfirmTimer);panelConfirmTimer=null;}
-  txt.textContent=lang==="zh"?"停机中...":"Stopping...";
+  if(txt)txt.textContent=lang==="zh"?"停机中...":"Stopping...";
   btn.disabled=true;
-  try{await api("/_gate/stop",{method:"POST"})}
-  catch(err){alert(err.message);resetPanelStop();}
+  try{await requestGateStop(lockProjects)}
+  catch(err){alert(err.message);}
+  // Always clear the armed/"停机中" state: the page survives stop → wake, and a leftover
+  // `confirming` button would come back disabled (or skip the confirm step) next session.
+  resetPanelStop();
  };
 }
+bindPanelStopButton("panel-stop-btn","panel-stop-txt",false);
+bindPanelStopButton("panel-stop-lock-btn","panel-stop-lock-txt",true);
 document.addEventListener("pointerdown",e=>{
- if(panelConfirmTimer&&$("panel-stop-btn")&&!$("panel-stop-btn").contains(e.target))resetPanelStop();
+ if(!panelConfirmTimer)return;
+ const a=$("panel-stop-btn"),b=$("panel-stop-lock-btn");
+ if((a&&a.contains(e.target))||(b&&b.contains(e.target)))return;
+ resetPanelStop();
 });
 
 let activeEventSource=null;
@@ -3038,6 +3125,7 @@ async function refreshProjects(){
   pruneLockedArchiveCaches();
   if(!findProjectById(archiveState.projectId))archiveState.projectId=projectState.activeId;
   renderProjectSwitcherUI();
+  syncStopLockButtons();
   if(archiveModal&&archiveModal.open){
    const curArch=getSelectedArchiveProject();
    if(curArch&&!curArch.unlocked){
@@ -3716,6 +3804,8 @@ if($("proj-move-submit")){
 window.kitProjects={
  getActiveProjectId:()=>projectState.activeId||"default",
  getProjects:()=>projectState.list||[],
+ hasUnlockedEncrypted:()=>unlockedEncryptedProjects().length>0,
+ stopGpu:requestGateStop,
  refreshProjects,
  switchActiveProject,
  openCreateModal:openCreateProjectModal,

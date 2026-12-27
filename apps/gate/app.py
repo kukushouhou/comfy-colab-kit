@@ -924,8 +924,38 @@ async def stop(request: web.Request) -> web.Response:
     client_ip = get_client_ip(request)
     if not s.can_stop(email=ident.email, ip=client_ip, is_owner=ident.is_owner):
         return err(403, "not_initiator", "Only the user who started the session (or owner) can stop it.")
+    body = await _body(request)
+    # Lock first so the browser's encrypted projects are revoked immediately, even if releasing the VM
+    # takes a while; a failed release then still leaves the projects locked, which is the safe side.
+    locked_ids = _lock_all_session_projects(request) if body.get("lock_projects") is True else []
     await s.stop(f"stopped by {ident.email or client_ip or 'unknown'}")
-    return web.json_response({"state": request.app[SESSION].machine.state.value})
+    resp = web.json_response({
+        "state": request.app[SESSION].machine.state.value,
+        "locked_project_ids": locked_ids,
+    })
+    if locked_ids:
+        _set_active_project_cookie(request, resp, DEFAULT_PROJECT_ID)
+    return resp
+
+
+def _lock_all_session_projects(request: web.Request) -> list[str]:
+    """Lock every encrypted project this browser session currently has unlocked; return their ids."""
+    db = request.app.get(DB_KEY)
+    vault: ProjectVaultManager | None = request.app.get(VAULT)
+    if not (db and vault and getattr(db, "_initialized", False)):
+        return []
+    skey = _vault_skey(request)
+    if not skey:
+        return []
+    locked: list[str] = []
+    for p in db.list_projects(include_secrets=False):
+        if p.get("mode") in ("passcode", "vault") and vault.is_unlocked(skey, p, touch=False):
+            vault.lock_project(skey, str(p["id"]))
+            locked.append(str(p["id"]))
+    if locked:
+        vault.set_active_project_id(skey, DEFAULT_PROJECT_ID)
+        _sync_private_gpu_gate(request.app, force_broadcast=True)
+    return locked
 
 
 def _push_live_session_limit_async(app: web.Application) -> None:

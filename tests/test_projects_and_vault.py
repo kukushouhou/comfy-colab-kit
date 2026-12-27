@@ -435,6 +435,84 @@ async def test_session_isolation_and_60min_idle_expiry_blocks_plaintext_fallback
 
 
 @pytest.mark.asyncio
+async def test_stop_with_lock_projects_locks_every_unlocked_encrypted_project(tmp_path: Path) -> None:
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        async with TestClient(TestServer(app)) as client:
+            await _force_ready(app, backend.base_url)
+
+            # Nothing encrypted yet: asking to lock is harmless and locks nothing.
+            r = await client.post("/_gate/stop", json={"lock_projects": True})
+            assert r.status == 200
+            assert (await r.json())["locked_project_ids"] == []
+            await _wait_for(lambda: app[SESSION].machine.state == State.SLEEPING)
+
+            await _force_ready(app, backend.base_url)
+            pc = await client.post(
+                "/_gate/projects",
+                json={"name": "关机锁定口令", "mode": "passcode", "secret": "pc-1234", "set_active": False},
+            )
+            pc_id = (await pc.json())["project"]["id"]
+            vt = await client.post(
+                "/_gate/projects",
+                json={"name": "关机锁定密钥", "mode": "vault", "secret": "vt-123456", "set_active": True},
+            )
+            vt_id = (await vt.json())["project"]["id"]
+            op = await client.post("/_gate/projects", json={"name": "关机锁定开放", "mode": "open"})
+            op_id = (await op.json())["project"]["id"]
+
+            # Plain stop keeps the projects unlocked (unchanged behaviour).
+            r = await client.post("/_gate/stop", json={})
+            assert r.status == 200
+            assert (await r.json())["locked_project_ids"] == []
+            await _wait_for(lambda: app[SESSION].machine.state == State.SLEEPING)
+            listed = {p["id"]: p for p in (await (await client.get("/_gate/projects")).json())["projects"]}
+            assert listed[pc_id]["unlocked"] is True and listed[vt_id]["unlocked"] is True
+
+            # Stop & lock: both encrypted projects locked, DEK wiped, active project back to default.
+            await _force_ready(app, backend.base_url)
+            await client.post("/_gate/projects/active", json={"project_id": vt_id})
+            dek_buf = app[VAULT]._vault_deks[vt_id]
+            r = await client.post("/_gate/stop", json={"lock_projects": True})
+            assert r.status == 200
+            body = await r.json()
+            assert sorted(body["locked_project_ids"]) == sorted([pc_id, vt_id])
+            assert r.cookies.get("kit_active_project").value == "default"
+            await _wait_for(lambda: app[SESSION].machine.state == State.SLEEPING)
+            assert bytes(dek_buf) == b"\x00" * 32
+            assert vt_id not in app[VAULT]._vault_deks
+            data = await (await client.get("/_gate/projects")).json()
+            listed = {p["id"]: p for p in data["projects"]}
+            assert listed[pc_id]["unlocked"] is False
+            assert listed[vt_id]["unlocked"] is False
+            assert listed[op_id]["unlocked"] is True
+            assert data["active_project_id"] == "default"
+            assert (await client.get(f"/_gate/jobs?project_id={vt_id}")).status == 423
+
+
+@pytest.mark.asyncio
+async def test_stop_with_lock_keeps_projects_locked_when_release_fails(tmp_path: Path) -> None:
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        async with TestClient(TestServer(app)) as client:
+            await _force_ready(app, backend.base_url)
+            pc = await client.post(
+                "/_gate/projects",
+                json={"name": "释放失败仍锁定", "mode": "passcode", "secret": "pc-5678", "set_active": True},
+            )
+            pc_id = (await pc.json())["project"]["id"]
+
+            async def _boom(reason: str) -> None:
+                raise RuntimeError("simulated colab stop failure")
+
+            app[SESSION].stop = _boom  # type: ignore[method-assign]
+            r = await client.post("/_gate/stop", json={"lock_projects": True})
+            assert r.status >= 500
+            listed = {p["id"]: p for p in (await (await client.get("/_gate/projects")).json())["projects"]}
+            assert listed[pc_id]["unlocked"] is False
+
+
+@pytest.mark.asyncio
 async def test_mid_generation_lock_keeps_write_only_dek_then_zeros_ram(tmp_path: Path) -> None:
     async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
         backend.hold_event = asyncio.Event()

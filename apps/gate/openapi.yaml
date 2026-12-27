@@ -135,7 +135,15 @@ paths:
   /_gate/stop:
     post:
       summary: Stop now and release the Colab VM (owner-only by default)
-      responses: {"200": {description: stopped}, "403": {$ref: "#/components/responses/Forbidden"}}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                lock_projects: {type: boolean, description: "Also lock every encrypted project this browser session has unlocked"}
+      responses: {"200": {description: "stopped; body has state and locked_project_ids"}, "403": {$ref: "#/components/responses/Forbidden"}}
   /_gate/extend:
     post:
       summary: Extend the session by EXTEND_HOURS (owner-only by default)
