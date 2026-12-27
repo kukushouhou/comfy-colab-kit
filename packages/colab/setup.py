@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 _PLAN_PATH = os.environ.get("KIT_PLAN", "/content/kit/plan.json")
@@ -1446,6 +1447,61 @@ def _link_turbo_shift_switch(g):
     return patched
 
 
+def _promote_trim_audio_start(g):
+    """The official Wan Dancer subgraph exposes TrimAudioDuration.duration but hard-wires start_index to 0, so a
+    short clip can only ever use the song's intro. Promote start_index as a subgraph input (and a widget on the
+    subgraph instance) so the studio can pick which part of the music drives the dance. Returns patched count;
+    graphs that already expose start_index, or have no such subgraph, are left untouched."""
+    patched = 0
+    subgraphs = {sg.get("id"): sg for sg in (g.get("definitions") or {}).get("subgraphs") or []}
+    for inst in g.get("nodes") or []:
+        sg = subgraphs.get(inst.get("type"))
+        if not sg:
+            continue
+        links = sg.get("links")
+        sg_inputs = sg.get("inputs")
+        if not isinstance(links, list) or not all(isinstance(l, dict) for l in links) or not isinstance(sg_inputs, list):
+            continue
+        if any(i.get("name") == "start_index" for i in sg_inputs):
+            continue
+        link_by_id = {l.get("id"): l for l in links}
+        trim = None
+        for n in sg.get("nodes") or []:
+            if n.get("type") != "TrimAudioDuration":
+                continue
+            dur_slot = next((s for s in n.get("inputs") or [] if s.get("name") == "duration"), None)
+            dur_link = link_by_id.get(dur_slot.get("link")) if dur_slot else None
+            has_start_link = any(s.get("name") == "start_index" and s.get("link") is not None for s in n.get("inputs") or [])
+            if dur_link and dur_link.get("origin_id") == -10 and not has_start_link:
+                trim = n
+                break
+        if trim is None:
+            continue
+        state = sg.setdefault("state", {})
+        lid = max([int(l.get("id", 0)) for l in links] + [int(state.get("lastLinkId") or 0)]) + 1
+        t_inputs = trim.setdefault("inputs", [])
+        t_slot = next((i for i, s in enumerate(t_inputs) if s.get("name") == "start_index"), None)
+        if t_slot is None:
+            t_inputs.append({"localized_name": "start_index", "name": "start_index", "type": "FLOAT",
+                             "widget": {"name": "start_index"}, "link": None})
+            t_slot = len(t_inputs) - 1
+        t_inputs[t_slot]["link"] = lid
+        last_pos = (sg_inputs[-1].get("pos") if sg_inputs else None) or [0, 0]
+        sg_inputs.append({"id": str(uuid.uuid4()), "name": "start_index", "type": "FLOAT", "linkIds": [lid],
+                          "label": "audio_start", "pos": [last_pos[0], last_pos[1] + 20]})
+        links.append({"id": lid, "origin_id": -10, "origin_slot": len(sg_inputs) - 1,
+                      "target_id": trim["id"], "target_slot": t_slot, "type": "FLOAT"})
+        state["lastLinkId"] = lid
+        inst.setdefault("inputs", []).append({"label": "audio_start", "name": "start_index", "type": "FLOAT",
+                                             "widget": {"name": "start_index"}, "link": None})
+        props = inst.setdefault("properties", {})
+        proxy = props.get("proxyWidgets")
+        if isinstance(proxy, list):
+            proxy.append([str(trim["id"]), "start_index"])
+        patched += 1
+    return patched
+
+
 def prepare_workflow(wf, data, default_view):
     """Apply declared filename overrides and ComfyUI App-mode metadata; graph otherwise untouched."""
     g = png_workflow(data) if wf["format"] == "png" else json.loads(data)
@@ -1468,6 +1524,7 @@ def prepare_workflow(wf, data, default_view):
     remap_models(g, PLAN.get("model_aliases") or {})
     _bypass_uninstalled_loras(g, wf)
     _link_turbo_shift_switch(g)
+    _promote_trim_audio_start(g)
     wf = _attach_controlnet_ref_image(g, wf)
     wf = _attach_continuation_color_transfer(g, wf)
     decorate_app_nodes(g, wf)

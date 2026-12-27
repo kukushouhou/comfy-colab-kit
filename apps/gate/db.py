@@ -928,11 +928,11 @@ class GateDB:
         project_id: str | None = None,
         allowed_project_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """List recent unique image/video assets scoped to unlocked/allowed projects."""
+        """List recent unique image/video/audio assets scoped to unlocked/allowed projects."""
         if allowed_project_ids is not None and not allowed_project_ids:
             return []
         cap = max(1, min(200, int(limit)))
-        clauses = ["(mime LIKE 'image/%' OR mime LIKE 'video/%')"]
+        clauses = ["(mime LIKE 'image/%' OR mime LIKE 'video/%' OR mime LIKE 'audio/%')"]
         args: list[Any] = []
         if project_id:
             if allowed_project_ids is not None and project_id not in allowed_project_ids:

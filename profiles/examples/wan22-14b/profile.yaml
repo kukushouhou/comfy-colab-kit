@@ -363,6 +363,9 @@ workflows:
       - audio
       - 配乐音频
     - - 696
+      - start_index
+      - 音乐起始位置（秒）
+    - - 696
       - choice
       - 舞蹈风格
     - - 696

@@ -113,6 +113,7 @@
     missingReqSlotKey: "",
     dimFollowRef: {},
     refDimsCache: {},
+    audioClipCache: {},
     assetFilterSrc: "all", // 'all' | 'comfy' | 'archive'
     assetSearchQuery: "",
     libraryAssets: [],
@@ -1890,6 +1891,7 @@
   function setMode(nextMode) {
     flushPendingBridgeWrites(false);
     st.mode = nextMode === "pro" ? "pro" : "easy";
+    if (st.mode === "pro" && typeof stopEasyAudio === "function") stopEasyAudio();
     try { localStorage.setItem("kit.view_mode", st.mode); } catch (_) { /* ignore */ }
     syncHeaderAndViewport();
     if (st.mode === "easy") {
@@ -3708,6 +3710,9 @@
         kind = "combo";
         defaultVal = "clip_by_clip";
         options = { values: ["clip_by_clip", "full"] };
+      } else if (widgetName === "start_time" || widgetName === "end_time") {
+        kind = "text";
+        defaultVal = widgetName === "start_time" ? "0:00" : "0:30";
       } else if (widgetName === "choice" || widgetName === "choice_1" || widgetName === "choice_2") {
         kind = "combo";
         if (/舞蹈风格|dance\s*style/i.test(rawLbl)) {
@@ -4100,6 +4105,7 @@
     st.missingReqSlotKey = "";
     st.openAssetSlotIdx = -1;
     st.mobilePickerSlotIdx = -1;
+    stopEasyAudio();
     if (pendingUpload) st.pendingRefUpload = pendingUpload;
     renderWorkflowTabs();
 
@@ -4242,6 +4248,7 @@
   }
 
   function setWidgetVal(w, val, rerender = false, debounceText = false) {
+    if (w.kind === "audio" && w.value !== val && typeof stopEasyAudio === "function") stopEasyAudio();
     w.value = val;
     if (isEnhancerWidget(w)) {
       st.enhancerPref = Boolean(val);
@@ -4481,7 +4488,11 @@
   async function applyArchivedAssetToWidget(mw, asset) {
     if (!mw || !asset) return;
     const wkey = `${mw.nodeId}:${mw.widgetName}`;
-    const previewUrl = asset.thumb_url || asset.thumbUrl || asset.url || asset.assetUrl || `/_gate/archive/assets/${encodeURIComponent(asset.id || asset.assetId)}`;
+    const rawUrl = asset.url || asset.assetUrl || `/_gate/archive/assets/${encodeURIComponent(asset.id || asset.assetId)}`;
+    // 音频槽位的“缩略图”就是试听与波形的数据源，必须指向原始音频而不是封面图
+    const isAudio = mw.kind === "audio";
+    const previewUrl = isAudio ? rawUrl : (asset.thumb_url || asset.thumbUrl || rawUrl);
+    if (isAudio) stopEasyAudio();
     const optimisticName = computeOptimisticStagedName(asset);
 
     // 0ms instant optimistic UI update (zero browser download/upload)
@@ -4497,7 +4508,7 @@
     try {
       const res = await gateApi(`/_gate/archive/assets/${encodeURIComponent(aid)}/stage_input`, { method: "POST" });
       if (res?.name && res.name !== optimisticName) {
-        setSlotUploadedThumb(wkey, res.thumb_url || previewUrl);
+        setSlotUploadedThumb(wkey, isAudio ? previewUrl : (res.thumb_url || previewUrl));
         setWidgetVal(mw, res.name, true);
       }
     } catch (err) {
@@ -4525,7 +4536,7 @@
           const isAct = curVal === it.filename || (it.sha256 && curVal.includes(it.sha256.slice(0, 10)));
           const thumbInner = isAudSlot
             ? `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font:700 18px var(--mono);color:var(--y)">♪</div>`
-            : `<img src="${esc(it.thumbUrl)}" data-fallback-src="${esc(it.assetUrl || it.url || it.thumbUrl)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy">`;
+            : `<img src="${esc(it.thumbUrl)}" data-fallback-src="${esc(it.assetUrl || it.url || it.thumbUrl)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new window.URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy">`;
           return `
             <button type="button" class="easy-asset-item ${isAct ? "active" : ""}" data-pick-slot="${slotIdx}" data-pick-idx="${i}" title="${esc(it.filename)}">
               <div class="easy-asset-thumb-box">
@@ -4769,6 +4780,229 @@
     const sig = `${prof?.id || ""} ${prof?.family || ""} ${wf?.id || ""}`.toLowerCase();
     if (/wan|hunyuan|hy15/.test(sig)) return 5;
     return 8;
+  }
+
+  // ── Music segment picker (audio-driven workflows: Wan Dancer, LTX image+audio, LongCat avatar) ──
+  function isTypingInEasyForm() {
+    const ae = typeof document !== "undefined" ? document.activeElement : null;
+    const formEl = $("easy-form-scroll");
+    return Boolean(ae && formEl && formEl.contains(ae) && /^(TEXTAREA|INPUT)$/.test(ae.tagName) && ae.type !== "checkbox" && ae.type !== "range");
+  }
+
+  function parseClockSec(v) {
+    const s = String(v ?? "").trim();
+    if (/^\d+(\.\d+)?$/.test(s)) return Number(s);
+    const m = s.match(/^(\d+):(\d{1,2}(?:\.\d+)?)$/);
+    return m ? Number(m[1]) * 60 + Number(m[2]) : 0;
+  }
+
+  function fmtClock(sec) {
+    const t = Math.max(0, Math.round(Number(sec) || 0));
+    return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+  }
+
+  function findAudioSegmentSpec(widgets, mediaWidgets) {
+    const audioW = (mediaWidgets || []).find((m) => m.kind === "audio");
+    if (!audioW) return null;
+    const req = (w) => String(w.requestedName || w.widgetName || "");
+    const startW = widgets.find((w) => ["start_index", "start_time"].includes(req(w))) || null;
+    if (!startW) return null;
+    const endW = widgets.find((w) => req(w) === "end_time") || null;
+    const trimW = widgets.find((w) => req(w) === "duration" && /截取|audio/i.test(String(w.label || ""))) || null;
+    const lengthW = endW ? null : (
+      widgets.find((w) => req(w) === "choice_2")
+      || widgets.find((w) => w.kind === "number" && isDurationSecondsWidget(w, true))
+      || null
+    );
+    return { audioW, startW, endW, trimW, lengthW };
+  }
+
+  function segStartSec(spec) {
+    return spec.startW.kind === "number" ? Math.max(0, Number(spec.startW.value) || 0) : parseClockSec(spec.startW.value);
+  }
+
+  function segLenSec(spec) {
+    if (spec.endW) return Math.max(1, parseClockSec(spec.endW.value) - segStartSec(spec));
+    if (spec.lengthW) return Math.max(1, Number(spec.lengthW.value) || 5);
+    return Math.max(1, Number(spec.trimW?.value) || 5);
+  }
+
+  function writeAudioSegment(spec, start, len, rerender) {
+    const s = Math.max(0, Math.round(Number(start) || 0));
+    const l = Math.max(1, Math.round(Number(len) || 5));
+    if (spec.startW.kind === "number") {
+      if (Number(spec.startW.value) !== s) setWidgetVal(spec.startW, s, false);
+    } else if (String(spec.startW.value) !== fmtClock(s)) {
+      setWidgetVal(spec.startW, fmtClock(s), false);
+    }
+    if (spec.endW && String(spec.endW.value) !== fmtClock(s + l)) setWidgetVal(spec.endW, fmtClock(s + l), false);
+    if (spec.trimW && Number(spec.trimW.value) !== l) setWidgetVal(spec.trimW, l, false);
+    if (rerender) renderEasyControls();
+  }
+
+  let easyAudioCtx = null;
+  function getEasyAudioCtx() {
+    if (!easyAudioCtx && typeof window !== "undefined") {
+      const C = window.AudioContext || window.webkitAudioContext;
+      if (C) easyAudioCtx = new C();
+    }
+    return easyAudioCtx;
+  }
+
+  function audioSrcForSlot(mw) {
+    const name = String(mw?.value || "").trim();
+    if (!name) return "";
+    const key = `${mw.nodeId}:${mw.widgetName}`;
+    return st.uploadedThumbs[key] || `/view?filename=${encodeURIComponent(name)}&type=input`;
+  }
+
+  function computeAudioPeaks(buf, bins) {
+    const data = buf.getChannelData(0);
+    const step = Math.max(1, Math.floor(data.length / bins));
+    const peaks = new Float32Array(bins);
+    let maxPeak = 0;
+    for (let b = 0; b < bins; b += 1) {
+      let m = 0;
+      const end = Math.min(data.length, (b + 1) * step);
+      for (let i = b * step; i < end; i += 4) {
+        const v = Math.abs(data[i]);
+        if (v > m) m = v;
+      }
+      peaks[b] = m;
+      if (m > maxPeak) maxPeak = m;
+    }
+    if (maxPeak > 0) for (let b = 0; b < bins; b += 1) peaks[b] /= maxPeak;
+    return peaks;
+  }
+
+  function getAudioClip(url) {
+    if (!url) return null;
+    const cached = st.audioClipCache[url];
+    if (cached) return cached;
+    const ent = { state: "loading" };
+    st.audioClipCache[url] = ent;
+    const ctx = getEasyAudioCtx();
+    if (!ctx) {
+      ent.state = "failed";
+      return ent;
+    }
+    // Tradeoff note: a failed fetch/decode only hides the waveform; the start-second box in 更多设置 still works and Run is never blocked.
+    fetch(url)
+      .then((r) => { if (!r.ok) throw new Error(String(r.status)); return r.arrayBuffer(); })
+      .then((ab) => new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)))
+      .then((buf) => {
+        ent.state = "ready";
+        ent.buffer = buf;
+        ent.duration = buf.duration;
+        ent.peaks = computeAudioPeaks(buf, 600);
+        if (st.mode === "easy" && !isTypingInEasyForm()) renderEasyControls();
+      })
+      .catch(() => {
+        ent.state = "failed";
+        if (st.mode === "easy" && !isTypingInEasyForm()) renderEasyControls();
+      });
+    return ent;
+  }
+
+  const EASY_PLAY_SVG = '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 1.2 L8.8 5 L2.5 8.8 Z" fill="currentColor"/></svg>';
+  const EASY_STOP_SVG = '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1" y="1" width="8" height="8" rx="1" fill="currentColor"/></svg>';
+  const easyPlayer = { src: null, raf: 0, t0: 0, from: 0, until: 0, total: 1, showHead: false };
+
+  function syncEasyAudioHead() {
+    const head = $("easy-audio-head");
+    const wave = $("easy-audio-wave");
+    const btn = $("easy-audio-play");
+    const playing = Boolean(easyPlayer.src && easyPlayer.showHead);
+    if (head && wave) {
+      head.hidden = !playing;
+      const ctx = getEasyAudioCtx();
+      if (playing && ctx) {
+        const pos = Math.min(easyPlayer.until, easyPlayer.from + (ctx.currentTime - easyPlayer.t0));
+        head.style.left = `${(pos / easyPlayer.total) * wave.clientWidth}px`;
+      }
+    }
+    if (btn) {
+      // Only swap the icon on state change: rewriting it every frame removes the <svg> under the pointer
+      // between mousedown and mouseup, which swallows the click.
+      const want = playing ? "stop" : "play";
+      if (btn.dataset.state !== want) {
+        btn.dataset.state = want;
+        btn.innerHTML = playing ? EASY_STOP_SVG : EASY_PLAY_SVG;
+        const t = playing ? (isZh() ? "停止" : "Stop") : (isZh() ? "试听" : "Play");
+        btn.title = t;
+        btn.setAttribute("aria-label", t);
+      }
+    }
+  }
+
+  function stopEasyAudio() {
+    if (easyPlayer.src) {
+      try { easyPlayer.src.onended = null; easyPlayer.src.stop(); } catch (_) { /* ignore */ }
+      easyPlayer.src = null;
+    }
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(easyPlayer.raf);
+    easyPlayer.showHead = false;
+    syncEasyAudioHead();
+  }
+
+  function playEasyAudio(clip, from, until, showHead) {
+    const ctx = getEasyAudioCtx();
+    if (!ctx || !clip?.buffer) return;
+    if (ctx.state === "suspended") ctx.resume();
+    if (easyPlayer.src) {
+      try { easyPlayer.src.onended = null; easyPlayer.src.stop(); } catch (_) { /* ignore */ }
+    }
+    const begin = Math.max(0, Math.min(clip.duration - 0.05, from));
+    const end = Math.min(clip.duration, until);
+    const src = ctx.createBufferSource();
+    src.buffer = clip.buffer;
+    src.connect(ctx.destination);
+    src.start(0, begin, Math.max(0.05, end - begin));
+    Object.assign(easyPlayer, { src, t0: ctx.currentTime, from: begin, until: end, total: clip.duration, showHead });
+    src.onended = () => {
+      if (easyPlayer.src !== src) return;
+      easyPlayer.src = null;
+      easyPlayer.showHead = false;
+      cancelAnimationFrame(easyPlayer.raf);
+      syncEasyAudioHead();
+    };
+    cancelAnimationFrame(easyPlayer.raf);
+    if (showHead) {
+      const tick = () => {
+        if (easyPlayer.src !== src) return;
+        syncEasyAudioHead();
+        easyPlayer.raf = requestAnimationFrame(tick);
+      };
+      tick();
+    } else {
+      syncEasyAudioHead();
+    }
+  }
+
+  function drawEasyWave(canvas, peaks, total, selStart, selLen) {
+    if (!canvas || !peaks) return;
+    const r = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(r.width * dpr));
+    canvas.height = Math.max(1, Math.round(r.height * dpr));
+    const c = canvas.getContext("2d");
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, r.width, r.height);
+    const muted = (getComputedStyle(canvas).getPropertyValue("--muted") || "#888").trim() || "#888";
+    const accent = (getComputedStyle(canvas).getPropertyValue("--y") || "#F59E0B").trim() || "#F59E0B";
+    const bars = Math.max(1, Math.floor(r.width / 3));
+    const selL = (selStart / total) * r.width;
+    const selR = ((selStart + selLen) / total) * r.width;
+    for (let i = 0; i < bars; i += 1) {
+      const p = peaks[Math.min(peaks.length - 1, Math.floor((i / bars) * peaks.length))] || 0;
+      const h = Math.max(2, p * (r.height - 14));
+      const bx = i * 3;
+      const inside = bx + 2 > selL && bx < selR;
+      c.fillStyle = inside ? accent : muted;
+      c.globalAlpha = inside ? 0.95 : 0.35;
+      c.fillRect(bx, (r.height - h) / 2, 2, h);
+    }
+    c.globalAlpha = 1;
   }
 
   function getDimensionClarityTiers(isVideoWf, alignStep) {
@@ -5062,6 +5296,59 @@
       `);
     }
 
+    // 1b. Music segment picker: waveform + draggable window (width = video length), scrub while dragging,
+    //     full segment playback on release. Start/end/trim widgets are written from here and hidden below.
+    const audioSpec = findAudioSegmentSpec(st.widgets, mediaWidgets);
+    const audioHasFile = Boolean(audioSpec && String(audioSpec.audioW.value || "").trim());
+    const audioClip = audioHasFile ? getAudioClip(audioSrcForSlot(audioSpec.audioW)) : null;
+    let segStart = audioSpec ? segStartSec(audioSpec) : 0;
+    const segLen = audioSpec ? segLenSec(audioSpec) : 5;
+    if (audioSpec) {
+      if (audioClip?.state === "ready" && segStart + segLen > audioClip.duration) {
+        segStart = Math.max(0, Math.floor(audioClip.duration - segLen));
+      }
+      writeAudioSegment(audioSpec, segStart, segLen, false);
+    }
+    if (audioSpec && audioHasFile) {
+      const isDancer = /dancer|舞/i.test(`${curWf?.id || ""} ${curWf?.title || ""}`);
+      const pickLbl = isZh() ? (isDancer ? "选择舞蹈用的音乐片段" : "选择音乐片段") : "Pick Music Segment";
+      const ready = audioClip?.state === "ready";
+      const waveBody = ready
+        ? `<canvas class="easy-audio-canvas" id="easy-audio-canvas"></canvas>
+           <div class="easy-audio-sel" id="easy-audio-sel" style="left:${(segStart / audioClip.duration) * 100}%;width:${Math.min(100, (segLen / audioClip.duration) * 100)}%"></div>
+           <div class="easy-audio-head" id="easy-audio-head" hidden></div>`
+        : `<div class="easy-audio-msg">${audioClip?.state === "failed"
+            ? esc(isZh() ? "无法读取这段音乐" : "Unable to read this audio")
+            : `<span class="easy-audio-spin"></span>${esc(isZh() ? "正在读取音乐…" : "Loading audio…")}`}</div>`;
+      const lenPills = audioSpec.endW
+        ? `<div class="easy-field-head" style="margin-top:6px"><span class="easy-lbl">${isZh() ? "视频时长" : "Video Duration"}</span><span style="font:600 11.5px var(--mono);color:var(--y)">${segLen} ${isZh() ? "秒" : "s"}</span></div>
+           <div class="easy-pill-choices">${[5, 10, 15, 20, 30].map((s) => `<button type="button" class="easy-choice-pill ${Math.abs(segLen - s) < 0.5 ? "active" : ""}" data-seg-len="${s}">${s} ${isZh() ? "秒" : "s"}</button>`).join("")}</div>`
+        : "";
+      htmlParts.push(`
+        <div class="easy-field">
+          <div class="easy-field-head">
+            <span class="easy-lbl">${esc(pickLbl)}</span>
+            <span class="easy-audio-top">
+              <span class="easy-audio-range" id="easy-audio-range">${fmtClock(segStart)} – ${fmtClock(segStart + segLen)}</span>
+              ${ready ? `<button type="button" class="easy-audio-play" id="easy-audio-play" title="${isZh() ? "试听" : "Play"}" aria-label="${isZh() ? "试听" : "Play"}">${EASY_PLAY_SVG}</button>` : ""}
+            </span>
+          </div>
+          <div class="easy-audio-wave" id="easy-audio-wave">${waveBody}</div>
+          ${ready ? `<div class="easy-audio-axis"><span>0:00</span><span>${fmtClock(audioClip.duration)}</span></div>` : ""}
+          ${lenPills}
+        </div>
+      `);
+    }
+    const segSkip = new Set(audioSpec ? [audioSpec.startW, audioSpec.endW, audioSpec.trimW].filter(Boolean) : []);
+    if (audioSpec) {
+      advParts.push(`
+        <div class="easy-field">
+          <label class="easy-lbl">${isZh() ? "音乐起始位置（秒）" : "Music Start (s)"}</label>
+          <input type="number" class="easy-input" data-seg-start="1" value="${Math.round(segStart)}" min="0" step="1">
+        </div>
+      `);
+    }
+
     // 2. Main Prompt + Optional Auto-Polish Switch + Active Reference Quick-Insert Tags
     if (mainPrompt) {
       const enhHtml = enhancerWidget ? `
@@ -5114,6 +5401,7 @@
     let pairRendered = false;
 
     for (const w of otherWidgets) {
+      if (segSkip.has(w)) continue;
       const wkey = `${w.nodeId}:${w.widgetName}`;
       const cleanLbl = cleanEasyLabel(w.label, w);
 
@@ -5614,9 +5902,98 @@
         if (st.mobilePickerSlotIdx === idx) st.mobilePickerSlotIdx = -1;
         st.easyFormWarn = "";
         st.missingReqSlotKey = "";
+        if (mw.kind === "audio") stopEasyAudio();
         setWidgetVal(mw, "", true);
       };
     });
+
+    if (audioSpec) {
+      const commitStart = (sec, play) => {
+        const total = audioClip?.state === "ready" ? audioClip.duration : Infinity;
+        const maxStart = Math.max(0, Math.floor(total - segLen));
+        const s = Math.max(0, Math.min(maxStart, Math.round(sec)));
+        writeAudioSegment(audioSpec, s, segLen, false);
+        return s;
+      };
+      formEl.querySelectorAll("[data-seg-len]").forEach((pill) => {
+        pill.onclick = () => {
+          stopEasyAudio();
+          writeAudioSegment(audioSpec, segStart, Number(pill.dataset.segLen) || 5, true);
+        };
+      });
+      formEl.querySelectorAll("[data-seg-start]").forEach((inp) => {
+        inp.onchange = () => {
+          stopEasyAudio();
+          commitStart(Number(inp.value) || 0);
+          renderEasyControls();
+        };
+      });
+      const wave = $("easy-audio-wave");
+      const sel = $("easy-audio-sel");
+      const canvas = $("easy-audio-canvas");
+      if (audioClip?.state === "ready" && wave && sel && canvas) {
+        const total = audioClip.duration;
+        let liveStart = segStart;
+        const paint = () => {
+          sel.style.left = `${(liveStart / total) * 100}%`;
+          const rng = $("easy-audio-range");
+          if (rng) rng.textContent = `${fmtClock(liveStart)} – ${fmtClock(liveStart + segLen)}`;
+          drawEasyWave(canvas, audioClip.peaks, total, liveStart, segLen);
+        };
+        const finish = () => {
+          liveStart = commitStart(liveStart);
+          paint();
+          const adv = formEl.querySelector("[data-seg-start]");
+          if (adv) adv.value = String(liveStart);
+          playEasyAudio(audioClip, liveStart, liveStart + segLen, true);
+        };
+        paint();
+        syncEasyAudioHead();
+        let drag = null;
+        let lastScrub = 0;
+        sel.onpointerdown = (e) => {
+          e.stopPropagation();
+          drag = { x: e.clientX, s0: liveStart };
+          sel.classList.add("drag");
+          try { sel.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+          playEasyAudio(audioClip, liveStart, liveStart + 0.18, false);
+        };
+        sel.onpointermove = (e) => {
+          if (!drag) return;
+          const w = wave.clientWidth || 1;
+          const next = Math.max(0, Math.min(Math.max(0, total - segLen), drag.s0 + ((e.clientX - drag.x) / w) * total));
+          if (Math.abs(next - liveStart) < 0.01) return;
+          liveStart = next;
+          paint();
+          const now = performance.now();
+          if (now - lastScrub >= 90) {
+            lastScrub = now;
+            playEasyAudio(audioClip, liveStart, liveStart + 0.18, false);
+          }
+        };
+        const endDrag = () => {
+          if (!drag) return;
+          drag = null;
+          sel.classList.remove("drag");
+          finish();
+        };
+        sel.onpointerup = endDrag;
+        sel.onpointercancel = endDrag;
+        wave.onpointerdown = (e) => {
+          if (e.target === sel) return;
+          const r = wave.getBoundingClientRect();
+          liveStart = ((e.clientX - r.left) / (r.width || 1)) * total - segLen / 2;
+          finish();
+        };
+        const playBtn = $("easy-audio-play");
+        if (playBtn) {
+          playBtn.onclick = () => {
+            if (easyPlayer.src && easyPlayer.showHead) stopEasyAudio();
+            else playEasyAudio(audioClip, liveStart, liveStart + segLen, true);
+          };
+        }
+      }
+    }
 
     formEl.querySelectorAll("[data-ref-idx]").forEach((card) => {
       const idx = Number(card.dataset.refIdx);
@@ -7423,7 +7800,7 @@
           <button type="button" class="easy-thumb-btn ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(out0.filename || "")}">
             ${isVid && !out0.thumb_url && !out0.has_thumb
               ? `<video src="${esc(thumbSrc)}" muted preload="metadata"></video>`
-              : `<img src="${esc(thumbSrc)}" data-fallback-src="${esc(fullSrc)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy" decoding="async">`}
+              : `<img src="${esc(thumbSrc)}" data-fallback-src="${esc(fullSrc)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new window.URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy" decoding="async">`}
             ${isVid ? '<span class="easy-thumb-tag">▶</span>' : (outs.length > 1 ? `<span class="easy-thumb-tag">×${outs.length}</span>` : "")}
           </button>
         `);
@@ -8447,6 +8824,8 @@
     const openDrawer = () => {
       st.mobileDrawerOpen = true;
       $("easy-studio")?.classList.add("drawer-open");
+      // 波形画布在抽屉收起时宽度为 0，展开后需按真实尺寸重绘一次
+      if (st.mode === "easy" && $("easy-audio-wave")) requestAnimationFrame(() => renderEasyControls());
     };
     const closeDrawer = () => {
       st.mobileDrawerOpen = false;
@@ -8842,6 +9221,8 @@
     st.easyFormWarn = "";
     st.missingReqSlotKey = "";
     st.refDimsCache = {};
+    st.audioClipCache = {};
+    stopEasyAudio();
     st.pendingRefUpload = null;
     st.liveProgress = null;
     st.liveStage = null;

@@ -1192,7 +1192,7 @@ def test_studio_js_video_decoder_filtering_and_precision_snapping():
     }}
     console.log("JS_HARNESS_OK");
     """
-    res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=False)
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
     assert res.returncode == 0, res.stderr
     assert "JS_HARNESS_OK" in res.stdout
 
@@ -1320,7 +1320,7 @@ def test_studio_js_runtime_log_parser_and_filters():
     if (filterRuntimeLogs(all).length !== 1) throw new Error("Expected 1 search match");
     console.log("LOG_PARSER_OK");
     """
-    res = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=False)
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
     assert res.returncode == 0, res.stderr
     assert "LOG_PARSER_OK" in res.stdout
 
@@ -1882,6 +1882,7 @@ def test_studio_upload_rollback_blob_revoke_and_reset_epoch_isolation():
     const refreshAssetLibrary = () => {{}};
     const cancelPendingBridgeWrites = () => {{}};
     const clearLivePreviewBlob = () => {{ st.livePreviewUrl = ""; st.livePreviewPid = ""; }};
+    const stopEasyAudio = () => {{}};
     const scheduleProgressRender = () => {{}};
     const buildPipelinePlanFromPrompt = (_p, opts) => ({{
       stages: [{{ key: "sampler", kind: "sampler", orderRank: 30 }}],
@@ -2161,3 +2162,87 @@ def test_wan22_turbo_toggle_also_switches_shift(wf_file, bool_id, sampler_ids):
 
 
 
+
+
+def test_dancer_trim_audio_start_is_promoted_to_subgraph_input():
+    wf_path = ROOT / "profiles/examples/wan22-14b/workflows/official_video_wan_dancer.json"
+    g = json.loads(wf_path.read_text(encoding="utf-8"))
+    assert setup._promote_trim_audio_start(g) == 1
+    inst = next(n for n in g["nodes"] if n["id"] == 696)
+    sg = next(s for s in g["definitions"]["subgraphs"] if s["id"] == inst["type"])
+    links = {l["id"]: l for l in sg["links"]}
+    idx = next(i for i, s in enumerate(sg["inputs"]) if s["name"] == "start_index")
+    sg_inp = sg["inputs"][idx]
+    lk = links[sg_inp["linkIds"][0]]
+    trim = next(n for n in sg["nodes"] if n["id"] == lk["target_id"])
+    assert trim["type"] == "TrimAudioDuration"
+    assert lk["origin_id"] == -10 and lk["origin_slot"] == idx and lk["type"] == "FLOAT"
+    assert trim["inputs"][lk["target_slot"]]["name"] == "start_index"
+    assert trim["inputs"][lk["target_slot"]]["link"] == lk["id"]
+    assert sg["state"]["lastLinkId"] == max(links)
+    assert any(s.get("name") == "start_index" and s.get("widget") == {"name": "start_index"} for s in inst["inputs"])
+    assert [str(trim["id"]), "start_index"] in inst["properties"]["proxyWidgets"]
+    # idempotent and inert on graphs without the trim shape
+    assert setup._promote_trim_audio_start(g) == 0
+    i2v = json.loads((ROOT / "profiles/examples/wan22-14b/workflows/official_video_wan2_2_14B_i2v.json").read_text(encoding="utf-8"))
+    before = json.dumps(i2v, sort_keys=True)
+    assert setup._promote_trim_audio_start(i2v) == 0 and json.dumps(i2v, sort_keys=True) == before
+
+
+def test_easy_audio_segment_spec_and_writeback():
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+    a = studio_src.index("function isTypingInEasyForm(")
+    b = studio_src.index("let easyAudioCtx = null;")
+    d1 = studio_src.index("function isDurationSecondsWidget(")
+    d2 = studio_src.index("function isUnitStrengthWidget(")
+    harness = f"""
+    const $ = () => null;
+    const document = {{ activeElement: null }};
+    const isFrameLengthWidget = (w, v) => Boolean(v && w && w.kind === "number" && (w.requestedName === "length"));
+    let renders = 0;
+    const renderEasyControls = () => {{ renders += 1; }};
+    const setWidgetVal = (w, v) => {{ w.value = v; }};
+    {studio_src[d1:d2]}
+    {studio_src[a:b]}
+
+    if (parseClockSec("1:35") !== 95 || parseClockSec("12") !== 12 || fmtClock(95) !== "1:35" || fmtClock(0) !== "0:00") {{
+      throw new Error("clock helpers wrong");
+    }}
+    // Wan Dancer: start_index (number) + hidden trim duration synced to final duration combo
+    const dAudio = {{ kind: "audio", requestedName: "audio", value: "song.mp3" }};
+    const dStart = {{ kind: "number", requestedName: "start_index", label: "音乐起始位置（秒）", value: 0 }};
+    const dTrim = {{ kind: "number", requestedName: "duration", label: "截取音乐时长（秒）", value: 25 }};
+    const dLen = {{ kind: "combo", requestedName: "choice_2", label: "视频时长", value: "10" }};
+    const dSpec = findAudioSegmentSpec([dAudio, dStart, dTrim, dLen], [dAudio]);
+    if (!dSpec || dSpec.trimW !== dTrim || dSpec.lengthW !== dLen || segLenSec(dSpec) !== 10) throw new Error("dancer spec wrong");
+    writeAudioSegment(dSpec, 45.4, segLenSec(dSpec), false);
+    if (dStart.value !== 45 || dTrim.value !== 10) throw new Error("dancer writeback wrong: " + JSON.stringify([dStart, dTrim]));
+
+    // LTX image+audio: start_index + video duration seconds, no trim widget
+    const lAudio = {{ kind: "audio", requestedName: "audio", value: "a.mp3" }};
+    const lStart = {{ kind: "number", requestedName: "start_index", label: "音频起始位置（秒）", value: 3 }};
+    const lDur = {{ kind: "number", requestedName: "value_4", label: "视频时长", value: 8 }};
+    const lSpec = findAudioSegmentSpec([lAudio, lStart, lDur], [lAudio]);
+    if (!lSpec || lSpec.lengthW !== lDur || lSpec.trimW || segLenSec(lSpec) !== 8 || segStartSec(lSpec) !== 3) throw new Error("ltx spec wrong");
+
+    // LongCat: start_time / end_time clock strings; length derived from end - start
+    const cAudio = {{ kind: "audio", requestedName: "audio", value: "v.wav" }};
+    const cStart = {{ kind: "text", requestedName: "start_time", value: "0:27" }};
+    const cEnd = {{ kind: "text", requestedName: "end_time", value: "0:53" }};
+    const cSpec = findAudioSegmentSpec([cAudio, cStart, cEnd], [cAudio]);
+    if (!cSpec || cSpec.endW !== cEnd || segLenSec(cSpec) !== 26) throw new Error("longcat spec wrong");
+    writeAudioSegment(cSpec, 65, 10, true);
+    if (cStart.value !== "1:05" || cEnd.value !== "1:15" || renders !== 1) throw new Error("longcat writeback wrong");
+
+    // No start widget -> no picker
+    if (findAudioSegmentSpec([cAudio], [cAudio]) !== null) throw new Error("spec without start widget");
+    console.log("AUDIO_SEGMENT_OK");
+    """
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, res.stderr
+    assert "AUDIO_SEGMENT_OK" in res.stdout
