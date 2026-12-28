@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Comfy Colab Kit - 高配卡防降级抢卡助手
 // @namespace    https://github.com/kukushouhou/comfy-colab-kit
-// @version      0.3.0
+// @version      0.4.0
 // @description  Hook Google Colab 网页原生 AJAX（XHR/fetch），拦截自动降级到 L4/T4 并直接构造失败；同时驱动 Colab 原生界面按自定义高配显卡顺序（如 G4 → H100 → A100）自动点选轮询抢卡。
 // @author       Comfy Colab Kit
 // @match        https://colab.research.google.com/*
@@ -708,7 +708,31 @@
     }
   }
 
+  function clickInnerButton(host) {
+    if (!host) return false;
+    // Pierce Material Web 3 / colab-toolbar-button nested shadow DOMs to the real <button>
+    let cur = host;
+    for (let depth = 0; depth < 4 && cur; depth++) {
+      if (cur.shadowRoot) {
+        const inner =
+          cur.shadowRoot.querySelector("button#button, button, md-text-button#button, input.mdc-radio__native-control") ||
+          null;
+        if (inner) {
+          cur = inner;
+          continue;
+        }
+      }
+      break;
+    }
+    return safeClick(cur);
+  }
+
+  function getRuntimeDialog() {
+    return document.querySelector("md-dialog.change-runtime-type[open]") || null;
+  }
+
   function isRuntimeDialogOpen() {
+    if (getRuntimeDialog()) return true;
     if (findDeepByText(/硬件加速器|Hardware accelerator/i)) return true;
     const hasSave = Boolean(findDeepByText(/^(保存|Save)$/i, isClickableTag));
     const hasGpuRadio = Boolean(
@@ -719,14 +743,16 @@
 
   async function openChangeRuntimeDialog(epoch) {
     if (isRuntimeDialogOpen()) return true;
-    // Path A: click #runtime-menu-button or "代码执行程序" / "Runtime" top menu -> "更改运行时类型" / "Change runtime type"
+    // Path A: real Colab Closure menu (#runtime-menu-button -> [command="change-runtime-type"])
     const runtimeMenu =
       document.getElementById("runtime-menu-button") ||
       findDeepByText(/^(代码执行程序|Runtime)$/i, isClickableTag);
     if (runtimeMenu) {
       safeClick(runtimeMenu);
       const menuItem = await waitForDeep(
-        () => findDeepByText(/更改运行时类型|Change runtime type/i, isClickableTag),
+        () =>
+          document.querySelector('[command="change-runtime-type"]') ||
+          findDeepByText(/更改运行时类型|Change runtime type/i, isClickableTag),
         2500,
         epoch,
       );
@@ -736,18 +762,22 @@
         if (dlg) return true;
       }
     }
-    // Path B: click connect dropdown arrow -> "更改运行时类型"
-    const all = collectDeepElements(document.body);
-    const arrow = all.find(
-      (el) =>
-        isVisible(el) &&
-        isClickableTag(el) &&
-        /additional connection options|其他连接选项|更改运行时/i.test(elText(el)),
-    );
+    // Path B: colab-connect-button -> #connect-dropdown -> [command="change-runtime-type"]
+    const connHost = document.querySelector("colab-connect-button");
+    const arrow =
+      connHost?.shadowRoot?.querySelector("#connect-dropdown") ||
+      collectDeepElements(document.body).find(
+        (el) =>
+          isVisible(el) &&
+          isClickableTag(el) &&
+          /additional connection options|其他连接选项|更改运行时/i.test(elText(el)),
+      );
     if (arrow) {
-      safeClick(arrow);
+      clickInnerButton(arrow);
       const menuItem = await waitForDeep(
-        () => findDeepByText(/更改运行时类型|Change runtime type/i, isClickableTag),
+        () =>
+          document.querySelector('[command="change-runtime-type"]') ||
+          findDeepByText(/更改运行时类型|Change runtime type/i, isClickableTag),
         2500,
         epoch,
       );
@@ -761,6 +791,16 @@
   }
 
   function findGpuOptionInDialog(gpu) {
+    // Exact live Colab Shadow DOM path: md-dialog.change-runtime-type[open] -> colab-runtime-attributes-selector -> shadowRoot -> mwc-radio[value="GPU,<GPU>"]
+    const dlg = getRuntimeDialog();
+    const attrSel = dlg ? dlg.querySelector("colab-runtime-attributes-selector") : document.querySelector("colab-runtime-attributes-selector");
+    if (attrSel && attrSel.shadowRoot) {
+      const mwc = attrSel.shadowRoot.querySelector(`mwc-radio[name="accelerator"][value="GPU,${gpu}"]`);
+      if (mwc) {
+        const disabled = Boolean(mwc.disabled || mwc.hasAttribute("disabled") || mwc.closest?.("mwc-formfield[disabled]"));
+        return { disabled, el: mwc };
+      }
+    }
     const re = new RegExp(`\\b${gpu}\\b(?:\\s*GPU)?`, "i");
     const all = collectDeepElements(document.body);
     for (const el of all) {
@@ -772,7 +812,6 @@
         return { disabled: false, el };
       }
     }
-    // Fallback: label wrapping or sibling to a radio input
     for (const el of all) {
       if (!isVisible(el)) continue;
       const txt = elText(el);
@@ -797,36 +836,48 @@
 
     const opt = findGpuOptionInDialog(gpu);
     if (!opt || opt.disabled) {
-      const cancelBtn = findDeepByText(/^(取消|Cancel)$/i, isClickableTag);
-      if (cancelBtn) safeClick(cancelBtn);
+      const dlg = getRuntimeDialog();
+      const cancelBtn =
+        dlg?.querySelector('md-text-button[value="cancel"]') ||
+        findDeepByText(/^(取消|Cancel)$/i, isClickableTag);
+      if (cancelBtn) clickInnerButton(cancelBtn);
       return { outcome: "option_unavailable", detail: opt?.disabled ? `${gpu} 不可选` : `未找到 ${gpu} 选项` };
     }
 
-    safeClick(opt.el);
+    clickInnerButton(opt.el);
     await sleepCancelable(200);
     if (runtime.runEpoch !== epoch) return { outcome: "stopped" };
 
     // Start listening for the AJAX assign verdict BEFORE clicking Save
     const waitPromise = waitAssignOutcome(15000, epoch);
 
-    const saveBtn = findDeepByText(/^(保存|Save)$/i, isClickableTag);
+    const dlg = getRuntimeDialog();
+    const saveBtn =
+      dlg?.querySelector('md-filled-button[value="ok"]') ||
+      findDeepByText(/^(保存|Save)$/i, isClickableTag);
     if (!saveBtn) {
       return { outcome: "ui_not_found", detail: "未找到「保存」按钮" };
     }
-    safeClick(saveBtn);
+    clickInnerButton(saveBtn);
     await sleepCancelable(350);
 
     // Handle Colab's "terminate existing session?" confirmation if shown
-    const confirmBtn = findDeepByText(/^(确定|是|OK|Yes|继续|Continue)$/i, isClickableTag);
+    const confirmBtn =
+      document.querySelector('md-dialog[open]:not(.change-runtime-type) md-filled-button[value="ok"]') ||
+      findDeepByText(/^(确定|是|OK|Yes|继续|Continue)$/i, isClickableTag);
     if (confirmBtn) {
-      safeClick(confirmBtn);
+      clickInnerButton(confirmBtn);
       await sleepCancelable(300);
     }
 
-    // If saving didn't auto-connect (e.g. notebook shows "连接 H100 高 RAM"), click the Connect button
-    const connectBtn = findDeepByText(/^(连接|重新连接|Connect|Reconnect)(?:\s|$)/i, isClickableTag);
-    if (connectBtn) {
-      safeClick(connectBtn);
+    // If saving didn't auto-connect (e.g. colab-connect-button shows "连接 H100 高 RAM" or "重新连接"), click #connect
+    const connHost = document.querySelector("colab-connect-button");
+    const connToolbar = connHost?.shadowRoot?.querySelector("colab-toolbar-button#connect") || null;
+    if (connToolbar && /^(连接|重新连接|Connect|Reconnect)(?:\s|$)/i.test(elText(connToolbar))) {
+      clickInnerButton(connToolbar);
+    } else {
+      const connectBtn = findDeepByText(/^(连接|重新连接|Connect|Reconnect)(?:\s|$)/i, isClickableTag);
+      if (connectBtn) clickInnerButton(connectBtn);
     }
 
     const ev = await waitPromise;
@@ -854,18 +905,28 @@
     if (runtimeMenu) {
       safeClick(runtimeMenu);
       const discItem = await waitForDeep(
-        () => findDeepByText(/断开连接并删除运行时|Disconnect and delete runtime/i, isClickableTag),
-        2000,
+        () =>
+          document.querySelector('[command="powerwash-current-vm"]') ||
+          findDeepByText(/断开连接并删除运行时|Disconnect and delete runtime/i, isClickableTag),
+        2500,
         epoch,
       );
       if (discItem) {
+        if (discItem.getAttribute?.("aria-disabled") === "true" || /disabled/i.test(String(discItem.className || ""))) {
+          safeClick(runtimeMenu);
+          pushLog("当前没有运行中的实例可清理", "muted");
+          setStatus("待机", "idle");
+          return;
+        }
         safeClick(discItem);
         const okBtn = await waitForDeep(
-          () => findDeepByText(/^(是|确定|Yes|OK)$/i, isClickableTag),
+          () =>
+            document.querySelector('md-dialog[open] md-filled-button[value="ok"]') ||
+            findDeepByText(/^(是|确定|Yes|OK)$/i, isClickableTag),
           2000,
           epoch,
         );
-        if (okBtn) safeClick(okBtn);
+        if (okBtn) clickInnerButton(okBtn);
         pushLog("已触发「断开连接并删除运行时」", "ok");
         setStatus("已清理旧实例", "idle");
         return;
