@@ -547,6 +547,7 @@
     function update() {
       if (!wf || wf.id !== st.activeWorkflowId) return;
       const p = getParams();
+      const restricted = currentStatus()?.shutdown?.restricted;
       const download = $("h3-enhancement");
       if (download) {
         const html = enhancementHtml(p);
@@ -557,6 +558,8 @@
           if (button) button.onclick = () => triggerOnDemandFetch(fetchId);
         }
       }
+      const fetchButton = $("h3-download");
+      if (fetchButton) fetchButton.disabled = Boolean(restricted);
       const summary = $("h3-length");
       if (summary) {
         const ready = p.cont && p.v && p.longEnough && !p.busy && !p.durationError;
@@ -574,7 +577,7 @@
         const btn = $(id);
         if (!btn) continue;
         if (api.waiting) continue;
-        btn.disabled = Boolean(p.reason);
+        btn.disabled = Boolean(restricted || p.reason);
         btn.title = p.reason || "";
       }
     }

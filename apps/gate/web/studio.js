@@ -1403,8 +1403,7 @@
           const cidParam = typeof cid !== "undefined" ? `?cid=${encodeURIComponent(cid)}` : "";
           const fresh = await gateApi(`/_gate/status${cidParam}`);
           if (typeof S !== "undefined" && fresh) {
-            Object.assign(S, fresh);
-            if (typeof render === "function") render();
+            applyGateStatus(fresh);
           }
         } catch (_) { /* SSE will deliver state */ }
         return;
@@ -2294,6 +2293,120 @@
     return s.remaining_s != null ? Math.max(0, Number(s.remaining_s)) : null;
   }
 
+  let foldedDeadline = null;
+
+  function shutdownMessage(plan) {
+    const zh = isZh();
+    if (plan.phase === "save_failed") return zh ? "作品尚未保存，正在重试，暂不关机" : "Retrying the save before shutdown.";
+    if (plan.reason === "unconfirmed") return zh ? "已连续 20 分钟无法确认任务状态" : "Task status has been unavailable for 20 minutes.";
+    if (plan.phase === "busy") return zh ? "任务进行中，暂不关机" : "Work in progress. Shutdown paused.";
+    if (plan.phase === "checking") return zh ? "正在确认任务状态，暂不关机" : "Checking for active tasks before shutdown";
+    if (plan.phase === "direct" && plan.restricted) {
+      return zh ? "已提交的任务完成后自动关机，暂不接收新任务" : "Finishing submitted tasks. New submissions are paused.";
+    }
+    if (plan.restricted) {
+      const why = plan.reason === "quiet_hours" ? (zh ? "已进入禁用时段" : "Quiet hours have started")
+        : plan.reason === "low_balance" ? (zh ? "算力余额不足" : "Low compute balance")
+        : (zh ? "已达用量上限" : "Usage limit reached");
+      if (plan.at != null) return plan.saved ? why + (zh ? "，作品已保存" : ". Your work has been saved.") : why;
+      return why + (zh ? "。当前作品保存后再倒计时，排队任务下次继续。" : ". Saving this task before shutdown. Queued tasks will resume next time.");
+    }
+    if (plan.phase === "saving") return zh ? "正在保存作品，保存后再倒计时" : "Saving your work before the countdown starts";
+    if (plan.phase !== "countdown") return zh ? "任务正在运行，已推迟关机" : "Task in progress. Shutdown postponed.";
+    if (plan.reason === "max_session") {
+      if (plan.saved) return zh ? "已到关机时间，作品已保存" : "Session time is up. Your work has been saved.";
+      if (calcLiveSessionRemainingSec(currentStatus()) === 0) return zh ? "本次使用时长已到" : "Session time is up";
+      return zh ? "即将达到使用时长上限" : "Session time limit";
+    }
+    return zh ? "当前没有任务" : "No active tasks";
+  }
+
+  function renderShutdown(s) {
+    const bar = $("shutdown-bar");
+    const dialog = $("shutdown-dialog");
+    if (!bar || !dialog) return;
+    const plan = s?.state === "ready" && !s.private_task_gate?.locked ? s.shutdown : null;
+    if (!plan || plan.phase === "busy") {
+      bar.hidden = true;
+      foldedDeadline = null;
+      if (dialog.open) dialog.close();
+      return;
+    }
+    const zh = isZh();
+    // Use the effective deadline for shutdown and keep the separate session cap in the GPU panel.
+    const left = plan.at == null ? null : Math.max(0, Math.ceil(plan.at - Date.now() / 1000 - _serverClockOffset));
+    const timed = left != null && left > 0;
+    const message = left === 0 ? (zh ? "正在确认是否可以关机" : "Checking whether it is safe to shut down") : shutdownMessage(plan);
+    const extend = plan.reason === "max_session";
+    const showAction = timed && plan.reason !== "unconfirmed" && !plan.restricted && s.can_extend_any !== false;
+    const showDialog = timed && left <= 60 && foldedDeadline !== plan.at;
+    if (left > 60) foldedDeadline = null;
+    for (const id of ["shutdown-clock", "shutdown-countdown"]) {
+      const el = $(id);
+      el.hidden = !timed;
+      if (timed) el.textContent = fmtWaitClock(left);
+      el.classList.toggle("urgent", timed && left <= 30);
+    }
+    for (const id of ["shutdown-continue", "shutdown-keep"]) {
+      const button = $(id);
+      button.hidden = !showAction;
+      button.disabled = st.sessExtBusy;
+      button.textContent = extend ? (zh ? "加时 30 分钟" : "Add 30 min") : (zh ? "继续使用" : "Keep using");
+    }
+    const reason = $("shutdown-reason");
+    if (reason.textContent !== message) reason.textContent = message;
+    $("shutdown-label").hidden = !timed;
+    $("shutdown-label").textContent = zh ? "后自动关机" : "until shutdown";
+    $("shutdown-title").textContent = zh ? "自动关机提示" : "Automatic shutdown";
+    $("shutdown-detail").textContent = message;
+    $("shutdown-fold").textContent = zh ? "收起" : "Minimize";
+    bar.hidden = showDialog;
+    if (showDialog && !dialog.open) dialog.showModal();
+    if (!showDialog && dialog.open) dialog.close();
+  }
+
+  function initShutdown() {
+    const bar = $("shutdown-bar");
+    const dialog = $("shutdown-dialog");
+    if (!bar || !dialog) return;
+    // Native dialogs make the underlying page inert. Keep one live, actionable bar.
+    const panels = Array.from(document.querySelectorAll("dialog")).filter(panel => panel !== dialog);
+    const stack = panels.filter(panel => panel.open);
+    const measure = () => {
+      const height = bar.parentElement === document.body ? bar.offsetHeight : 0;
+      document.documentElement.style.setProperty("--shutdown-height", height + "px");
+      if (st.sessOpen) positionSessionPopover();
+    };
+    const place = () => {
+      const fullscreen = $("easy-fs-modal");
+      const host = stack.at(-1) || (fullscreen && !fullscreen.hidden ? fullscreen : null);
+      if (host) host.prepend(bar);
+      else dialog.before(bar);
+      measure();
+    };
+    for (const panel of panels) {
+      new MutationObserver(() => {
+        const i = stack.indexOf(panel);
+        if (i !== -1) stack.splice(i, 1);
+        if (panel.open) stack.push(panel);
+        place();
+      }).observe(panel, {attributes:true, attributeFilter:["open"]});
+    }
+    window.addEventListener("kit-fullscreen-change", place);
+    new ResizeObserver(measure).observe(bar);
+    if (stack.length) place();
+    dialog.onkeydown = e => e.stopPropagation();
+    dialog.oncancel = $("shutdown-fold").onclick = e => {
+      e.preventDefault();
+      foldedDeadline = currentStatus()?.shutdown?.at;
+      renderShutdown(currentStatus());
+    };
+    $("shutdown-continue").onclick = $("shutdown-keep").onclick = () => {
+      const plan = currentStatus()?.shutdown;
+      if (plan?.at && !plan.restricted) requestSessionExtend(plan.reason === "max_session" ? 30 : null);
+    };
+  }
+
   function positionSessionPopover() {
     const pop = $("sess-popover");
     const trig = $("h-gpu");
@@ -2302,7 +2415,7 @@
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     if (vw <= 640) {
       const hdr = document.querySelector(".site-header");
-      const topPx = (hdr ? hdr.getBoundingClientRect().bottom : 54) + 6;
+      const topPx = Math.max(hdr ? hdr.getBoundingClientRect().bottom : 54, $("shutdown-bar")?.getBoundingClientRect().bottom || 0) + 6;
       pop.style.top = `${Math.round(topPx)}px`;
       pop.style.left = "10px";
       pop.style.right = "10px";
@@ -2316,15 +2429,15 @@
     pop.style.width = `${Math.round(popW)}px`;
     pop.style.left = `${Math.round(clampedLeft)}px`;
     pop.style.right = "auto";
-    pop.style.top = `${Math.round(Math.max(54, rect.bottom + 8))}px`;
+    pop.style.top = `${Math.round(Math.max(54, rect.bottom + 8, ($("shutdown-bar")?.getBoundingClientRect().bottom || 0) + 6))}px`;
   }
 
   function updateSessionHeaderPill(hGpu, s) {
     const compactMobile = (window.innerWidth || 1280) <= 640;
     const upgActive = isUpgradeUiEnabled(s) && effectiveUpgradeState(s) !== "idle";
     const remSec = calcLiveSessionRemainingSec(s);
-    const remMins = remSec != null ? Math.max(0, Math.floor(remSec / 60)) : null;
-    const isWarn = Boolean(s.warn || (remMins != null && remMins <= 10));
+    const remMins = remSec != null ? Math.ceil(remSec / 60) : null;
+    const isWarn = s.warn === "session_ending" || (remSec > 0 && remSec <= (s.auto_stop?.warn_before_min ?? 10) * 60);
     const hasErrAlert = Boolean(st.unseenLogErrors > 0 || (s.last_crash && !s.last_crash.recovered));
     const parts = [];
     if (s.accelerator) parts.push(s.accelerator);
@@ -2332,7 +2445,7 @@
       const totRate = Number(s.cu.per_hour || 0) + Number(s.cu.standby_per_hour || 0);
       parts.push(`${totRate.toFixed(2).replace(/\.?0+$/, "")} CU/h`);
     }
-    if (remMins != null && !(compactMobile && upgActive)) {
+    if (!s.shutdown && remMins != null && !(compactMobile && upgActive)) {
       parts.push(compactMobile ? `${remMins}m` : (isZh() ? `剩余 ${remMins}m` : `${remMins}m left`));
     }
     hGpu.classList.toggle("open", Boolean(st.sessOpen));
@@ -2351,19 +2464,21 @@
   }
 
   async function requestSessionExtend(addMins) {
+    const idleOnly = addMins === null;
     const mins = Math.max(1, Math.min(2880, Math.round(Number(addMins) || 0)));
     if (!mins || st.sessExtBusy) return;
     st.sessExtBusy = true;
+    renderShutdown(currentStatus());
     renderSessionPopoverBody($("sess-popover"), currentStatus(), true);
     try {
       const fresh = await gateApi("/_gate/extend", {
         method: "POST",
-        body: JSON.stringify({ minutes: mins }),
+        body: JSON.stringify(idleOnly ? { idle_only: true } : { minutes: mins }),
       });
       if (typeof S !== "undefined" && S && fresh) {
-        Object.assign(S, fresh);
+        applyGateStatus(fresh);
       }
-      st.sessExtMsg = isZh() ? `已延长 ${fmtHumanDurationMin(mins)}` : `Extended by ${fmtHumanDurationMin(mins)}`;
+      st.sessExtMsg = idleOnly ? "" : (isZh() ? `已延长 ${fmtHumanDurationMin(mins)}` : `Extended by ${fmtHumanDurationMin(mins)}`);
       if (st._sessToastTimer) clearTimeout(st._sessToastTimer);
       st._sessToastTimer = setTimeout(() => {
         st.sessExtMsg = "";
@@ -2376,6 +2491,7 @@
       alert(err.message);
     } finally {
       st.sessExtBusy = false;
+      renderShutdown(currentStatus());
       syncHeaderAndViewport();
     }
   }
@@ -2444,9 +2560,13 @@
     const remSec = calcLiveSessionRemainingSec(s);
     const remMin = remSec != null ? remSec / 60 : 0;
     const limitSec = s.session_limit_s || ((elapsedMin + remMin) * 60) || 21600;
-    const remPct = Math.min(100, Math.max(2, Math.round(((remSec ?? limitSec) / Math.max(1, limitSec)) * 100)));
-    const isWarn = Boolean(s.warn || (remSec != null && remSec <= 600));
-    const etaTs = remSec != null ? (nowSec + remSec) : null;
+    const remPct = Math.min(100, 100 * (remSec ?? 0) / Math.max(1, limitSec));
+    const isWarn = s.warn === "session_ending" || (remSec > 0 && remSec <= (s.auto_stop?.warn_before_min ?? 10) * 60);
+    const etaTs = s.shutdown?.at;
+    const capLeft = remSec >= 3600 ? fmtHumanDurationMin(remMin) : fmtWaitClock(Math.ceil(remSec));
+    const timerTitle = remSec > 0
+      ? (isZh() ? `时长上限剩余 ${capLeft}` : `Session time left: ${capLeft}`)
+      : (isZh() ? "本次使用时长已到" : "Session time is up");
 
     const prof = findProfileById(s.profile) || {
       id: s.profile || "",
@@ -2464,7 +2584,7 @@
     const activeRate = cu?.per_hour != null ? Number(cu.per_hour) : 0;
     const standbyRate = cu?.standby_per_hour != null ? Number(cu.standby_per_hour) : 0;
     const totalRate = activeRate + standbyRate;
-    const canExtendAny = Boolean(s.can_extend_any !== false && (s.you?.owner || !(s.owner_only || []).includes("extend")));
+    const canExtendAny = Boolean(!s.shutdown?.restricted && s.can_extend_any !== false && (s.you?.owner || !(s.owner_only || []).includes("extend")));
     const canSwitch = Boolean(s.you?.owner || !(s.owner_only || []).includes("switch"));
     const canStop = s.can_stop !== false;
     // Offer "关机并锁定" only while this browser has an encrypted project unlocked. It is part of
@@ -2484,7 +2604,7 @@
       standbyGpu, Boolean(cu), canExtendAny, canSwitch, canStop, canStopLock, canUpgrade, upgState, st.sessExtBusy,
       st.sessExtMsg, st.sessStopConfirm, st.sessSwitchTarget, st.sessSwitchLoading,
       st.sessSwitchBusy, st.sessSwitchErr, Boolean(st.sessSwitchPreview),
-      isWarn, busyQueue, isZh() ? "zh" : "en",
+      isWarn, busyQueue, s.shutdown?.phase, s.shutdown?.reason, remSec === 0, isZh() ? "zh" : "en",
     ].join("|");
 
     // If user is typing in custom/search input and structure hasn't changed, update live numbers in-place without losing focus!
@@ -2513,11 +2633,7 @@
       const elCuB = pop.querySelector("#sess-cu-bal");
       if (elCuB && cu) elCuB.textContent = cu.balance != null ? Number(cu.balance).toFixed(1) : "—";
       const elRemT = pop.querySelector("#sess-rem-title");
-      if (elRemT && remSec != null) {
-        elRemT.textContent = isWarn
-          ? (isZh() ? `即将自动关机：剩余 ${fmtHumanDurationMin(remMin)}` : `Auto-stop soon: ${fmtHumanDurationMin(remMin)} left`)
-          : (isZh() ? `防忘关机剩余：${fmtHumanDurationMin(remMin)}` : `Auto-stop cap: ${fmtHumanDurationMin(remMin)} left`);
-      }
+      if (elRemT) elRemT.textContent = timerTitle;
       const elEta = pop.querySelector("#sess-eta-txt");
       if (elEta && etaTs != null) {
         elEta.textContent = isZh() ? `预计 ${fmtClockAt(etaTs)} 关机` : `Stops at ${fmtClockAt(etaTs)}`;
@@ -2578,7 +2694,7 @@
     const policyParts = [];
     if (idleMin) policyParts.push(isZh() ? `空闲 ${idleMin}m 休眠` : `Idle ${idleMin}m`);
     if (closeMin) policyParts.push(isZh() ? `关网页 ${closeMin}m 休眠` : `Tab close ${closeMin}m`);
-    if (busyQueue) policyParts.push(isZh() ? "任务运行中暂不休眠" : "Active job exempt");
+    if (s.shutdown?.phase === "busy") policyParts.push(shutdownMessage(s.shutdown));
 
     const hasPopErrDot = Boolean(st.unseenLogErrors > 0 || (s.last_crash && !s.last_crash.recovered));
     const errLogTotal = st.runtimeLogs.filter((r) => r.lvl === "ERROR" || r.lvl === "WARN").length;
@@ -2680,19 +2796,17 @@
 
       ${cuGridHtml}
 
-      ${remSec != null ? `
+      ${remSec != null || s.shutdown ? `
         <div class="sess-timer-box ${isWarn ? "warn" : ""}">
           <div class="sess-timer-head">
             <span class="sess-timer-title" id="sess-rem-title">
-              ${esc(isWarn
-                ? (isZh() ? `即将自动关机：剩余 ${fmtHumanDurationMin(remMin)}` : `Auto-stop soon: ${fmtHumanDurationMin(remMin)} left`)
-                : (isZh() ? `防忘关机剩余：${fmtHumanDurationMin(remMin)}` : `Auto-stop cap: ${fmtHumanDurationMin(remMin)} left`))}
+              ${esc(timerTitle)}
             </span>
             <span class="sess-timer-eta" id="sess-eta-txt">
               ${esc(etaTs != null ? (isZh() ? `预计 ${fmtClockAt(etaTs)} 关机` : `Stops at ${fmtClockAt(etaTs)}`) : "")}
             </span>
           </div>
-          <div class="easy-progress-track" style="height:6px">
+          <div class="easy-progress-track" style="height:6px" ${remSec > 0 ? "" : "hidden"}>
             <div class="easy-progress-fill" id="sess-rem-bar" style="width:${remPct}%"></div>
           </div>
           ${extendControlsHtml}
@@ -3908,6 +4022,10 @@
     if (!wfId) return false;
     const s = currentStatus();
     if (!s || s.state !== "ready") return false;
+    if (s.shutdown?.restricted) {
+      window.showToast?.(isZh() ? "已到用量或时段限制，暂时不能下载新模型。" : "New downloads are paused by the usage or schedule limit.");
+      return false;
+    }
     const h = st.hy15 || st.h3;
     if (h?.fetchRequest) return false;
     const fetching = Array.isArray(s.models?.fetching) ? s.models.fetching : [];
@@ -4040,6 +4158,22 @@
     // An H3 workflow size counts shared weights already on the VM. Only
     // the downloader's measured total describes the outstanding transfer.
     const prog = computeFetchProgress(s, fetchingWf?.h3_enhancer ? null : fetchingWf);
+    if (s.shutdown?.restricted) {
+      // Keep showing progress for a download that started before the limit.
+      for (const button of [runBtn, mobRun]) {
+        if (button) {
+          button.disabled = true;
+          button.textContent = isZh() ? "运行" : "Run";
+        }
+      }
+      if (easyCard) easyCard.hidden = !fetching.length || st.mode !== "easy";
+      if (proBanner) proBanner.hidden = !fetching.length || st.mode !== "pro";
+      const active = st.mode === "easy" ? easyCard : proBanner;
+      if (active && fetching.length) active.textContent = isZh()
+        ? `正在下载模型 ${prog.pct}%，完成后自动关机` : `Downloading model (${prog.pct}%). Shutdown will follow.`;
+      st.h3?.update();
+      return;
+    }
 
     // 1. Easy Studio Fetch Card & Run Button sync
     if (easyCard && curWf && st.hy15) {
@@ -7059,6 +7193,7 @@
   async function runEasyGeneration() {
     if (st.submitting) return;
     const sNow = currentStatus();
+    if (sNow?.shutdown?.restricted) return;
     const fetchingList = sNow?.models?.fetching || [];
     const onDemandList = sNow?.models?.on_demand || [];
     if (st.activeWorkflowId && fetchingList.includes(st.activeWorkflowId)) {
@@ -7234,7 +7369,7 @@
       // runEasyGeneration() guards fetching/on_demand on click and renderOnDemandFetchUi() resyncs on next event.
       if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
       if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "运行" : "Run"; }
-      if (st.hy15 || st.h3) renderOnDemandFetchUi();
+      if (st.hy15 || st.h3 || currentStatus()?.shutdown?.restricted) renderOnDemandFetchUi();
     }
   }
 
@@ -9103,7 +9238,10 @@
       </div>
     `;
     document.body.appendChild(modal);
-    const closeFn = () => { modal.hidden = true; };
+    const closeFn = () => {
+      modal.hidden = true;
+      window.dispatchEvent(new Event("kit-fullscreen-change"));
+    };
     $("easy-fs-close").onclick = closeFn;
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && !modal.hidden) closeFn();
@@ -9128,6 +9266,7 @@
     if (closeBtn) closeBtn.textContent = isZh() ? "退出全屏 (Esc)" : "Close (Esc)";
     if (imgEl) imgEl.src = url;
     modal.hidden = false;
+    window.dispatchEvent(new Event("kit-fullscreen-change"));
     if (_fsZoomCtrl) _fsZoomCtrl.reset();
   }
 
@@ -9567,6 +9706,7 @@
 
   // ── Initialization & Event Wiring ────────────────────────────────────────
   function initStudio() {
+    initShutdown();
     const btnEasy = $("mode-easy-btn");
     const btnPro = $("mode-pro-btn");
     if (btnEasy) btnEasy.onclick = () => setMode("easy");
@@ -9949,6 +10089,7 @@
     // Live 1s clock updater for session details, hunt timer, cooldown countdown, and upgrade hold timer
     setInterval(() => {
       const s = currentStatus();
+      renderShutdown(s);
       if (s?.private_task_gate?.locked) return;
       if (s?.state === "ready") {
         const hGpu = $("h-gpu");
@@ -10090,6 +10231,7 @@
     _onRenderImpl(serverNow) {
       const s = currentStatus();
       if (s?.private_task_gate?.locked) {
+        renderShutdown(s);
         resetProfileStudioState();
         st.loadedProfileId = "";
         st.libraryAssets = [];
@@ -10140,6 +10282,7 @@
       } else if (s?.server_time) {
         _serverClockOffset = s.server_time - (Date.now() / 1000);
       }
+      renderShutdown(s);
       renderGpuQueueChecklist();
       if (isSleepAdoptEligible(s)) {
         if (!st._webGpuInitialProbed) {
@@ -10231,7 +10374,7 @@
           })();
           renderWorkflowTabs();
           renderOnDemandFetchUi();
-          if (typeof window.showToast === "function" && (!h || selectedNowReady)) {
+          if (!s.shutdown?.restricted && typeof window.showToast === "function" && (!h || selectedNowReady)) {
             window.showToast(h ? (isZh() ? (st.h3 ? "模型已下载，点击「运行」开始生成。" : "模型已下载，点击「运行」生成视频。") : "Model downloaded. Click Run to generate.")
               : (isZh() ? "补充模型已下载就绪，节点列表已自动刷新" : "Additional models ready; node list refreshed"));
           }

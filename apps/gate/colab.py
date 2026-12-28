@@ -51,6 +51,7 @@ class ColabRunner(Protocol):
         return False
 
     async def touch_heartbeat(self, name: str) -> bool: ...
+    async def queue_busy(self, name: str) -> bool | None: ...
     async def inspect_runtime_logs(self, name: str, comfy_off: int = 0, wd_off: int = 0) -> dict[str, Any]: ...
     async def adopt_unassigned(
         self,
@@ -251,6 +252,23 @@ class ColabCLI:
         except Exception as e:
             log.warning("touch_heartbeat via colab exec failed: %s", e)
             return False
+
+    async def queue_busy(self, name: str) -> bool | None:
+        """Probe inside the VM when the HTTP tunnel cannot report the queue."""
+        code = (
+            "import json, urllib.request\n"
+            "with urllib.request.urlopen('http://127.0.0.1:8188/prompt', timeout=3) as r:\n"
+            "    print('KIT_QUEUE', json.load(r)['exec_info']['queue_remaining'])\n"
+        )
+        try:
+            result = await self.exec_quick(name, code, timeout_s=10)
+            for line in result.splitlines():
+                found = re.fullmatch(r"KIT_QUEUE (\d+)", line.strip())
+                if found:
+                    return int(found[1]) > 0
+        except (ColabError, asyncio.TimeoutError, OSError):
+            pass  # Neither a tunnel error nor a kernel timeout proves the queue is empty.
+        return None
 
     def _resolve_colab_python(self) -> str:
         """Locate the Python interpreter backing `self.binary` (supports isolated uv/pipx tool venvs)."""

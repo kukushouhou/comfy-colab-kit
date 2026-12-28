@@ -1085,17 +1085,94 @@
 .hunt-h-st.loop { color: var(--muted); }
 .hunt-h-st.error { color: var(--bad); }
 
+/* The timer takes its own row in both modes, including when the reason wraps on a phone. */
+:root { --studio-top: calc(var(--header-h) + var(--shutdown-height, 0px)); }
+#shutdown-bar, #shutdown-dialog {
+  --clock-ink: var(--y);
+  color: var(--fg);
+  font-size: 14px;
+  text-align: center;
+}
+:root[data-theme=light] :is(#shutdown-bar, #shutdown-dialog) { --clock-ink: #b45309; }
+#shutdown-bar {
+  position: relative;
+  z-index: 7;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 8px 12px;
+  background: color-mix(in srgb, var(--y) 8%, var(--bg));
+  border-bottom: 1px solid color-mix(in srgb, var(--y) 32%, transparent);
+  color: var(--clock-ink);
+}
+:root[data-theme=light] #shutdown-bar { background: #fffbeb; }
+:is(#shutdown-bar,#shutdown-dialog) svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: var(--clock-ink);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+#shutdown-clock, #shutdown-countdown {
+  font: 700 23px/1.25 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: var(--clock-ink);
+}
+#shutdown-clock.urgent, #shutdown-countdown.urgent { color: var(--bad); }
+#shutdown-reason, #shutdown-detail { color: var(--muted); font-size: 13px; }
+#shutdown-bar button, #shutdown-dialog button {
+  cursor: pointer;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-family: inherit;
+  padding: 6px 12px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+}
+#shutdown-dialog {
+  margin: auto;
+  width: min(320px, calc(100vw - 32px));
+  padding: 24px;
+  background: var(--popover);
+  border: 1px solid var(--line2);
+  border-radius: 14px;
+  box-shadow: 0 16px 48px #0003;
+}
+#shutdown-dialog::backdrop { background: rgb(15 23 42 / 42%); }
+#shutdown-dialog svg { display: block; width: 48px; height: 48px; margin: 0 auto 18px; }
+#shutdown-title { font-size: 18px; }
+#shutdown-countdown { font-size: 42px; margin: 8px 0; }
+.shutdown-actions { display: flex; gap: 12px; margin-top: 24px; }
+#shutdown-dialog button { flex: 1; min-height: 42px; border-color: var(--line2); }
+#shutdown-dialog #shutdown-keep { background: var(--y); color: var(--bg); border-color: var(--y); }
+:root[data-theme=light] #shutdown-dialog #shutdown-keep { color: white; background: #bd5d06; }
+:is(#shutdown-dialog,#shutdown-bar) button:disabled { opacity: .6; cursor: wait; }
+@media (max-width: 640px) {
+  #shutdown-reason { order: 2; flex-basis: 100%; }
+  #shutdown-bar { padding: 6px; gap: 2px 6px; }
+  #shutdown-bar button { min-height: 40px; padding-inline: 8px; }
+  #shutdown-clock { font-size: 21px; }
+}
+@media (max-width: 370px) { #shutdown-bar svg { display: none; } }
+
 /* Keep #comfy-frame properly sized even while hidden behind Easy Mode so LiteGraph never hits 0x0 canvas */
 #comfy-frame.frame-mounted {
   display: block !important;
   position: fixed;
   left: 0;
   right: 0;
-  top: var(--header-h);
+  top: var(--studio-top);
   bottom: 0;
   width: 100%;
-  height: calc(100vh - var(--header-h));
-  height: calc(100dvh - var(--header-h));
+  height: calc(100vh - var(--studio-top));
+  height: calc(100dvh - var(--studio-top));
   border: 0;
 }
 #comfy-frame.frame-hidden {
@@ -3891,7 +3968,7 @@ dialog.notify-dialog::backdrop {
 }
 .pro-fetch-banner {
   position: fixed;
-  top: var(--header-h);
+  top: var(--studio-top);
   left: 0;
   right: 0;
   box-sizing: border-box;
@@ -3978,7 +4055,7 @@ dialog.notify-dialog::backdrop {
   top: 64px;
   left: 12px;
   width: min(436px, calc(100vw - 24px));
-  max-height: calc(100dvh - var(--header-h) - 20px);
+  max-height: calc(100dvh - var(--studio-top) - 20px);
   overflow-y: auto;
   border-radius: 15px;
   border: 1px solid var(--line2);

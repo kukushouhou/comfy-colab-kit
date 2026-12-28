@@ -8,6 +8,9 @@ from datetime import datetime
 from .config import AutoStop, in_quiet_hours
 from .state import State
 
+COUNTDOWN_S = 60
+UNKNOWN_QUEUE_S = 20 * 60
+
 
 @dataclass(frozen=True)
 class Snapshot:
@@ -28,6 +31,11 @@ class Snapshot:
     boot_started: float | None = None
     has_active_vm: bool = False
     stop_interrupted: bool = False
+    queue_unknown: bool = False
+    unknown_since: float | None = None
+    work: str = ""
+    restricted: str = ""
+    not_before: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -36,6 +44,9 @@ class Decision:
     reason: str = ""
     warn: str = ""
     remaining_s: float | None = None
+    deadline: float | None = None
+    trigger: str = ""
+    phase: str = ""
 
 
 def session_limit_s(cfg: AutoStop, extends_used: int, extra_session_s: float = 0.0) -> float:
@@ -78,31 +89,47 @@ def evaluate(cfg: AutoStop, s: Snapshot) -> Decision:
     boot_origin = s.boot_started if s.boot_started is not None else (s.session_started or s.state_since)
     if boot_like and not s.hunting and s.now - boot_origin > cfg.boot_timeout_min * 60:
         return Decision(True, "boot_timeout")
-    t = datetime.fromtimestamp(s.now).time()
-    if in_quiet_hours(cfg.quiet_hours, t):
-        return Decision(True, "quiet_hours")
-    if cfg.daily_cu_budget and s.cu_today >= cfg.daily_cu_budget:
-        return Decision(True, "daily_budget")
-    if cfg.monthly_cu_budget and s.cu_month >= cfg.monthly_cu_budget:
-        return Decision(True, "monthly_budget")
-    if s.cu_balance is not None and s.cu_balance < cfg.min_cu_balance:
-        return Decision(True, "low_balance")
+    restriction = s.restricted or admit_wake(cfg, s.now, s.cu_today, s.cu_month, s.cu_balance)[1]
     remaining = None
+    deadlines: list[tuple[float, str]] = []
     if s.session_started is not None and not s.hunting:
-        remaining = session_limit_s(cfg, s.extends_used, s.extra_session_s) - (s.now - s.session_started)
-        if remaining <= 0:
-            return Decision(True, "max_session", remaining_s=0)
+        end = s.session_started + session_limit_s(cfg, s.extends_used, s.extra_session_s)
+        remaining = max(0.0, end - s.now)
+        deadlines.append((end, "max_session"))
     if s.state != State.READY:
+        if restriction or remaining == 0:
+            return Decision(True, restriction or "max_session", remaining_s=remaining)
         return Decision(False, remaining_s=remaining)
-    if not s.queue_busy:
-        if cfg.idle_timeout_min and s.now - s.last_activity >= cfg.idle_timeout_min * 60:
-            return Decision(True, "idle", remaining_s=remaining)
-        if (cfg.stop_on_page_close_min and s.open_clients == 0 and s.clients_zero_since is not None
-                and (s.now - s.state_since >= 180)
-                and (s.now - s.last_activity >= 60)
-                and s.now - s.clients_zero_since >= cfg.stop_on_page_close_min * 60):
-            return Decision(True, "page_closed", remaining_s=remaining)
-    warn = ""
-    if remaining is not None and remaining <= cfg.warn_before_min * 60:
-        warn = "session_ending"
-    return Decision(False, warn=warn, remaining_s=remaining)
+
+    if cfg.idle_timeout_min:
+        deadlines.append((s.last_activity + cfg.idle_timeout_min * 60, "idle"))
+    if cfg.stop_on_page_close_min and not s.open_clients and s.clients_zero_since is not None:
+        deadlines.append((max(s.state_since + 180, s.last_activity + 60,
+                              s.clients_zero_since + cfg.stop_on_page_close_min * 60), "page_closed"))
+    if restriction:
+        # A charge or schedule limit cannot be postponed by ordinary HTTP activity.
+        at, trigger = s.not_before, restriction
+    elif deadlines:
+        at, trigger = min(deadlines)
+    else:
+        return Decision(False, remaining_s=remaining)
+
+    # Only a durable job still waiting for dispatch can survive a restricted shutdown.
+    if s.queue_busy or (s.work and (not restriction or s.work != "queued")):
+        due = bool(restriction or at <= s.now)
+        phase = s.work if s.work in ("saving", "direct", "save_failed") else "running"
+        return Decision(False, remaining_s=remaining, trigger=trigger if due else "",
+                        phase=phase if due or phase in ("saving", "save_failed") else "busy")
+    if s.queue_unknown:
+        # Only a sustained loss of both observations can expire. Positive evidence
+        # of work always wins above, including a local save with an empty GPU queue.
+        start = max(0 if restriction else at, (s.unknown_since or 0) + UNKNOWN_QUEUE_S)
+        if s.unknown_since is None or s.now < start:
+            return Decision(False, remaining_s=remaining, trigger=trigger, phase="checking")
+        at, trigger = start + COUNTDOWN_S, "unconfirmed"
+    at = max(at, s.not_before)
+    due = s.now >= at
+    warning = remaining is not None and remaining <= cfg.warn_before_min * 60
+    return Decision(due, reason=trigger if due else "", remaining_s=remaining,
+                    warn="session_ending" if warning and not due and not restriction else "",
+                    deadline=at, trigger=trigger, phase="countdown")

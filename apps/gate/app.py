@@ -111,6 +111,7 @@ PROFILE_ERRORS = web.AppKey("profile_errors", dict)
 JWKS = web.AppKey("jwks", object)
 AGENT_TOKEN = web.AppKey("agent_token", str)
 BG = web.AppKey("bg", object)
+LEASE = web.AppKey("lease", object)
 JOBS = web.AppKey("jobs", JobManager)
 STORE = web.AppKey("store", object)
 DISPATCHER = web.AppKey("dispatcher", object)
@@ -554,8 +555,10 @@ def _build_user_status(request: web.Request, raw_st: dict | None = None) -> dict
     gated_proj = _is_request_gated_by_private_task(request)
     queue_summary: dict[str, int] = {}
     if gated_proj is not None:
+        # Locked viewers get only the unlock screen, never private work/timer details.
         st["profile"] = None
         st["queue_busy"] = False
+        st["shutdown"] = None
         st["progress"] = {}
         st["parallel"] = {}
         st["stage_durations"] = {}
@@ -586,7 +589,7 @@ def _build_user_status(request: web.Request, raw_st: dict | None = None) -> dict
             queue_summary = request.app[JOBS].active_queue_summary(allowed_project_ids=allowed_pids)
     eff_can_stop = can_stop if private_gate is None else False
     eff_can_wake = can_wake if private_gate is None else False
-    eff_can_ext = can_extend_action if private_gate is None else False
+    eff_can_ext = can_extend_action and private_gate is None and not (st.get("shutdown") or {}).get("restricted")
     eff_can_upg = can_upgrade if private_gate is None else False
     return {
         **st,
@@ -871,6 +874,8 @@ async def fetch(request: web.Request) -> web.Response:
     if not isinstance(wids, list) or not all(isinstance(w, str) for w in wids) or not wids:
         return err(400, "bad_request", "body must be {\"workflows\": [\"<id>\", ...]}")
     why = await request.app[SESSION].fetch(wids)
+    if why == "shutdown_restricted":
+        return err(409, why, "已到用量或时段限制，暂时不能下载新模型")
     if why:
         return err(404 if why == "unknown_workflow" else 409, why, f"fetch refused: {why}")
     return web.json_response({"fetching": wids}, status=202)
@@ -977,6 +982,13 @@ async def extend(request: web.Request) -> web.Response:
     except AuthError as e:
         return err(e.status, e.code, e.msg)
     body = await _body(request)
+    session = request.app[SESSION]
+    if session.dispatch_restricted():
+        return err(409, "shutdown_restricted", "已到用量或时段限制，无法加时")
+    if isinstance(body, dict) and body.get("idle_only") is True:
+        if not await session.extend(idle_only=True):
+            return err(409, "not_running", "session is not currently running")
+        return web.json_response(_build_user_status(request))
     raw_mins = body.get("minutes") if isinstance(body, dict) else None
     if raw_mins is not None:
         if isinstance(raw_mins, bool):
@@ -2979,11 +2991,44 @@ async def catch_all(request: web.Request) -> web.StreamResponse:
                         exec_pid = request.app[JOBS].active_executing_project_id()
                         if exec_pid and exec_pid not in allowed_pids:
                             return err(423, "project_locked", "该文件所属项目已锁定")
+        direct = request.method == "POST" and request.path.rstrip("/") in ("/prompt", "/api/prompt")
+        identity = (s.machine.since, s.active_session_name)
+        if direct:
+            # Read the cached request body before reserving GPU work. A slow sender
+            # must not carry a prompt across a shutdown, switch or budget boundary.
+            await request.read()
+            if s.machine.state != State.READY or identity != (s.machine.since, s.active_session_name):
+                return err(409, "not_running", "当前实例已停止或切换，请重新提交")
+            if s.dispatch_restricted():
+                return err(409, "shutdown_restricted", "已到用量或时段限制，暂不接收新任务")
+            s.direct_submissions += 1
+            s.bus.publish("state", s.status())
+        response = None
         try:
-            return await request.app[PROXY].handle(request, session_key=_vault_skey(request))
+            # Keep the proxy's existing timeout. A slow acknowledgement may
+            # already belong to a running prompt and must not prompt a resubmit.
+            response = await request.app[PROXY].handle(request, session_key=_vault_skey(request))
+            return response
         except Exception as e:  # noqa: BLE001
             log.warning("proxy error: %s", e)
             return err(502, "backend_unreachable", "ComfyUI backend unreachable")
+        finally:
+            if direct and s.machine.state == State.READY and identity == (s.machine.since, s.active_session_name):
+                s.direct_submissions -= 1
+                # Lost replies need a fresh probe. A definite rejection creates no work.
+                if response is None or response.status >= 500:
+                    request.app[JOBS].track_direct("")
+                    s.observe_queue(None)
+                elif 200 <= response.status < 300:
+                    try:
+                        pid = json.loads(response.body).get("prompt_id")
+                        request.app[JOBS].track_direct(str(pid or ""))
+                    except (ValueError, TypeError, AttributeError):
+                        request.app[JOBS].track_direct("")  # Custom receipt, check live history.
+                    s.observe_queue(True)
+                    s.work_finished(saved=False)
+                else:
+                    s.bus.publish("state", s.status())
     if request.path in ("/", "/index.html") and request.query.get("embed") == "1":
         return err(503, "asleep", f"ComfyUI is {s.machine.state.value}; POST /_gate/wake first")
     api_prefixes = (
@@ -2994,6 +3039,20 @@ async def catch_all(request: web.Request) -> web.StreamResponse:
     if any(request.path.startswith(p) for p in api_prefixes):
         return err(503, "asleep", f"ComfyUI is {s.machine.state.value}; POST /_gate/wake first")
     raise web.HTTPFound("/")
+
+
+async def maintain_lease(app: web.Application) -> None:
+    """Do not let copying a large output block the VM's independent shutdown clock."""
+    s, proxy = app[SESSION], app[PROXY]
+    while True:
+        await asyncio.sleep(5 if s.machine.state != State.READY else 30)
+        if s.machine.state != State.READY:
+            continue
+        limit = stopper.session_limit_s(s.settings.auto_stop, s.machine.extends_used, s.machine.extra_session_s)
+        # Already deployed VMs may still enforce the old wall-clock maximum.
+        if s.machine.session_started is not None:
+            limit = max(limit, s.clock() - s.machine.session_started + 180)
+        await proxy.heartbeat(max_session_s=limit)
 
 
 async def background(app: web.Application) -> None:
@@ -3016,6 +3075,14 @@ async def background(app: web.Application) -> None:
                 await s.pull_runtime_logs(proxy, force_kernel_on_fail=False)
 
             if now_l - last_full_tick < 30:
+                if s.machine.state == State.READY:
+                    decision = stopper.evaluate(settings.auto_stop, s._snapshot())
+                    if decision.stop or decision.trigger == "unconfirmed" or (
+                        decision.trigger and decision.phase not in ("countdown", "save_failed")
+                    ):
+                        if not decision.stop and not s.queue_unknown:
+                            s.observe_queue(await jm.probe_queue())
+                        await s.tick()
                 continue
             last_full_tick = now_l
 
@@ -3042,18 +3109,14 @@ async def background(app: web.Application) -> None:
                         await s.reconcile()
                 else:
                     consecutive_probe_failures = 0
+                if s.machine.state == State.READY:
+                    observed = await jm.probe_queue()
                     try:
-                        await jm.sync_backend_history()
+                        if probe_ok or observed is False:
+                            await jm.sync_backend_history()
                     except Exception as exc:  # noqa: BLE001
                         log.warning("history sync error: %s", exc)
-                    s.queue_busy = (await proxy.queue_busy()) or jm.has_active_work_for(s.machine.profile)
-                await proxy.heartbeat(
-                    max_session_s=stopper.session_limit_s(
-                        settings.auto_stop,
-                        s.machine.extends_used,
-                        s.machine.extra_session_s,
-                    )
-                )
+                    s.observe_queue(observed)
             elif s.is_boot_state() and not s.boot_task_running() and await proxy.probe():
                 # re-attached after a gate restart and the backend answers
                 if s.machine.can(State.READY):
@@ -3270,6 +3333,8 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
                 log.warning("cold DB restore failed: %s", e)
         db.ensure_initialized()
         db.mark_all_running_interrupted("gate restarted")
+        if session.machine.state == State.READY:
+            job_manager.restore_pending_copies()
         try:
             repaired = db.repair_historical_job_prompts(extract_prompt_text, is_poisoned_prompt_text)
             if repaired:
@@ -3280,12 +3345,15 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
         if run_background:
             asyncio.create_task(session.refresh_usage())
             app[BG] = asyncio.create_task(background(app))
+            app[LEASE] = asyncio.create_task(maintain_lease(app))
         if run_dispatcher:
             app[DISPATCHER] = asyncio.create_task(job_manager.run())
 
     async def on_cleanup(app: web.Application) -> None:
         if BG in app:
             app[BG].cancel()
+            app[LEASE].cancel()
+            await asyncio.gather(app[BG], app[LEASE], return_exceptions=True)
         await job_manager.wait_stopped()
         if DISPATCHER in app:
             app[DISPATCHER].cancel()

@@ -140,15 +140,22 @@ class Proxy:
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return False
 
-    async def queue_busy(self) -> bool:
+    async def queue_busy(self) -> bool | None:
         try:
             c = await self.client()
             async with c.get(self.backend + "/queue", headers=service_headers(self.token_file),
                              timeout=aiohttp.ClientTimeout(total=8)) as r:
+                if r.status != 200:
+                    return None
                 q = await r.json()
+                if not isinstance(q, dict) or not all(
+                    isinstance(q.get(key), list) for key in ("queue_running", "queue_pending")
+                ):
+                    return None
                 return bool(q.get("queue_running") or q.get("queue_pending"))
         except Exception:  # noqa: BLE001
-            return False
+            # A missing queue response does not prove the GPU is idle.
+            return None
 
     async def heartbeat(self, max_session_s: float | None = None) -> None:
         """Tell the Colab-side watchdog that the gate is alive (and sync any extended session limit)."""
@@ -195,7 +202,10 @@ class Proxy:
         if req.rel_url.path in ("/", "/index.html") and req.query.get("embed") == "1":
             raw_path = req.rel_url.raw_path
         url = yarl.URL(self.backend + raw_path, encoded=True)
-        body = await req.read() if req.can_read_body else None
+        direct = req.method == "POST" and req.path.rstrip("/") in ("/prompt", "/api/prompt")
+        # The gate has already buffered direct prompts. can_read_body becomes
+        # false at EOF, but read() still returns the original cached bytes.
+        body = await req.read() if direct or req.can_read_body else None
         async with c.request(req.method, url, headers=self._headers(req), data=body, allow_redirects=False) as r:
             ctype = r.headers.get("Content-Type", "")
             headers = self._clean_resp_headers(r.headers, req.host)
@@ -208,6 +218,9 @@ class Proxy:
                 }
                 out_hdrs["Cache-Control"] = "no-store"
                 return web.Response(status=r.status, text=html, content_type="text/html", headers=out_hdrs)
+            if direct:
+                # Only the small direct receipt is needed to match the current run's outputs.
+                return web.Response(status=r.status, body=await r.read(), headers=headers)
             resp = web.StreamResponse(status=r.status, headers=headers)
             await resp.prepare(req)
             async for chunk in r.content.iter_chunked(64 * 1024):

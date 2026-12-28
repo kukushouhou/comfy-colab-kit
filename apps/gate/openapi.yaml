@@ -46,8 +46,18 @@ components:
               type: object
               properties: {done_gb: {type: number}, total_gb: {type: number}, files_done: {type: integer}, files_total: {type: integer}, gbps: {type: number}}
         remaining_s: {type: [number, "null"]}
+        shutdown:
+          type: [object, "null"]
+          description: Effective automatic shutdown of a ready instance. The session cap remains available separately in remaining_s.
+          properties:
+            phase: {type: string, enum: [busy, running, saving, save_failed, direct, checking, countdown]}
+            reason: {type: string, enum: ["", max_session, idle, page_closed, daily_budget, monthly_budget, low_balance, quiet_hours, unconfirmed]}
+            saved: {type: boolean, description: The countdown follows a successful output save.}
+            at: {type: [number, "null"], description: Unix deadline in seconds during a countdown including the final minute after 20 minutes of inconclusive checks. Null while checking or protecting work.}
+            restricted: {type: boolean, description: New dispatch and time extensions are paused for this session.}
         warn: {type: string, enum: ["", session_ending]}
         can_extend: {type: boolean}
+        can_extend_any: {type: boolean, description: Caller may request time extensions in the current session.}
         cu: {type: object, properties: {today: {type: number}, month: {type: number}, balance: {type: [number, "null"]}, per_hour: {type: number}}}
         clients: {type: integer}
         default_view: {type: string, enum: [app, graph]}
@@ -63,7 +73,7 @@ components:
           description: |
             no_access_token | invalid_token | bad_alg | unknown_kid | no_email | not_allowed | bad_agent_token |
             owner_only | unknown_profile | invalid_accelerator | quiet_hours | daily_budget | monthly_budget | low_balance |
-            extend_limit | asleep | backend_unreachable
+            extend_limit | shutdown_restricted | not_running | bad_request | asleep | backend_unreachable
         message: {type: string}
   responses:
     Unauthorized: {description: Missing/invalid Access JWT or bearer, content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
@@ -131,7 +141,7 @@ paths:
         "202": {description: fetch started}
         "400": {description: bad body}
         "404": {description: unknown workflow}
-        "409": {description: not_ready or fetch_in_progress}
+        "409": {description: not_ready or fetch_in_progress or shutdown_restricted}
   /_gate/switch:
     post:
       summary: Switch profile (owner-only by default; v1 = cold switch)
@@ -151,5 +161,13 @@ paths:
       responses: {"200": {description: "stopped; body has state and locked_project_ids"}, "403": {$ref: "#/components/responses/Forbidden"}}
   /_gate/extend:
     post:
-      summary: Extend the session by EXTEND_HOURS (owner-only by default)
-      responses: {"200": {description: extended}, "409": {description: extend_limit}, "403": {$ref: "#/components/responses/Forbidden"}}
+      summary: Restart the idle timer or extend the session (owner-only by default)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                idle_only: {type: boolean, description: Only refresh activity without changing the session cap or spending an extension.}
+                minutes: {type: integer, minimum: 1, maximum: 2880, description: Add this many minutes. With neither option the default extension applies.}
+      responses: {"200": {description: updated status}, "400": {description: invalid minutes}, "409": {description: extend_limit or shutdown_restricted or not_running}, "403": {$ref: "#/components/responses/Forbidden"}}

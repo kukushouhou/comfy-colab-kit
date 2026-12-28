@@ -2094,6 +2094,9 @@ async def _kit_logs(request):
 
 @web.middleware
 async def _touch_hb_mw(request, handler):
+    # A watchdog probing its own queue is not evidence that the gate is alive.
+    if request.path == "/prompt" and request.query.get("kit_watchdog") == "1":
+        return await handler(request)
     try:
         open(HB, "w").write(str(time.time()))
     except Exception:
@@ -2338,17 +2341,17 @@ def comfy_cmd():
     return args
 
 
-def _is_comfy_busy() -> bool:
+def _is_comfy_busy() -> bool | None:
     try:
         import urllib.request
-        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/prompt", timeout=3) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/prompt?kit_watchdog=1", timeout=3) as r:
             data = json.loads(r.read())
-            exec_info = data.get("exec_info", {})
-            if exec_info.get("queue_remaining", 0) > 0:
-                return True
+            remaining = data["exec_info"]["queue_remaining"]
+            if type(remaining) is int and remaining >= 0:
+                return remaining > 0
     except Exception:
         pass
-    return False
+    return None
 
 
 WATCHDOG_PID_FILE = "/content/.kit_watchdog.pid"
@@ -2564,11 +2567,8 @@ def watchdog():
             pass
 
         now = time.time()
-        if now - t0 > max_s:
-            print("[watchdog] INFO session over limit; releasing VM", flush=True)
-            break
-
-        # Evaluate gate heartbeat loss on a 60s cadence so 2-phase verification timing is unchanged
+        # Only the gate knows about input staging, durable jobs, output copies and the
+        # visible countdown. A fresh heartbeat lets it finish all four past the limit.
         if now - last_hb_eval < 60:
             continue
         last_hb_eval = now
@@ -2576,17 +2576,19 @@ def watchdog():
         try:
             last = float(open(HB_FILE).read())
         except Exception:
-            last = now
+            last = t0
 
         # Gate heartbeat check with two-phase verification (2 次检测)
-        if now - last > lost:
-            # Check 1: If ComfyUI is generating images, do not release
-            if _is_comfy_busy():
-                print("[watchdog] INFO gate heartbeat overdue but ComfyUI is generating; extending lease", flush=True)
-                open(HB_FILE, "w").write(str(time.time()))
+        expired = now - t0 >= max_s
+        if now - last > lost or (expired and now - last > 150):
+            busy = _is_comfy_busy()
+            if busy or (busy is None and now - last <= lost):
+                print("[watchdog] INFO queue busy or unconfirmed; deferring VM release", flush=True)
                 consecutive_overdue = 0
                 continue
 
+            # A dead backend and a lost gate must not leave a paid VM running forever.
+            # Require two separate checks even when the local queue cannot be read.
             consecutive_overdue += 1
             print(f"[watchdog] WARN gate heartbeat overdue check ({consecutive_overdue}/2)", flush=True)
             if consecutive_overdue < 2:

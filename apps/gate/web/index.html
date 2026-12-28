@@ -587,7 +587,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.12-h3">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.13">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -775,6 +775,23 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
     </div>
   </div>
 </header>
+<section id="shutdown-bar" hidden>
+  <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>
+  <strong id="shutdown-clock" role="timer"></strong>
+  <span id="shutdown-label"></span>
+  <span id="shutdown-reason" aria-live="polite"></span>
+  <button id="shutdown-continue" type="button"></button>
+</section>
+<dialog id="shutdown-dialog" aria-labelledby="shutdown-title" aria-describedby="shutdown-detail">
+  <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/></svg>
+  <strong id="shutdown-title"></strong>
+  <div id="shutdown-countdown" role="timer"></div>
+  <div id="shutdown-detail"></div>
+  <div class="shutdown-actions">
+    <button type="button" id="shutdown-fold" autofocus></button>
+    <button type="button" id="shutdown-keep"></button>
+  </div>
+</dialog>
 <div class="sess-popover" id="sess-popover" role="dialog" aria-label="实例与算力详情" hidden></div>
 <div class="upg-popover" id="upg-popover" role="dialog" hidden></div>
 <div id="studio-move-float" class="studio-move-float" hidden></div>
@@ -2277,6 +2294,19 @@ const SVG_SPIN=`<svg class="btn-icon spinner" width="18" height="18" viewBox="0 
 
 function formatReason(r){
  if(!r)return"";
+ const automatic={
+  "auto:unconfirmed":["连续 20 分钟无法确认任务状态","Task status unavailable for 20 minutes"],
+  "auto:idle":["空闲时间已到","Idle time limit reached"],
+  "auto:page_closed":["所有页面已关闭","All tabs closed"],
+  "auto:max_session":["本次使用时长已到","Session time limit reached"],
+  "auto:daily_budget":["已达今日用量上限","Daily usage limit reached"],
+  "auto:monthly_budget":["已达本月用量上限","Monthly usage limit reached"],
+  "auto:low_balance":["算力余额不足","Low compute balance"],
+  "auto:quiet_hours":["已进入禁用时段","Quiet hours started"],
+  "auto:boot_timeout":["启动超时","Startup timed out"],
+  "auto:failed":["启动未成功","Startup failed"]
+ };
+ if(Object.hasOwn(automatic,r))return automatic[r][lang==="zh"?0:1];
  if(lang==="zh"){
   if(r==="stopped by agent")return"空闲自动释放";
   if(r==="stopped by user"||r.startsWith("stopped by "))return"手动关机";
@@ -2864,6 +2894,12 @@ document.addEventListener("pointerdown",e=>{
  resetPanelStop();
 });
 
+function applyGateStatus(fresh){
+ if(!fresh||Number(fresh.server_time)<Number(S?.server_time))return;
+ S=Object.assign({},S||{},fresh);
+ render.lastSyncTime=Date.now();
+ render();
+}
 let activeEventSource=null;
 function connect(){
  if(activeEventSource){
@@ -2874,17 +2910,15 @@ function connect(){
  activeEventSource=es;
  es.addEventListener("state",e=>{
   const j=JSON.parse(e.data);
-  S=Object.assign({},S||{},j);
   if(j.state!==lastSt){
-   api("/_gate/status?cid="+encodeURIComponent(cid)).then(fresh=>{S=Object.assign({},S||{},fresh);render()}).catch(()=>{});
+   api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{});
   }
-  render.lastSyncTime=Date.now();
-  render();
+  applyGateStatus(j);
   if(typeof scheduleArchiveRefresh==="function")scheduleArchiveRefresh();
  });
  es.addEventListener("progress",e=>{if(S){S.progress=JSON.parse(e.data);render()}});
  es.addEventListener("job",()=>{
-  api("/_gate/status?cid="+encodeURIComponent(cid)).then(fresh=>{S=Object.assign({},S||{},fresh);render()}).catch(()=>{});
+  api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{});
   if(typeof refreshProjects==="function")refreshProjects();
   if(typeof scheduleArchiveRefresh==="function")scheduleArchiveRefresh();
   if(window.kitStudio)window.kitStudio.onJobEvent();
@@ -3179,7 +3213,7 @@ async function refreshProjects(){
   }
  }catch(e){
   if(e&&e.status===423){
-   api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render();}).catch(()=>{});
+   api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{});
    return;
   }
   console.warn("refreshProjects:",e);
@@ -3512,9 +3546,7 @@ if($("ptg-form")){
     else projectState.list.push(res.project);
    }
    const fresh=await api("/_gate/status?cid="+encodeURIComponent(cid));
-   S=Object.assign({},S||{},fresh);
-   render.lastSyncTime=Date.now();
-   render();
+   applyGateStatus(fresh);
    await refreshProjects();
    syncArchiveViewToProject(projectState.activeId,true);
    if(archiveModal&&archiveModal.open){
@@ -5068,9 +5100,9 @@ if(!isPrivateTaskGated()){
 connect();
 checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
-setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
+setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{}),10000);
 </script>
-<script src="/_gate/static/h3.js?v=0.10.12-h3"></script>
-<script src="/_gate/static/studio.js?v=0.10.12-h3"></script>
+<script src="/_gate/static/h3.js?v=0.10.13"></script>
+<script src="/_gate/static/studio.js?v=0.10.13"></script>
 </body>
 </html>

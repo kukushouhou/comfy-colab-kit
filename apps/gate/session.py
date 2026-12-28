@@ -21,7 +21,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from . import h3, hunyuan, stopper
 from .budget import Ledger
@@ -160,6 +160,15 @@ class Session:
         self.open_clients = 0
         self.clients_zero_since: float | None = None
         self.queue_busy = False
+        self.queue_unknown = False
+        self._unknown_since: float | None = None
+        self._unknown_warning = False
+        self._saved = False
+        self.work_status: Callable[[], str] = lambda: ""
+        self.confirm_idle: Callable[[], Awaitable[bool | None]] | None = None
+        self.direct_submissions = 0
+        self._restricted = ""
+        self._stop_not_before = 0.0
         self.progress: dict[str, Any] = {}
         #: steps that run concurrently with the main one (e.g. ComfyUI booting during the download)
         self.parallel: dict[str, dict[str, Any]] = {}
@@ -500,6 +509,8 @@ class Session:
 
     def _on_state_event(self, ev: Event) -> None:
         now = self.clock()
+        if ev.state != State.READY:
+            self._reset_stop_timer()
         st = ev.state.value
         for k, v in self.stage_durations.items():
             if v.get("duration") is None:
@@ -509,6 +520,7 @@ class Session:
         elif ev.state == State.READY:
             self.clients_zero_since = now if self.open_clients == 0 else None
             self.touch()
+            self._stop_not_before = now + stopper.COUNTDOWN_S
         self.persist()
         self.bus.publish("state", self.status())
 
@@ -585,6 +597,11 @@ class Session:
             self.woken_by = str(d.get("woken_by") or "")
             self.woken_by_ip = str(d.get("woken_by_ip") or "")
             self.last_activity = d.get("last_activity", self.clock())
+            if st == State.READY:
+                # Reattach first. An expired pre-restart deadline must not skip the warning.
+                self.queue_unknown = True
+                if m.reason.startswith("auto:"):
+                    self._restricted = m.reason.removeprefix("auto:")
             self.progress = d.get("progress") or {}
             self.stage_durations = d.get("stage_durations") or {}
             saved_upg = d.get("upgrade")
@@ -698,6 +715,8 @@ class Session:
             if self._accrue():
                 self.ledger.save()
         m.state, m.reason, m.since = st, reason, self.clock()
+        if st != State.READY:
+            self._reset_stop_timer()
         if st != State.READY and (
             self.upgrade.get("state") != "idle"
             or (self._upgrade_task and not self._upgrade_task.done())
@@ -780,7 +799,12 @@ class Session:
             "woken_by": self.woken_by,
             "server_time": now,
             "busy": m.state not in (State.SLEEPING, State.READY, State.FAILED),
-            "queue_busy": bool(self.queue_busy),
+            "queue_busy": bool(snap.queue_busy or snap.work),
+            "shutdown": {
+                "phase": d.phase, "reason": d.trigger, "at": d.deadline,
+                "saved": self._saved and d.deadline == self._stop_not_before,
+                "restricted": bool(snap.restricted),
+            } if d.phase else None,
             "progress": self.progress,
             "parallel": dict(self.parallel),
             "stage_durations": durs,
@@ -797,7 +821,7 @@ class Session:
                 if m.state == State.FAILED and d.warn == "failed_countdown" and d.remaining_s is not None
                 else None
             ),
-            "can_extend": stopper.can_extend(acfg, m.extends_used),
+            "can_extend": not snap.restricted and stopper.can_extend(acfg, m.extends_used),
             "auto_stop": {
                 "idle_timeout_min": acfg.idle_timeout_min,
                 "stop_on_page_close_min": acfg.stop_on_page_close_min,
@@ -808,8 +832,8 @@ class Session:
             },
             "cu": {
                 "session": round(self.session_cu, 4),
-                "today": self.ledger.today(),
-                "month": self.ledger.month(),
+                "today": snap.cu_today,
+                "month": snap.cu_month,
                 "balance": self.ledger.balance,
                 "per_hour": self._cu_per_hour(),
                 "standby_per_hour": standby_rate,
@@ -1342,24 +1366,37 @@ class Session:
         async with self.lock:
             await self._stop_locked(reason)
 
-    async def extend(self, add_minutes: int | None = None) -> bool:
+    async def extend(self, add_minutes: int | None = None, *, idle_only: bool = False) -> bool:
         async with self.lock:
-            if add_minutes is not None:
+            if self.machine.state == State.READY and self.dispatch_restricted():
+                return False
+            if idle_only:
+                if self.machine.state != State.READY:
+                    return False
+            elif add_minutes is not None:
                 mins = int(add_minutes)
                 if mins < 1 or mins > 2880:
                     raise ValueError("minutes must be between 1 and 2880")
                 if not self.machine.is_billing or self.machine.session_started is None:
                     return False
+                self._cover_overtime()
                 self.machine.extra_session_s += mins * 60.0
-                self.persist()
-                self.bus.publish("state", self.status())
-                return True
-            if not stopper.can_extend(self.settings.auto_stop, self.machine.extends_used):
-                return False
-            self.machine.extends_used += 1
+            else:
+                if not stopper.can_extend(self.settings.auto_stop, self.machine.extends_used):
+                    return False
+                self._cover_overtime()
+                self.machine.extends_used += 1
+            self.touch()
             self.persist()
             self.bus.publish("state", self.status())
             return True
+
+    def _cover_overtime(self) -> None:
+        # A manual extension after a protected overrun starts now, not in the past.
+        m = self.machine
+        if m.session_started is not None:
+            limit = stopper.session_limit_s(self.settings.auto_stop, m.extends_used, m.extra_session_s)
+            m.extra_session_s += max(0.0, self.clock() - m.session_started - limit)
 
     async def switch(self, profile_id: str, by: str = "", ip: str = "", *, cold: bool = False) -> WakeResult:
         """Hot-update target profile if queued in ALLOCATING; in-place hot switch if READY on an active GPU; else cold switch."""
@@ -1521,6 +1558,8 @@ class Session:
             return "not_ready"
         if self._fetch_task and not self._fetch_task.done():
             return "fetch_in_progress"
+        if self.dispatch_restricted():
+            return "shutdown_restricted"
         try:
             plan = build_fetch_plan(
                 self.profiles[m.profile],
@@ -1589,10 +1628,67 @@ class Session:
         finally:
             Path(fd.name).unlink(missing_ok=True)
             self.fetching = []
-            self.bus.publish("state", self.status())
+            self.work_finished(saved=False)
 
     def touch(self) -> None:
         self.last_activity = self.clock()
+
+    def _reset_stop_timer(self) -> None:
+        self._restricted = ""
+        self._stop_not_before = 0.0
+        self.queue_busy = self.queue_unknown = False
+        self.direct_submissions = 0
+        self._unknown_since = None
+        self._unknown_warning = False
+        self._saved = False
+
+    def dispatch_restricted(self) -> str:
+        """Check usage at dispatch too: a short job can finish between billing ticks."""
+        if self.machine.state == State.READY and not self._restricted:
+            self._accrue()
+            now = self.clock()
+            self._restricted = stopper.admit_wake(
+                self.settings.auto_stop, now, self.ledger.today(now), self.ledger.month(now), self.ledger.balance
+            )[1]
+            if self._restricted:
+                # Latch for the rest of this session. A day boundary must not
+                # dispatch the next job before the agreed shutdown.
+                self.ledger.save()
+                self.machine.reason = "auto:" + self._restricted
+                self.persist()
+                self._saved = self._saved and self._stop_not_before >= now
+                self._stop_not_before = now + stopper.COUNTDOWN_S
+                self.bus.publish("state", self.status())
+        return self._restricted
+
+    def work_finished(self, *, saved: bool | None = None) -> None:
+        if self.machine.state == State.READY:
+            self.touch()
+            if saved is not None:
+                self._saved = saved
+            self._stop_not_before = self.clock() + stopper.COUNTDOWN_S
+            self.bus.publish("state", self.status())
+
+    def observe_queue(self, busy: bool | None) -> None:
+        if self.machine.state != State.READY:
+            return
+        was_busy, unknown = self.queue_busy, self.queue_unknown
+        self.queue_unknown = busy is None
+        if busy is None:
+            if self._unknown_since is None:
+                self._unknown_since = self.clock()
+        else:
+            self._unknown_since = None
+            self._unknown_warning = False
+        self.queue_busy = busy is True
+        if busy is False and (was_busy or unknown):
+            if was_busy:
+                self.work_finished()
+                return
+            # Do not renew the idle period on probe failures alone.
+            self._stop_not_before = self.clock() + stopper.COUNTDOWN_S
+        if (was_busy, unknown) != (self.queue_busy, self.queue_unknown):
+            self.bus.publish("state", self.status())
 
     def client_opened(self, cid: str = "") -> None:
         key = (cid or "").strip() or "default"
@@ -1619,14 +1715,17 @@ class Session:
             return
         if self._task and not self._task.done() and self._task is not asyncio.current_task():
             self._task.cancel()
-        await self._cancel_upgrade_internal("primary session stopped")
         self._accrue()  # bill up to now while still in a billing state
         if m.state != State.STOPPING:
             if not m.can(State.STOPPING):
                 m.to(State.FAILED, reason)
             m.to(State.STOPPING, reason)
+        # Stop dispatch before the first await, including standby cleanup.
+        await self._cancel_upgrade_internal("primary session stopped")
         self.persist()
         active_name = self.active_session_name or self.settings.colab_session_name
+        # An unassigned hunt has no machine to stop. Ambiguous allocations
+        # still require cleanup even if the model name is unavailable.
         need_remote_stop = bool(self.active_accelerator or self._had_ambiguous_alloc)
         if need_remote_stop:
             try:
@@ -1709,11 +1808,23 @@ class Session:
         stop_interrupted = m.state == State.FAILED and (
             "stop interrupted" in fail_reason or fail_reason.startswith("stop failed:")
         )
+        now = self.clock()
+        today, month = self.ledger.today(now), self.ledger.month(now)
+        work, restricted = "", ""
+        if m.state == State.READY:
+            work = "running" if self.fetching else self.work_status()
+            if self.direct_submissions or (self.queue_busy and not self.settings.queue_intercept_enabled and not work):
+                work = "direct"
+            restricted = self._restricted or stopper.admit_wake(
+                self.settings.auto_stop, now, today, month, self.ledger.balance
+            )[1]
         return stopper.Snapshot(
-            now=self.clock(), state=m.state, state_since=m.since, session_started=m.session_started,
+            now=now, state=m.state, state_since=m.since, session_started=m.session_started,
             last_activity=self.last_activity, queue_busy=self.queue_busy, open_clients=self.open_clients,
             clients_zero_since=self.clients_zero_since, extends_used=m.extends_used,
-            cu_today=self.ledger.today(), cu_month=self.ledger.month(), cu_balance=self.ledger.balance,
+            cu_today=today, cu_month=month, cu_balance=self.ledger.balance,
+            work=work, queue_unknown=self.queue_unknown or bool(restricted and not self._restricted),
+            unknown_since=self._unknown_since, restricted=restricted, not_before=self._stop_not_before,
             hunting=is_hunting, extra_session_s=m.extra_session_s, boot_started=self.boot_started,
             has_active_vm=bool(self.active_accelerator), stop_interrupted=stop_interrupted)
 
@@ -1723,12 +1834,33 @@ class Session:
         if accrued:
             self.persist()
         await self._expire_upgrade_if_due(wait=False)
+        self.dispatch_restricted()
         d = stopper.evaluate(self.settings.auto_stop, self._snapshot())
+        if d.trigger == "unconfirmed" and not self._unknown_warning:
+            # Start the full minute on the first broadcast, not an earlier poll boundary.
+            self._unknown_warning = True
+            self._stop_not_before = self.clock() + stopper.COUNTDOWN_S
+            d = stopper.evaluate(self.settings.auto_stop, self._snapshot())
         if d.stop:
-            self.bus.publish("log", f"auto-stop: {d.reason}")
-            await self.stop(f"auto:{d.reason}")
+            m = self.machine
+            identity = (m.state, m.since, self.active_session_name)
+            if m.state == State.READY and self.confirm_idle:
+                busy = await self.confirm_idle()
+                if identity == (m.state, m.since, self.active_session_name):
+                    self.observe_queue(busy)
+            async with self.lock:
+                if identity != (m.state, m.since, self.active_session_name):
+                    return stopper.Decision(False)
+                # A job, user extension or page reconnect may have arrived during I/O.
+                self.dispatch_restricted()
+                d = stopper.evaluate(self.settings.auto_stop, self._snapshot())
+                if d.stop:
+                    self.bus.publish("log", f"auto-stop: {d.reason}")
+                    await self._stop_locked(f"auto:{d.reason}")
         elif d.warn:
             self.bus.publish("warn", {"warn": d.warn, "remaining_s": d.remaining_s})
+        if self.machine.state == State.READY:
+            self.bus.publish("state", self.status())
         return d
 
     def _kit_tarball(self, plan: dict) -> str:
@@ -2828,6 +2960,9 @@ class Session:
                 raise ColabError(f"新实例 {new_gpu} 隧道激活失败: {detail}") from exc
 
             # Step 3: Promote standby VM and target profile to primary active session
+            # The disabled upgrade UI does not admit new client work on the standby.
+            # Reset the same VM-local timers as a normal wake on explicit promotion.
+            self._reset_stop_timer()
             promoted_on_demand = list(self.upgrade.get("on_demand") or self._upgrade_on_demand)
             self.active_session_name = new_name
             self.active_accelerator = new_gpu

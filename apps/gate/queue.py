@@ -792,6 +792,11 @@ class JobManager:
         self._terminal_waiters: dict[str, list[asyncio.Event]] = {}
         self._backup_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
+        self._saving_history = False
+        self._direct_prompts: set[str] = set()
+        # Keep file references, not private prompts, across truncated/cleared VM history.
+        self._unsaved: dict[str, list[tuple[str, str, str, str, str]]] = {}
+        self._history_unavailable = False
         self._backup_task: asyncio.Task | None = None
         self._db_dirty: bool = False
         self._stopped: bool = False
@@ -810,6 +815,8 @@ class JobManager:
             except Exception as exc:  # noqa: BLE001
                 log.warning("historical prompt repair skipped: %s", exc)
         session.machine.listeners.append(self._on_session_event)
+        session.work_status = self._shutdown_work
+        session.confirm_idle = self._confirm_idle
 
     @property
     def db_dirty(self) -> bool:
@@ -826,6 +833,9 @@ class JobManager:
         self._last_state = ev.state
         is_vm_switch = bool(ev.note and ev.note.startswith("vm_switched:"))
         if (prev == State.READY and ev.state != State.READY) or is_vm_switch:
+            self._unsaved.clear()
+            self._direct_prompts.clear()
+            self._history_unavailable = False
             self._vm_epoch += 1
             self._vm_uploaded_files.clear()
             self._cancel_and_clear_staging_tasks()
@@ -936,6 +946,8 @@ class JobManager:
             "queue": self.active_queue_summary(),
         }
         self.session.bus.publish("job", payload)
+        if event in ("queued", "running", "archiving", "canceled") and self.session.machine.state == State.READY:
+            self.session.bus.publish("state", self.session.status())
         if event == "completed" and job["status"] == "completed":
             proj = self.db.get_project(pid, include_secrets=False)
             is_protected = bool(proj and proj.get("mode") in ("passcode", "vault"))
@@ -978,6 +990,72 @@ class JobManager:
             include_interrupted_retry=self.settings.queue_auto_retry,
             exclude_project_ids=self._locked_vault_project_ids(),
         ) is not None
+
+    def _shutdown_work(self) -> str:
+        if self._active_job_id:
+            job = self.db.get_job(self._active_job_id, include_prompt=False)
+            return "saving" if job and job["status"] == "archiving" else "running"
+        # A read-only history scan is not a save and must not reset a folded warning.
+        if self._saving_history:
+            return "saving"
+        if self._unsaved or (self._history_unavailable and self._direct_prompts and not self.session.queue_unknown):
+            return "save_failed"
+        profile = self.session.machine.profile
+        if self.db._initialized and profile:
+            job = self.db.next_dispatchable_job(profile, include_interrupted_retry=self.settings.queue_auto_retry,
+                                                 exclude_project_ids=self._locked_vault_project_ids())
+            if job and not self._awaiting_recovery(job):
+                return "queued"
+        return ""
+
+    def _awaiting_recovery(self, job: dict[str, Any]) -> bool:
+        # An interrupted row awaiting its first live check is not a runnable job.
+        return (job["status"] == "interrupted" and job["error_message"] == "gate restarted"
+                and (self.session.queue_unknown or self.session.queue_busy))
+
+    def restore_pending_copies(self) -> None:
+        if not self.settings.queue_intercept_enabled:
+            self.track_direct("")
+        offset = 0
+        while True:
+            rows = self.db.list_jobs(status="interrupted,failed", q="archive", limit=200, offset=offset)
+            for job in rows:
+                if (job["comfy_prompt_id"] and job["started_at"] is not None
+                        and job["started_at"] >= (self.session.machine.session_started or 0)
+                        and job["error_message"].startswith(("archive interrupted:", "archive error:"))):
+                    self._unsaved[job["comfy_prompt_id"]] = []
+            if len(rows) < 200:
+                break
+            offset += len(rows)
+
+    def track_direct(self, prompt_id: str) -> None:
+        self._direct_prompts.add(prompt_id)
+
+    async def probe_queue(self) -> bool | None:
+        busy = await self.proxy.queue_busy()
+        if busy is None:
+            # Use the Colab kernel, not the same failed tunnel, for the second opinion.
+            probe = getattr(self.session.colab, "queue_busy", None)
+            if probe:
+                busy = await probe(self.session.active_session_name)
+        return busy
+
+    async def _confirm_idle(self) -> bool | None:
+        busy = await self.probe_queue()
+        if busy is not False:
+            return busy
+        if self.settings.queue_intercept_enabled and not self._direct_prompts:
+            return False
+        # A direct prompt may have finished since the periodic history scan.
+        try:
+            await self.sync_backend_history(require_response=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cannot confirm direct outputs before shutdown: %s", exc)
+            # A failed history read is not a failed queue probe. Keep the
+            # current batch protected separately until copying can resume.
+            self._history_unavailable = True
+            return False
+        return await self.probe_queue()
 
     def active_executing_project_id(self) -> str:
         active_jid = self._active_job_id
@@ -1872,6 +1950,13 @@ class JobManager:
         eff_dek = dek or (self.vault.get_archive_write_dek(pid) if is_vault else None)
         if is_vault and not eff_dek:
             raise VaultLockedError("该项目已锁定")
+
+        if job["comfy_prompt_id"] in self._unsaved:
+            await self.sync_backend_history()
+            copied = self.db.get_job(job_id)
+            if not copied or copied["status"] != "completed":
+                raise RuntimeError("作品还没有保存完成，正在重试保存，未重新生成。")
+            return (self.decrypt_job_for_view(copied, eff_dek) if is_vault else copied), ""
 
         dec_job = self.decrypt_job_for_view(job, eff_dek) if is_vault else job
         prompt_payload = copy.deepcopy(dec_job.get("prompt") or {})
@@ -2879,7 +2964,10 @@ class JobManager:
                                 include_interrupted_retry=self.settings.queue_auto_retry,
                                 exclude_project_ids=self._locked_vault_project_ids(),
                             )
-                            if job:
+                            # A limited session keeps durable work for next wake. Do
+                            # not rerun an already generated prompt to retry a copy.
+                            if (job and not self._awaiting_recovery(job) and job["comfy_prompt_id"] not in self._unsaved
+                                    and not self._saving_history and not self.session.dispatch_restricted()):
                                 await self._execute_job(job)
                                 continue
                     self._wake_event.clear()
@@ -2976,6 +3064,7 @@ class JobManager:
         *,
         dek: bytes | None = None,
         media: list[tuple[str, str, str, str, str]] | None = None,
+        resume: bool = False,
     ) -> None:
         job_id = job["id"]
         profile_id = job["profile_id"]
@@ -2992,7 +3081,12 @@ class JobManager:
             media = _history_media(job.get("prompt") or {}, history_item)
 
         client = await self.proxy.client()
+        saved_slots = {
+            (o["idx"], o["node_id"], o["field_name"], o["filename"]) for o in job.get("outputs", [])
+        } if resume else set()
         for idx, (nid, field_key, fn, sub, ftype) in enumerate(media):
+            if (idx, str(nid), field_key, fn) in saved_slots:
+                continue  # Resume a partial copy without duplicating earlier output links.
             view_url = (
                 f"{self.proxy.backend}/view?filename={quote(fn)}"
                 f"&subfolder={quote(sub)}&type={quote(ftype)}"
@@ -3168,6 +3262,7 @@ class JobManager:
             self.vault.register_inflight_job(project_id, job_id)
         dec_job = self.decrypt_job_for_view(job, eff_dek) if is_vault else job
         self._active_job_id = job_id
+        saved = False
         start_epoch = self._vm_epoch
         start_time = self.session.clock()
         was_interrupted = job["status"] == "interrupted"
@@ -3192,6 +3287,8 @@ class JobManager:
             if stripped:
                 log.info("Stripped %d orphaned null-class note node(s) before dispatching job %s", stripped, job_id)
             ok, retryable, err_msg = await self._rehydrate_inputs(job, prompt_to_send)
+            if self._vm_epoch != start_epoch:
+                return
             if not ok:
                 new_status = "interrupted" if retryable else "failed"
                 updated = self.db.update_job_status(
@@ -3232,6 +3329,8 @@ class JobManager:
                 ) as resp:
                     if 400 <= resp.status < 500:
                         err_text = await resp.text()
+                        if self._vm_epoch != start_epoch:
+                            return
                         updated = self.db.update_job_status(
                             job_id,
                             "failed",
@@ -3243,6 +3342,8 @@ class JobManager:
                         return
                     if resp.status >= 500:
                         err_text = await resp.text()
+                        if self._vm_epoch != start_epoch:
+                            return
                         updated = self.db.update_job_status(
                             job_id,
                             "interrupted",
@@ -3254,6 +3355,8 @@ class JobManager:
                         return
                     p_out = await resp.json()
             except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
+                if self._vm_epoch != start_epoch:
+                    return
                 updated = self.db.update_job_status(
                     job_id,
                     "interrupted",
@@ -3264,6 +3367,10 @@ class JobManager:
                 await asyncio.sleep(min(2.0, self.poll_interval_s))
                 return
 
+            # The stop listener may already have marked this row interrupted
+            # while the old VM was returning its submission receipt.
+            if self._vm_epoch != start_epoch:
+                return
             comfy_pid = str((p_out or {}).get("prompt_id") or dispatch_pid)
             self.db.update_job_status(job_id, "running", comfy_prompt_id=comfy_pid)
 
@@ -3313,6 +3420,8 @@ class JobManager:
                         if hr.status == 200:
                             backend_down_streak = 0
                             h_out = await hr.json()
+                            if self._vm_epoch != start_epoch:
+                                return
                             if isinstance(h_out, dict) and comfy_pid in h_out:
                                 item = h_out[comfy_pid]
                                 st = item.get("status") or {}
@@ -3371,12 +3480,16 @@ class JobManager:
                                                 )
                                     updated = self.db.update_job_status(job_id, "archiving", **arch_kwargs)
                                     self._publish_job_event(updated, "archiving")
+                                    media = _history_media(prompt_to_send, item)
                                     try:
                                         await self._archive_outputs(
                                             updated or job, item, start_time, dek=eff_dek,
-                                            media=_history_media(prompt_to_send, item),
+                                            media=media,
                                         )
                                     except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
+                                        if self._vm_epoch != start_epoch:
+                                            return
+                                        self._unsaved[comfy_pid] = media
                                         updated = self.db.update_job_status(
                                             job_id,
                                             "interrupted",
@@ -3386,6 +3499,9 @@ class JobManager:
                                         self._publish_job_event(updated, "interrupted")
                                         return
                                     except Exception as exc:  # noqa: BLE001
+                                        if self._vm_epoch != start_epoch:
+                                            return
+                                        self._unsaved[comfy_pid] = media
                                         fin = self.session.clock()
                                         el = round(max(0.0, fin - start_time), 3)
                                         cu = round((el / 3600.0) * self.session._cu_per_hour(), 6)
@@ -3411,6 +3527,7 @@ class JobManager:
                                         elapsed_s=el,
                                         est_cu=cu,
                                     )
+                                    saved = bool(updated and updated.get("outputs"))
                                     self.session.touch()
                                     self.mark_db_dirty()
                                     self._publish_job_event(updated, "completed")
@@ -3425,6 +3542,9 @@ class JobManager:
                     log.warning("history poll error for %s: %s", job_id, exc)
 
                 if backend_down_streak >= max_down_polls:
+                    # Losing the tunnel is not proof of a failed render. A later
+                    # matching success can still be saved into this original job.
+                    self.track_direct(comfy_pid)
                     if self.session.machine.state != State.READY or self._vm_epoch != start_epoch:
                         return
                     if hasattr(self.session, "pull_runtime_logs"):
@@ -3527,6 +3647,8 @@ class JobManager:
                         pass
         finally:
             self._active_job_id = None
+            if self._vm_epoch == start_epoch:
+                self.session.work_finished(saved=saved)
             if is_vault:
                 if self.session.machine.state in (State.SLEEPING, State.STOPPING, State.FAILED):
                     self.vault.release_non_executing_jobs(keep_job_ids=set(self._active_move_inflight_tokens))
@@ -3538,6 +3660,7 @@ class JobManager:
                 proj
                 and proj.get("mode") in ("passcode", "vault")
                 and self.session.machine.state == State.READY
+                and not self._unsaved
                 and not self.vault.has_unlocked_active_session_for(proj)
             ):
                 try:
@@ -3551,8 +3674,8 @@ class JobManager:
                 except Exception:  # noqa: BLE001
                     pass
 
-    async def sync_backend_history(self) -> int:
-        """Ingest untracked completed jobs directly from ComfyUI /history into the archive."""
+    async def sync_backend_history(self, *, require_response: bool = False) -> int:
+        """Ingest untracked results and finish interrupted copies on the same VM."""
         if self.session.machine.state != State.READY or not self.proxy.backend:
             return 0
         async with self._sync_lock:
@@ -3566,23 +3689,44 @@ class JobManager:
                     timeout=aiohttp.ClientTimeout(total=15),
                 ) as resp:
                     if resp.status != 200:
-                        return 0
+                        raise RuntimeError(f"history returned {resp.status}")
                     data = await resp.json()
             except Exception as exc:  # noqa: BLE001
+                if require_response:
+                    self._history_unavailable = True
+                    raise
                 log.warning("backend /history fetch failed during sync: %s", exc)
                 return 0
             if not isinstance(data, dict):
+                if require_response:
+                    self._history_unavailable = True
+                    raise RuntimeError("invalid history response")
                 return 0
 
+            self._history_unavailable = False
+            # Previously identified output files can be copied even if the
+            # upstream history was cleared when a private project was locked.
+            pending_items = {pid: {"status": {"completed": True}} for pid, files in self._unsaved.items() if files}
             ingested = 0
-            for raw_pid, item in data.items():
+            for raw_pid, item in (pending_items | data).items():
                 pid = str(raw_pid or "").strip()
                 if not pid or not isinstance(item, dict):
                     continue
-                if self.db.get_job(pid, include_prompt=False) is not None:
+                existing = self.db.get_job(pid, include_prompt=False)
+                # Only resume the matching interrupted attempt. Do not re-import
+                # another project's history under the default project.
+                if pid in self._unsaved and (not existing or existing["status"] in ("completed", "canceled")):
+                    self._unsaved.pop(pid, None)
+                    continue
+                if existing and not (existing["comfy_prompt_id"] == pid and existing["id"] != self._active_job_id
+                                     and existing["status"] in ("interrupted", "failed")
+                                     and (pid in self._unsaved or pid in self._direct_prompts
+                                          or existing["error_message"] == "gate restarted")):
                     continue
                 status = item.get("status")
                 if not isinstance(status, dict) or status.get("completed") is not True:
+                    if isinstance(status, dict) and status.get("status_str") == "error":
+                        self._direct_prompts.discard(pid)
                     continue
                 if status.get("status_str") not in ("success", None):
                     continue
@@ -3595,14 +3739,15 @@ class JobManager:
                     if len(prompt_tuple) > 3 and isinstance(prompt_tuple[3], dict):
                         extra_data = prompt_tuple[3]
 
-                media = _history_media(prompt_dict, item)
+                media = self._unsaved.get(pid) or _history_media(prompt_dict, item)
                 if not media:
+                    self._direct_prompts.discard(pid)
                     continue
-                now = self.session.clock()
+                now = (existing or {}).get("started_at") or self.session.clock()
                 profile_id = self.session.machine.profile or self.settings.default_profile
                 accel = self.session.active_accelerator
                 raw_pt, enh_pt, warn_msg = _archive_prompts(prompt_dict, item, extract_prompt_text(prompt_dict))
-                job = self.db.create_job(
+                job = existing or self.db.create_job(
                     client_prompt_id=pid,
                     profile_id=profile_id,
                     prompt_json=prompt_dict,
@@ -3617,28 +3762,61 @@ class JobManager:
                     max_retries=0,
                     created_at=now,
                 )
+                fields = {}
+                if existing and prompt_dict:
+                    fields = {"prompt_text": raw_pt, "enhanced_prompt": enh_pt, "warning_message": warn_msg}
+                    project = self.db.get_project(job["project_id"], include_secrets=False)
+                    if existing["prompt_encrypted"] or (project and project.get("mode") == "vault"):
+                        dek = self.vault.get_archive_write_dek(job["project_id"])
+                        if not dek:
+                            self._unsaved[pid] = media
+                            continue
+                        for key in ("prompt_text", "enhanced_prompt"):
+                            if fields[key]:
+                                fields[key] = encrypt_text_field(dek, fields[key], aad=job["client_prompt_id"])
                 job = self.db.update_job_status(
                     job["id"],
                     "archiving",
                     comfy_prompt_id=pid,
                     accelerator=accel,
                     started_at=now,
+                    **fields,
                 ) or job
+                self._saving_history = True
                 try:
-                    await self._archive_outputs(job, item, now, media=media)
+                    self.session.bus.publish("state", self.session.status())
+                    await self._archive_outputs(job, item, now, media=media, resume=bool(existing))
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("failed archiving untracked history item %s: %s", pid, exc)
-                    self.db.delete_job(job["id"], delete_unshared_outputs=True)
+                    # Keep successful parts and retry the original job. A missing
+                    # stale item elsewhere in history must not block this batch.
+                    log.warning("failed archiving history item %s: %s", pid, exc)
+                    if (pid in self._direct_prompts or "" in self._direct_prompts
+                            or (existing and existing["submitted_by"] != "comfyui")):
+                        self._unsaved[pid] = media
+                    self.db.update_job_status(job["id"], "interrupted", error_message=f"archive interrupted: {exc}")
+                    self.mark_db_dirty()
                     continue
+                finally:
+                    self._saving_history = False
 
+                self._unsaved.pop(pid, None)
+                self._direct_prompts.discard(pid)
                 updated = self.db.update_job_status(
                     job["id"],
                     "completed",
                     comfy_prompt_id=pid,
                     accelerator=accel,
+                    error_message="",
                     finished_at=self.session.clock(),
                 )
                 self.mark_db_dirty()
                 self._publish_job_event(updated, "completed")
                 ingested += 1
+            if require_response:
+                # Retire the unknown receipt only after a complete, final scan.
+                self._direct_prompts.discard("")
+            if ingested:
+                self.session.work_finished(saved=True)
+            elif self._unsaved:
+                self.session.bus.publish("state", self.session.status())
             return ingested
