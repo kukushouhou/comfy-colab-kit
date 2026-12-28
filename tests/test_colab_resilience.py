@@ -414,10 +414,11 @@ def test_overrides_by_gpu_merging_and_validation():
 def test_minimax_h3_video_per_gpu_vae_and_megapixels():
     p = load_profile(ROOT / "profiles/examples/minimax-h3-video")
     s = Settings.from_env({"AUTH_DISABLED": "true"})
+    workflow_ids = ("h3-r2v", "h3-i2v", "h3-extend", "h3-continue", "h3-extender-latent", "h3-controlnet")
 
     def _wf_mp(plan, wid):
         w = next(x for x in plan["workflows"] if x["id"] == wid)
-        nid = 30 if wid == "h3-extender-latent" else 115
+        nid = 30 if wid in ("h3-continue", "h3-extender-latent") else 115
         return next(o["value"] for o in w["overrides"] if o["node"] == nid and o["widget_index"] == 1)
 
     plan_a100 = build_plan(p, s, actual_accelerator="A100")
@@ -426,12 +427,12 @@ def test_minimax_h3_video_per_gpu_vae_and_megapixels():
     assert not ({"sol-vae-int8", "video-vae-int8"} & a100_models)
     assert plan_a100["model_aliases"]["minimax_h3_video_vae_int8_convrot.safetensors"] == "minimax_h3_video_vae_fp16.safetensors"
     assert plan_a100["model_aliases"]["qwen3vl_32b_minimax_h3_int4_convrot.safetensors"] == "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
-    for wid in ("h3-r2v", "h3-i2v", "h3-extend", "h3-extender-latent", "h3-controlnet"):
+    for wid in workflow_ids:
         assert _wf_mp(plan_a100, wid) == 0.8
 
     plan_g4 = build_plan(p, s, actual_accelerator="G4")
     assert {"sol-vae-fp16", "video-vae-fp16"} <= {m["id"] for m in plan_g4["models"]}
-    for wid in ("h3-r2v", "h3-i2v", "h3-extend", "h3-extender-latent", "h3-controlnet"):
+    for wid in workflow_ids:
         assert _wf_mp(plan_g4, wid) == 0.9
 
     plan_l4 = build_plan(p, s, actual_accelerator="L4")
@@ -441,7 +442,7 @@ def test_minimax_h3_video_per_gpu_vae_and_megapixels():
     assert "dit-triprism-w6a8" in l4_models and "dit-triprism-int8" not in l4_models
     assert plan_l4["model_aliases"]["minimax_h3_sol_vae_fp16.safetensors"] == "minimax_h3_sol_vae_int8_convrot.safetensors"
     assert plan_l4["model_aliases"]["minimax_h3_video_vae_fp16.safetensors"] == "minimax_h3_video_vae_int8_convrot.safetensors"
-    for wid in ("h3-r2v", "h3-i2v", "h3-extend", "h3-extender-latent", "h3-controlnet"):
+    for wid in workflow_ids:
         assert _wf_mp(plan_l4, wid) == 0.4
 
 

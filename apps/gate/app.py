@@ -884,7 +884,8 @@ async def switch_preview_route(request: web.Request) -> web.Response:
         return err(404, "unknown_profile", "unknown profile")
     target = request.app[PROFILES][target_id]
     cur = request.app[PROFILES].get(s.machine.profile or "") if s.machine.profile else None
-    delta = estimate_switch_delta(cur, target, accelerator=s.active_accelerator or None)
+    delta = estimate_switch_delta(cur, target, accelerator=s.active_accelerator or None,
+                                  current_on_demand=s.on_demand if s.machine.state == State.READY else None)
     q_counts = request.app[DB_KEY].count_jobs_by_status()
     active_jobs = int(q_counts.get("running", 0)) + int(q_counts.get("archiving", 0))
     return web.json_response({
@@ -2605,10 +2606,15 @@ async def archive_stage_input_route(request: web.Request) -> web.Response:
         return err(423, "project_locked", "当前项目已锁定，请解锁或切换项目")
     try:
         res = await request.app[JOBS].stage_archive_asset_as_input(
-            asset_id, target_project_id=active_pid, dek=dek
+            asset_id, target_project_id=active_pid, dek=dek, wait_ready=request.query.get("wait_ready") == "1"
         )
     except KeyError:
         return err(404, "not_found", f"asset {asset_id!r} not found")
+    except FileNotFoundError:
+        return err(404, "not_found", "找不到这份素材，尚未读取，请重新选择。")
+    except Exception as exc:  # Storage and instance errors can contain private file paths.
+        log.warning("archive input staging failed for %s (%s)", asset_id, type(exc).__name__)
+        return err(502, "stage_failed", "素材未能传到当前显卡，尚未读取，请重试。")
     return web.json_response(res)
 
 

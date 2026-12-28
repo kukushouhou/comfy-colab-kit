@@ -329,10 +329,10 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         "minimax-h3-image-int8": ("MiniMax-H3-Image", "INT8", 62.01, {"dit-int8", "q3vl-int8", "pe-27b", "h3-vae"}),
         "minimax-h3-image-nvfp4": ("MiniMax-H3-Image", "NVFP4", 54.15, {"dit-nvfp4", "q3vl-int8", "pe-27b", "h3-vae"}),
         "minimax-h3-image-bf16": ("MiniMax-H3-Image", "BF16", 102.63, {"dit-bf16", "q3vl-bf16", "pe-27b", "h3-vae"}),
-        "minimax-h3-image-heretic-w4a8": ("MiniMax-H3-Image", "W4A8", 44.17, {"dit-w4a8", "te-heretic-int8", "pe-gptq", "h3-vae"}),
-        "minimax-h3-image-heretic-int8": ("MiniMax-H3-Image", "INT8", 61.28, {"dit-int8", "te-heretic-int8", "pe-27b", "h3-vae"}),
-        "minimax-h3-image-heretic-nvfp4": ("MiniMax-H3-Image", "NVFP4", 53.42, {"dit-nvfp4", "te-heretic-int8", "pe-27b", "h3-vae"}),
-        "minimax-h3-image-heretic-bf16": ("MiniMax-H3-Image", "BF16", 102.63, {"dit-bf16", "te-heretic-bf16", "pe-27b", "h3-vae"}),
+        "minimax-h3-image-heretic-w4a8": ("MiniMax-H3-Image", "W4A8", 44.17, {"dit-w4a8", "te-heretic-int8", "pe-heretic-9b", "h3-vae"}),
+        "minimax-h3-image-heretic-int8": ("MiniMax-H3-Image", "INT8", 61.85, {"dit-int8", "te-heretic-int8", "pe-heretic-27b", "h3-vae"}),
+        "minimax-h3-image-heretic-nvfp4": ("MiniMax-H3-Image", "NVFP4", 53.99, {"dit-nvfp4", "te-heretic-int8", "pe-heretic-27b", "h3-vae"}),
+        "minimax-h3-image-heretic-bf16": ("MiniMax-H3-Image", "BF16", 103.2, {"dit-bf16", "te-heretic-bf16", "pe-heretic-27b", "h3-vae"}),
         "minimax-h3-video-w4a8": ("MiniMax-H3-Video", "W4A8", 31.4, {"dit-triprism-w4a8", "q3vl-nvfp4", "sol-vae-int8", "video-vae-int8", "audio-vae"}),
         "minimax-h3-video-heretic-w4a8": ("MiniMax-H3-Video", "W4A8", 41.34, {"dit-triprism-w4a8", "te-heretic-int8", "sol-vae-int8", "video-vae-int8", "audio-vae"}),
         "minimax-h3-video-heretic": ("MiniMax-H3-Video", "INT8", 52.92, {"dit-triprism-int8", "te-heretic-int8", "sol-vae-fp16", "video-vae-fp16", "audio-vae"}),
@@ -376,7 +376,7 @@ def test_variants_expand_into_first_class_profiles_and_plans():
     p_h3_bf16 = build_plan(ok["minimax-h3-image-heretic-bf16"], s, actual_accelerator="G4")
     assert p_h3_bf16["model_aliases"]["minimax_h3_image_pruned_int8_convrot.safetensors"] == "minimax_h3_image_pruned_bf16.safetensors"
     assert p_h3_bf16["model_aliases"]["qwen3vl_32b_minimax_h3_int8_convrot.safetensors"] == "qwen3vl_32b_h3_ultra_uncensored_heretic_bf16.safetensors"
-    assert p_h3_bf16["model_aliases"]["qwen3.5_9b_w4a8_gptq.safetensors"] == "qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors"
+    assert p_h3_bf16["model_aliases"]["qwen3.5_9b_w4a8_gptq.safetensors"] == "qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors"
 
     # Verify moss-image-w4a8 rewrites all three upstream TE filenames without looping
     p_moss_w4 = build_plan(ok["moss-image-w4a8"], s, actual_accelerator="L4")

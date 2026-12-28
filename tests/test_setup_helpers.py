@@ -159,23 +159,17 @@ p = os.path.join(d, 'a.bin'); open(p, 'wb').write(b'x' * 1000); print(p)
         dl.stop()
 
 
-def test_prepare_controlnet_workflow_attaches_ref_image():
-    import yaml
+def test_prepare_controlnet_workflow_attaches_ref_image(monkeypatch):
+    from gate.config import Settings
+    from gate.plan import build_fetch_plan
+    from gate.profiles import load_profile
 
-    profile_dir = ROOT / "profiles/examples/minimax-h3-video"
-    profile_data = yaml.safe_load((profile_dir / "profile.yaml").read_text())
-    wf_cfg = next(w for w in profile_data["workflows"] if w["id"] == "h3-controlnet")
-    wf = {
-        "id": wf_cfg["id"],
-        "format": "json",
-        "overrides": list(wf_cfg.get("overrides") or []),
-        "app_inputs": [list(x) for x in wf_cfg["app"]["inputs"]],
-        "app_outputs": list(wf_cfg["app"]["outputs"]),
-    }
+    profile = load_profile(ROOT / "profiles/examples/minimax-h3-video")
+    plan = build_fetch_plan(profile, Settings.from_env({"AUTH_DISABLED": "true"}), ["h3-controlnet"], "A100")
+    monkeypatch.setattr(setup, "PLAN", plan)
+    wf, = plan["workflows"]
     orig_app_inputs = [list(x) for x in wf["app_inputs"]]
-    raw = (profile_dir / wf_cfg["file"]).read_bytes()
-
-    g = setup.prepare_workflow(wf, raw, "app")
+    g = setup.prepare_workflow(wf, wf["inline"].encode(), "app")
 
     # Caller's wf dict/app_inputs must not be mutated in-place
     assert wf["app_inputs"] == orig_app_inputs
@@ -187,12 +181,12 @@ def test_prepare_controlnet_workflow_attaches_ref_image():
         (i, s) for i, s in enumerate(ref_node["inputs"]) if s.get("name") == "ref_images.ref_image_0"
     )
     new_lid = ref_slot["link"]
-    assert isinstance(new_lid, int) and new_lid == g["last_link_id"]
+    assert isinstance(new_lid, int)
 
     link_entry = next(l for l in g["links"] if l and l[0] == new_lid)
     new_nid = link_entry[1]
     assert link_entry == [new_lid, new_nid, 0, 136, ref_slot_idx, "IMAGE"]
-    assert new_nid == g["last_node_id"]
+    assert new_nid == 718
 
     # Node IDs and link IDs are unique and bounded by last_node_id / last_link_id
     node_ids = [n["id"] for n in g["nodes"]]
@@ -205,15 +199,16 @@ def test_prepare_controlnet_workflow_attaches_ref_image():
     load_node = nodes_by_id[new_nid]
     assert load_node["type"] == "LoadImage"
     assert load_node["title"] == "参考角色图 (Reference Character)"
-    assert load_node["widgets_values"] == ["example.png", "image"]
-    assert load_node["outputs"][0]["links"] == [new_lid]
+    assert load_node["widgets_values"] == ["", "image"]
+    assert new_lid in load_node["outputs"][0]["links"]
+    assert {link[3] for link in g["links"] if link[1] == new_nid} == {136, 115, 9101}
     assert any(
-        s.get("widget", {}).get("name") == "image" and s.get("label") == "参考角色图 (Reference Character)"
+        s.get("widget", {}).get("name") == "image" and s.get("label") == "参考角色图"
         for s in load_node.get("inputs", [])
     )
 
     linear_inputs = g["extra"]["linearData"]["inputs"]
-    assert [new_nid, "image"] in linear_inputs
+    assert linear_inputs.count([new_nid, "image"]) == 1
     assert linear_inputs[0] == [new_nid, "image"]
     assert linear_inputs[1] == [174, "file"]
 
@@ -1074,8 +1069,8 @@ def test_minimax_h3_video_dual_vae_prepare_across_top_and_subgraph_workflows(mon
             by_id = {n["id"]: n for n in g["nodes"]}
             linear_inputs = g["extra"]["linearData"]["inputs"]
             wid = wf["id"]
-            if wid in ("h3-r2v", "h3-controlnet", "h3-extender-latent"):
-                vae_nid = 5 if wid == "h3-extender-latent" else 119
+            if wid in ("h3-r2v", "h3-controlnet", "h3-extender-latent", "h3-continue"):
+                vae_nid = 5 if wid in ("h3-extender-latent", "h3-continue") else 119
                 vnode = by_id[vae_nid]
                 assert vnode["widgets_values"][0] == expected_sol, (wid, accel)
                 assert vnode["title"] == "画面解码方式", (wid, accel)
@@ -1100,7 +1095,7 @@ def test_minimax_h3_video_dual_vae_prepare_across_top_and_subgraph_workflows(mon
             # Audio VAE node must remain untouched
             if wid in ("h3-r2v", "h3-controlnet"):
                 assert by_id[120]["widgets_values"][0] == "minimax_h3_audio_vae_fp32.safetensors"
-            elif wid == "h3-extender-latent":
+            elif wid in ("h3-extender-latent", "h3-continue"):
                 assert by_id[6]["widgets_values"][0] == "minimax_h3_audio_vae_fp32.safetensors"
             else:
                 sg_nid = 140 if wid == "h3-t2v" else 105

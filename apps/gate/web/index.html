@@ -558,6 +558,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 .lb-sec-lbl{font:600 11px var(--mono);text-transform:uppercase;letter-spacing:.05em;color:#94A3B8}
 .lb-prompt-box,dialog.lightbox-dialog pre.lb-prompt-box{margin:0;padding:10px;border-radius:8px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.06);font:12px/1.5 system-ui,-apple-system,sans-serif;color:#F1F5F9;opacity:1;max-height:160px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
 .lb-enh-details{border:1px solid rgba(255,255,255,.12);border-radius:9px;background:rgba(249,171,0,.07);padding:7px 10px}
+#lb-enhanced-wrap[data-h3="true"]{background:#0F1420;border-color:rgba(255,255,255,.12)}
 .lb-enh-summary{display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;list-style:none;user-select:none}
 .lb-enh-summary::-webkit-details-marker{display:none}
 .lb-enh-title-wrap{display:inline-flex;align-items:center;gap:6px;min-width:0}
@@ -586,7 +587,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.12-hy15">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.12-h3">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -904,6 +905,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
     <div class="easy-form-warn" id="easy-form-warn" hidden></div>
     <div class="easy-form-foot">
       <button type="button" class="easy-sheet-close" id="easy-sheet-close">收起</button>
+      <div id="h3-length" aria-live="polite" hidden></div>
       <button type="button" class="easy-run-btn" id="easy-run-btn">运行</button>
     </div>
   </div>
@@ -1792,7 +1794,8 @@ ckit profiles --json
   - **\`flux-klein\` 指令改图**: 基于 \`ReferenceLatent\` 像素级保持原图背景与构图，直接输入英文修改指令（如 \`"Add cool neon cyan sunglasses and change the hat to gold"\`）。
   - **\`moss-image\` 重绘幅度 \`denoise\`**: \`0.2~0.35\` 微调修复；\`0.4~0.65\` 换装/换风格；\`0.7~1.0\` 大幅重绘。
 - **文生视频 (T2V) / 图生视频 (I2V) / 音画同出 -> 唤醒或切换到 \`minimax-h3-video\` 或 \`wan-ltx-video\`**:
-  - **\`minimax-h3-video\` (TriPRISM 音画同出视频管线)**: 默认按 \`A100 (80G) → G4 (96G) → L4 (24G)\` 自动回退并按卡调整默认分辨率（\`overrides_by_gpu\`），支持 8 步 TurboFusion Ref2V / I2V / T2V 原生立体声音频、\`h3-extender-latent\` 纯 Latent 无衰减续写与 \`ColorTransfer\` 防变暗、Fun ControlNet-Union 2.0 (depth/pose/canny) 与高清超分。
+  - **\`minimax-h3-video\`** 支持文生视频、首帧图生视频、主体参考和动作控制。单段推荐 5 秒，也可自定义时长。两张图比例不同时，选择“原图比例”后请指定要跟随的图片。
+  - **视频续接** 选择 \`h3-continue\`，上传视频或从媒体中心选择“用此视频续接”，填写接下来的动作和声音。生成结果是一条包含原片和新增内容的完整视频。\`h3-extend\` 用图片作首帧续拍，\`h3-extender-latent\` 用视频参考动作。
   - **\`wan-ltx-video\` (轻量 L4 视频管线)**: \`ckit wake --profile wan-ltx-video --wait\`（或在线切换 \`ckit switch wan-ltx-video\`）。
   - **文生视频**: \`ckit generate --prompt "主体 + 连续动态动作 + 镜头运动" --width 832 --height 480 --timeout 300\`（或 \`gate_txt2img\`）。
   - **首帧图生视频**: \`ckit generate --image /path/to/start.png --prompt "The character steps and leaps forward toward the viewer, waving cheerfully to say hi..." --width 832 --height 544 --timeout 300\`（或 \`gate_img2img\`，宽高需为 32 的倍数并匹配原图长宽比）。
@@ -4301,9 +4304,10 @@ function renderArchiveGrid(){
   pinB.title=job.pinned?t("archive_unpin"):t("archive_pin");
   pinB.onclick=(e)=>{e.stopPropagation();jobAction(job.id,"pin",{pinned:!job.pinned});};
   actGrp.appendChild(pinB);
-  if(canRef&&!isVid&&!isAud){
+  if(canRef&&!isAud&&(!isVid||window.kitStudio.canContinueVideo?.())){
    const refB=document.createElement("button");
-   refB.type="button";refB.className="arch-mini-btn";refB.textContent=zh?"参考图":"Ref";
+   refB.type="button";refB.className="arch-mini-btn";
+   refB.textContent=isVid?(zh?"用此视频续接":"Continue video"):(zh?"参考图":"Ref");
    refB.onclick=(e)=>{e.stopPropagation();archiveModal?.close();window.kitStudio.useAssetAsReference(out0);};
    actGrp.appendChild(refB);
   }
@@ -4697,6 +4701,26 @@ function stepLightbox(delta){
  }
 }
 
+function isH3Job(job){
+ const pid=job?.profile_id||job?.profile||"";
+ const wf=profiles.find(p=>p.id===pid)?.workflows?.find(w=>w.id===job?.workflow_id);
+ return wf?Boolean(wf.h3_enhancer):/^minimax-h3-(image|video)(-|$)/.test(pid);
+}
+
+function renderLightboxPrompts(job){
+ const h3=isH3Job(job);
+ const raw=job.prompt_text||"",enhanced=job.enhanced_prompt||"";
+ const original=h3?raw:raw.trim();
+ $("lb-prompt").textContent=original||t("archive_no_prompt");
+ const wrap=$("lb-enhanced-wrap"),box=$("lb-enhanced-prompt");
+ if(!wrap||!box)return;
+ wrap.dataset.h3=String(h3);
+ // H3 records an actual enhancement even when the model keeps the wording.
+ wrap.hidden=!enhanced.trim()||(!h3&&enhanced.trim()===original);
+ if(wrap.hidden)wrap.open=false;
+ box.textContent=wrap.hidden?"":h3?enhanced:enhanced.trim();
+}
+
 function renderLightbox(){
  const job=archiveState.lbJob;
  if(!job)return;
@@ -4713,17 +4737,7 @@ function renderLightbox(){
  if($("lb-prev"))$("lb-prev").hidden=totalSlides<=1;
  if($("lb-next"))$("lb-next").hidden=totalSlides<=1;
 
- const rawPromptTxt=(job.prompt_text||"").trim();
- $("lb-prompt").textContent=rawPromptTxt||t("archive_no_prompt");
- const enhWrap=$("lb-enhanced-wrap"),enhPre=$("lb-enhanced-prompt");
- const enhTxt=(job.enhanced_prompt||"").trim();
- if(enhWrap&&enhPre){
-  if(enhTxt&&enhTxt!==rawPromptTxt){
-   enhWrap.hidden=false;enhPre.textContent=enhTxt;
-  }else{
-   enhWrap.hidden=true;enhWrap.open=false;enhPre.textContent="";
-  }
- }
+ renderLightboxPrompts(job);
 
  const errEl=$("lb-err");
  if(job.error_message){
@@ -4756,10 +4770,16 @@ function renderLightbox(){
  if($("lb-top-pin")){$("lb-top-pin").textContent=pinTxt;$("lb-top-pin").onclick=togglePin;}
  if($("lb-mob-pin")){$("lb-mob-pin").textContent=pinMobTxt;$("lb-mob-pin").onclick=togglePin;}
 
- const canRef=Boolean(out&&!isVideoOutput(out)&&!isAudioOutput(out)&&S&&S.state==="ready"&&window.kitStudio&&typeof window.kitStudio.useAssetAsReference==="function");
+ const video=isVideoOutput(out);
+ const canRef=Boolean(out&&!isAudioOutput(out)&&S&&S.state==="ready"&&window.kitStudio&&typeof window.kitStudio.useAssetAsReference==="function"&&(!video||window.kitStudio.canContinueVideo?.()));
  const doRef=()=>{lightboxModal?.close();archiveModal?.close();window.kitStudio.useAssetAsReference(out);};
- if($("lb-top-ref")){$("lb-top-ref").hidden=!canRef;$("lb-top-ref").onclick=doRef;}
- if($("lb-mob-ref")){$("lb-mob-ref").hidden=!canRef;$("lb-mob-ref").onclick=doRef;}
+ for(const id of ["lb-top-ref","lb-mob-ref"]){
+  const btn=$(id);
+  if(!btn)continue;
+  btn.hidden=!canRef;
+  btn.onclick=doRef;
+  btn.textContent=video?(zh?"用此视频续接":"Continue video"):id==="lb-top-ref"?(zh?"用作参考图":"Use as Ref"):(zh?"参考图":"Use Ref");
+ }
 
  const dl=$("lb-download"),mobDl=$("lb-mob-dl"),zbar=$("lb-zbar");
  const stage=$("lb-media");
@@ -5001,25 +5021,32 @@ document.addEventListener("keydown",e=>{
  if(e.key==="ArrowLeft"){e.preventDefault();stepLightbox(-1);}
  else if(e.key==="ArrowRight"){e.preventDefault();stepLightbox(1);}
 });
-if($("lb-copy-prompt"))$("lb-copy-prompt").onclick=async()=>{
- const txt=$("lb-prompt")?$("lb-prompt").textContent:"";
+async function copyLightboxPrompt(enhanced){
+ const job=archiveState.lbJob;
+ const box=$(enhanced?"lb-enhanced-prompt":"lb-prompt");
+ const btn=$(enhanced?"lb-copy-enhanced":"lb-copy-prompt");
+ const txt=box.textContent;
  try{
   await navigator.clipboard.writeText(txt);
-  const btn=$("lb-copy-prompt");
   btn.textContent=t("lb_copied");
-  setTimeout(()=>{btn.textContent=t("lb_copy")},1800);
- }catch(_){prompt(t("lb_prompt"),txt);}
-};
+ }catch(_){
+  if(!isH3Job(job)){prompt(t(enhanced?"lb_enhanced_prompt":"lb_prompt"),txt);return;}
+  if(archiveState.lbJob!==job||box.textContent!==txt)return;
+  if(enhanced)$("lb-enhanced-wrap").open=true;
+  const range=document.createRange();
+  range.selectNodeContents(box);
+  const selection=window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+  btn.textContent=lang==="zh"?"已选中":"Selected";
+ }
+ setTimeout(()=>{btn.textContent=t("lb_copy")},1800);
+}
+if($("lb-copy-prompt"))$("lb-copy-prompt").onclick=()=>copyLightboxPrompt(false);
 if($("lb-copy-enhanced"))$("lb-copy-enhanced").onclick=async(e)=>{
  e.preventDefault();
  e.stopPropagation();
- const txt=$("lb-enhanced-prompt")?$("lb-enhanced-prompt").textContent:"";
- try{
-  await navigator.clipboard.writeText(txt);
-  const btn=$("lb-copy-enhanced");
-  btn.textContent=t("lb_copied");
-  setTimeout(()=>{btn.textContent=t("lb_copy")},1800);
- }catch(_){prompt(t("lb_enhanced_prompt"),txt);}
+ await copyLightboxPrompt(true);
 };
 
 function checkArchiveHash(){
@@ -5043,6 +5070,7 @@ checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
 setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(j=>{S=Object.assign({},S||{},j);render.lastSyncTime=Date.now();render()}).catch(()=>{}),10000);
 </script>
-<script src="/_gate/static/studio.js?v=0.10.12-hy15"></script>
+<script src="/_gate/static/h3.js?v=0.10.12-h3"></script>
+<script src="/_gate/static/studio.js?v=0.10.12-h3"></script>
 </body>
 </html>

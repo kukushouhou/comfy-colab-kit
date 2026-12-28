@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import hunyuan, stopper
+from . import h3, hunyuan, stopper
 from .budget import Ledger
 from .colab import (
     ColabError,
@@ -79,12 +79,12 @@ REPO_ROOT = _find_repo_root()
 COLAB_DIR = REPO_ROOT / "packages/colab" if (REPO_ROOT / "packages/colab").is_dir() else REPO_ROOT / "colab"
 
 
-def _reused_vm(ready_line: str) -> bool:
+def _ready_details(ready_line: str) -> dict:
     try:
         details = json.loads(ready_line.partition(" ")[2])
     except ValueError:
-        return False  # Older runners may omit the optional KIT_READY metadata.
-    return isinstance(details, dict) and details.get("reused") is True
+        return {}  # Older runners may omit the optional KIT_READY metadata.
+    return details if isinstance(details, dict) else {}
 
 
 @dataclass
@@ -574,11 +574,11 @@ class Session:
             m.extra_session_s = max(0.0, float(d.get("extra_session_s", 0.0) or 0.0))
             self.workflows = d.get("workflows")
             self._pending_models = {}
-            if m.is_billing:
-                self.on_demand = self._unverified_workflows(m.profile, [])
             saved_sess_name = str(d.get("active_session_name") or "").strip()
             self.active_session_name = saved_sess_name or self.settings.colab_session_name
             self.active_accelerator = str(d.get("active_accelerator") or "")
+            if m.is_billing:
+                self.on_demand = self._unverified_workflows(m.profile, [], self.active_accelerator)
             self.active_high_mem = bool(d.get("active_high_mem", False))
             self.session_cu = max(0.0, float(d.get("session_cu", 0.0) or 0.0))
             self.standby_cu = max(0.0, float(d.get("standby_cu", 0.0) or 0.0))
@@ -592,7 +592,8 @@ class Session:
             if isinstance(saved_upg, dict) and saved_upg.get("state") == "ready" and saved_upg.get("allocated_gpu"):
                 self.upgrade = {**self._empty_upgrade(), **saved_upg}
                 self._upgrade_on_demand = self._unverified_workflows(
-                    self.upgrade.get("target_profile") or m.profile, list(self.upgrade.get("on_demand") or []))
+                    self.upgrade.get("target_profile") or m.profile, list(self.upgrade.get("on_demand") or []),
+                    self.upgrade["allocated_gpu"])
                 self.upgrade["on_demand"] = list(self._upgrade_on_demand)
             else:
                 self.upgrade = self._empty_upgrade()
@@ -645,6 +646,7 @@ class Session:
                 if detected and (self.active_session_name or self.settings.colab_session_name) == snap_active:
                     self.active_accelerator = detected
                     self.active_high_mem = detected_hm
+                    self.on_demand = self._unverified_workflows(self.machine.profile, self.on_demand, detected)
                     self.persist()
             try:
                 await self.colab.touch_heartbeat(snap_active)
@@ -1406,7 +1408,8 @@ class Session:
                 pending.add(w.id)
         return sorted(pending)
 
-    def _unverified_workflows(self, profile_id: str | None, pending: list[str]) -> list[str]:
+    def _unverified_workflows(self, profile_id: str | None, pending: list[str],
+                              accelerator: str | None = None) -> list[str]:
         # Restarts lose the installation record, and a reused VM skips setup.
         # Re-fetch the graph when selected. The downloader skips existing weights.
         profile = self.profiles.get(profile_id or "")
@@ -1415,6 +1418,18 @@ class Session:
         unknown = set(hunyuan.catalog(profile))
         if profile.app_default == "hy15-720p-t2v":
             unknown.discard(profile.app_default)  # Only the historical default predates the mode selector.
+        # Both image editions and the new video graphs need an installation
+        # marker. Older graphs can have all their weights but lack this marker.
+        enhancers = h3.catalog(profile, accelerator)
+        unknown.update(enhancers)
+        if profile.family == h3.VIDEO_FAMILY:
+            if enhancers:
+                # Mixed presets can omit any legacy graph except the default at
+                # boot. Neither a restart nor a reused VM proves it was installed.
+                unknown.update(wid for wid in profile.workflows if wid != profile.app_default)
+            pending = [wid for wid in pending if wid != h3.FETCH_ID]
+            if any(enhancers.values()):
+                unknown.add(h3.FETCH_ID)
         return sorted(set(pending) | unknown) if unknown else pending
 
     @staticmethod
@@ -1528,10 +1543,11 @@ class Session:
             json.dump(plan, fd)
             fd.close()
             await self.colab.upload(name, fd.name, "/content/kit/fetch-plan.json")
-            if any(w.get("hy15") for w in plan["workflows"]):
+            h3_fetch = plan.get("h3_video_adapter") or plan.get("h3_enhancer")
+            if h3_fetch or any(w.get("hy15") for w in plan["workflows"]):
                 # An older live VM can report KIT_FETCHED without applying the new
                 # settings. Run just this fetch with the matching installer.
-                runner = "/content/kit/colab/fetch-hy15.py"
+                runner = "/content/kit/colab/fetch-h3.py" if h3_fetch else "/content/kit/colab/fetch-hy15.py"
                 await self.colab.upload(name, str(COLAB_DIR / "setup.py"), runner)
                 code = (
                     "import os, runpy\n"
@@ -1554,6 +1570,8 @@ class Session:
                 self.handle_line(line)
             if not saw_fetched and not self.fetch_error:
                 self.fetch_error = "fetch ended without KIT_FETCHED"
+            elif h3_fetch and not self.fetch_error and set(self.fetching) & set(self.on_demand):
+                self.fetch_error = "未收到所选内容的下载完成确认，请重试。"
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -1799,9 +1817,13 @@ class Session:
             self.bus.publish("state", self.status())
         elif clean.startswith("KIT_READY"):
             if self.machine.state != State.READY and self.machine.can(State.READY):
-                if _reused_vm(clean):
-                    self.on_demand = self._unverified_workflows(self.machine.profile, self.on_demand)
+                details = _ready_details(clean)
+                if details.get("reused") is True:
+                    self.on_demand = self._unverified_workflows(
+                        self.machine.profile, self.on_demand, self.active_accelerator)
                     self._pending_models = {}
+                elif details.get("h3_enhancer_ready") is True:
+                    self._mark_fetched([h3.FETCH_ID])
                 self.clients_zero_since = self.clock() if self.open_clients == 0 else None
                 self.boot_started = None
                 self.touch()
@@ -2860,11 +2882,15 @@ class Session:
             except ValueError:
                 pass
         elif clean.startswith("KIT_READY"):
-            if _reused_vm(clean):
+            details = _ready_details(clean)
+            if details.get("reused") is True:
                 self._upgrade_on_demand = self._unverified_workflows(
-                    self.upgrade.get("target_profile") or self.machine.profile, self._upgrade_on_demand)
-                self.upgrade["on_demand"] = list(self._upgrade_on_demand)
+                    self.upgrade.get("target_profile") or self.machine.profile, self._upgrade_on_demand,
+                    self.upgrade.get("allocated_gpu"))
                 self._upgrade_pending_models = {}
+            elif details.get("h3_enhancer_ready") is True:
+                self._upgrade_on_demand = [wid for wid in self._upgrade_on_demand if wid != h3.FETCH_ID]
+            self.upgrade["on_demand"] = list(self._upgrade_on_demand)
             return True
         elif clean.startswith("KIT_FAILED"):
             raise ColabError(clean[len("KIT_FAILED"):].strip() or "upgrade setup failed")

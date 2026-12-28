@@ -166,12 +166,37 @@ models:
   size_gb: 0.64
 # ── Optional shelf: declared but never downloaded by a plain wake. Swap slots by adding the filename
 # lines under a model_aliases_by_gpu block for EACH tier you may land on (aliases resolve per allocated
-# GPU tier). Example (both TE filenames required — h3-extender-latent loads via int4, others via nvfp4):
+# GPU tier). Both TE filenames are required: the two Extender modes use int4, the rest nvfp4.
 #   model_aliases_by_gpu:
 #     L4:
 #       qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors: te-heretic-int8
 #       qwen3vl_32b_minimax_h3_int4_convrot.safetensors: te-heretic-int8
 # Keep edited copies under profiles/custom/ so git updates do not overwrite your picks.
+# Optional prompt enhancers share the exact files used by MiniMax-H3-Image.
+- id: pe-gptq
+  dest: text_encoders/qwen3.5_9b_w4a8_gptq.safetensors
+  url: hf://Comfy-Org/MiniMax-H3-Image/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors
+  license: apache-2.0
+  sha256: 4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c
+  size_gb: 6.84
+- id: pe-27b
+  dest: text_encoders/qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors
+  url: hf://Comfy-Org/MiniMax-H3-Image/text_encoders/qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors
+  license: minimax-h3-image-community-license-agreement
+  sha256: 296e29695661323009f220a52eef0f58e981400b4c324fc8e8a19f46cdbf0fac
+  size_gb: 16.1
+- id: pe-heretic-9b
+  dest: text_encoders/qwen3.5_9b_heretic_v2_w4a8_gptq.safetensors
+  url: hf://MidFR-CAI/Qwen3.5-9B-heretic-v2-ComfyUI-W4A8/qwen3.5_9b_heretic_v2_w4a8_gptq.safetensors
+  license: apache-2.0
+  sha256: 38c5bbba05c0d1c40a208094f3bd83c55688e88e16c8949d161368e0c6041ac9
+  size_gb: 6.84
+- id: pe-heretic-27b
+  dest: text_encoders/qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors
+  url: hf://DarkRomeo88/Qwen3.8-27B-uncensored-heretic-w4a8-ComfyUI/qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors
+  license: apache-2.0
+  sha256: 50c23f888a835b10ad8e5227d13953643bbf4bc4e8d2fc747a6ad26b98abb224
+  size_gb: 16.67
 - id: te-heretic-int8
   dest: text_encoders/qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors
   url: hf://ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot/qwen3vl_32b_h3_ultra_uncensored_heretic_int8_convrot.safetensors
@@ -291,7 +316,8 @@ workflows:
   file: workflows/video_minimax_h3_r2v.json
   upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_minimax_h3_r2v.json
   upstream_sha256: e083efe44268699f1b5f014f3efa1398161cd32e80781fc358b256e564a9af26
-  models:
+  custom_nodes: &h3_nodes [minimax-h3-extender]
+  models: &h3_models
   - dit-triprism-int8
   - q3vl-nvfp4
   - sol-vae-fp16
@@ -329,9 +355,8 @@ workflows:
       value: 0.9
   app:
     inputs:
-    - - 138
-      - value
-      - 提示词（含音频描述）
+    - &h3_prompt [9101, text, 提示词]
+    - &h3_enhance [9101, enhance, 自动润色提示词]
     - - 137
       - image
       - 参考图 1
@@ -362,12 +387,8 @@ workflows:
   file: workflows/video_minimax_h3_i2v.json
   upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_minimax_h3_i2v.json
   upstream_sha256: 2a687889e1abe0b29ca29cc1d0f640db8ab07801ae7ed5a5def4759755bcc08c
-  models:
-  - dit-triprism-int8
-  - q3vl-nvfp4
-  - sol-vae-fp16
-  - video-vae-fp16
-  - audio-vae
+  custom_nodes: *h3_nodes
+  models: *h3_models
   overrides:
   - node: 105
     widget_index: 7
@@ -400,9 +421,8 @@ workflows:
     - - 114
       - image
       - 参考图
-    - - 105
-      - prompt
-      - 提示词（含音频描述）
+    - *h3_prompt
+    - *h3_enhance
     - - 115
       - aspect_ratio
       - 画面比例
@@ -421,23 +441,14 @@ workflows:
     outputs:
     - 92
 - id: h3-extend
-  title: 长视频高清续接（2倍视频超分 RelayVSR x2 · 防偏色）
+  title: 末帧续拍（图片）
   source: https://github.com/Comfy-Org/workflow_templates
-  license: MIT template + Apache-2.0 Extender; weights MiniMax H3 / RelayVSR
+  license: MIT template + Apache-2.0 Extender; weights MiniMax H3 community license
   file: workflows/video_minimax_h3_i2v_continuation.json
   upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_minimax_h3_i2v_continuation.json
   upstream_sha256: cbc5b948dc50f2fb822300f16713c9928280b285eefce9d8a5a9076a79a2a859
-  custom_nodes:
-  - minimax-h3-extender
-  models:
-  - dit-triprism-int8
-  - q3vl-nvfp4
-  - sol-vae-fp16
-  - video-vae-fp16
-  - audio-vae
-  - relayvsr-x2
-  - relayvsr-vae
-  - h3-latent-upscaler
+  custom_nodes: *h3_nodes
+  models: *h3_models
   overrides:
   - node: 105
     widget_index: 7
@@ -469,10 +480,9 @@ workflows:
     inputs:
     - - 114
       - image
-      - 续接首帧图
-    - - 105
-      - prompt
-      - 提示词（含音频描述）
+      - 末帧图片
+    - *h3_prompt
+    - *h3_enhance
     - - 115
       - aspect_ratio
       - 画面比例
@@ -490,21 +500,16 @@ workflows:
       - 固定画面编号
     outputs:
     - 92
-- id: h3-extender-latent
-  title: 长视频无损续写（潜空间连续动作 Latent · 零转码衰减）
+- &h3_extender
+  id: h3-continue
+  title: 视频续接
   source: https://github.com/tritant/ComfyUI_MiniMax_H3_Extender
   license: Apache-2.0 template & custom node; weights MiniMax H3 community license
   file: workflows/minimax_h3_extender_latent.json
   upstream_url: https://raw.githubusercontent.com/tritant/ComfyUI_MiniMax_H3_Extender/b1ddb527eaabfbb315b0e1196f8227222a549e6f/Workflow/MiniMax_Extender_video_refs.json
   upstream_sha256: 3b43b7142cb8953260f5798c536f18f2e5d1e5a134624dbbb36bdf45afef1fd7
-  custom_nodes:
-  - minimax-h3-extender
-  models:
-  - dit-triprism-int8
-  - q3vl-nvfp4
-  - sol-vae-fp16
-  - video-vae-fp16
-  - audio-vae
+  custom_nodes: *h3_nodes
+  models: *h3_models
   overrides:
   - node: 5
     widget_index: 0
@@ -531,15 +536,33 @@ workflows:
       value: 0.9
   app:
     inputs:
+    - [27, file, 待续接视频]
+    - *h3_prompt
+    - *h3_enhance
+    - [1, seconds, 新增时长]
+    - [1, context_length, 片尾参考帧数]
+    - [1, megapixels, 画面清晰度]
+    - [1, original_size, 保持原视频尺寸]
+    - [1, seed, 固定画面编号]
+    - [5, vae_name, 画面解码方式]
+    - [2, filename_prefix, 保存文件名前缀]
+    outputs: [9103]
+- <<: *h3_extender
+  id: h3-extender-latent
+  title: 视频动作参考
+  app:
+    inputs:
     - - 27
       - file
-      - 待续写视频
+      - 动作参考视频
+    - [9101, text, 第一段提示词]
+    - *h3_enhance
     - - 30
       - megapixels
       - 画面清晰度
     - - 1
       - run_mode
-      - 续写方式
+      - 生成方式
     - - 1
       - context_length
       - 衔接连贯帧数
@@ -549,8 +572,7 @@ workflows:
     - - 2
       - filename_prefix
       - 保存文件名前缀
-    outputs:
-    - 2
+    outputs: [9103]
 - id: h3-controlnet
   title: 动作与景深控制视频（ControlNet-Union 姿态/深度/边缘）
   source: https://github.com/Comfy-Org/workflow_templates
@@ -558,6 +580,7 @@ workflows:
   file: workflows/video_minimax_h3_fun_controlnet_union.json
   upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_minimax_h3_fun_controlnet_union.json
   upstream_sha256: 64aea27bc8f72a54ce5bb8e25a5afe51928f27f0a7b63d1396e711fae55ffbfa
+  custom_nodes: *h3_nodes
   models:
   - dit-triprism-int8
   - q3vl-nvfp4
@@ -599,12 +622,12 @@ workflows:
       value: 0.9
   app:
     inputs:
+    - [718, image, 参考角色图]
     - - 174
       - file
       - 动作参考视频
-    - - 138
-      - value
-      - 提示词（含音频描述）
+    - *h3_prompt
+    - *h3_enhance
     - - 172
       - strength
       - 动作跟随强度
@@ -633,12 +656,8 @@ workflows:
   upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_minimax_h3_t2v.json
   upstream_sha256: 5bc82b5d318564ff1d31d330a4fd04dbdee8dc761969857d2fd751b208c44f7f
   optional: true
-  models:
-  - dit-triprism-int8
-  - q3vl-nvfp4
-  - sol-vae-fp16
-  - video-vae-fp16
-  - audio-vae
+  custom_nodes: *h3_nodes
+  models: *h3_models
   overrides:
   - node: 140
     widget_index: 7
@@ -668,9 +687,8 @@ workflows:
       value: 0.9
   app:
     inputs:
-    - - 140
-      - prompt
-      - 提示词（含音频描述）
+    - *h3_prompt
+    - *h3_enhance
     - - 115
       - aspect_ratio
       - 画面比例

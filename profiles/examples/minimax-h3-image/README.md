@@ -6,13 +6,17 @@ The default workflow is **`h3-t2i` (6-step T2I)**; the multi-reference image edi
 - **Best Implementation for 24 GB L4**:
   - **DiT Backbone**: Uses `minimax_h3_image_pruned_w4a8.safetensors` (~11.69 GB), aliased automatically to replace `pruned_int8` at install time. This leaves 10+ GB VRAM for attention activation, guaranteeing zero CUDA OOM on Colab L4 during 2K~4K 6-step sampling.
   - **Text & Multimodal Encoder**: `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (25.28 GB) loaded via ComfyUI with High-RAM system memory offload. Encoding runs once in ~3–5 seconds with 100% semantic fidelity, then offloads to make room for the DiT.
-  - **Prompt Enhancer**: Optional `qwen3.5_9b_w4a8_gptq.safetensors` (6.84 GB) with `TextGenerateV2` for automatic cinematic prompt expansion.
+  - **Prompt enhancement** can be turned on or off. Image presets download their matching enhancer at startup.
   - **VAE**: `minimax_h3_image_vae_fp16.safetensors` (1.09 GB).
 - **Workflows are never self-authored**: Each entry is an unmodified upstream official Comfy-Org template (MIT license), vendored under [`workflows/`](workflows/).
-- **Models are never vendored**: Every model is downloaded from `Comfy-Org/MiniMax-H3-Image` on Hugging Face; SHA-256 values are verified at boot time.
+- The profile references weights on Hugging Face. The download URLs and SHA-256 hashes are in [profile.yaml](profile.yaml).
 - **App Mode (Linear Mode)**: Fully decorated with bilingual input controls (positive prompt, prompt enhancer toggle, dimensions, image upload) and output image preview.
 
-Source of truth: Comfy-Org MiniMax-H3-Image release (2026-11), mirrored in [`profile.yaml`](profile.yaml).
+## Prompt enhancement
+
+Both image workflows use the same enhancer. W4A8 presets use Qwen3.5 9B, and INT8, NVFP4 and BF16 presets
+use Qwen3.8 27B. Heretic presets pair their visual encoder with the Heretic edition of the matching enhancer.
+Switching to [H3 video](../minimax-h3-video/README.md) on the same instance can reuse the matching file.
 
 ## Workflows
 
@@ -41,6 +45,8 @@ Source of truth: Comfy-Org MiniMax-H3-Image release (2026-11), mirrored in [`pro
 | `pe-9b-int8` | `text_encoders/qwen3.5_9b_int8_convrot.safetensors` | [Comfy-Org/Qwen3.5](https://huggingface.co/Comfy-Org/Qwen3.5) | apache-2.0 | 9.08 | shelf — 9B enhancer INT8 |
 | `pe-9b-bf16` | `text_encoders/qwen3.5_9b_bf16.safetensors` | [Comfy-Org/Qwen3.5](https://huggingface.co/Comfy-Org/Qwen3.5) | apache-2.0 | 17.98 | shelf — 9B enhancer BF16 |
 | `pe-27b` | `text_encoders/qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors` | [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | minimax-h3-image-community-license-agreement | 16.1 | shelf — official best-results enhancer |
+| `pe-heretic-9b` | `text_encoders/qwen3.5_9b_heretic_v2_w4a8_gptq.safetensors` | [MidFR-CAI/Qwen3.5-9B-heretic-v2](https://huggingface.co/MidFR-CAI/Qwen3.5-9B-heretic-v2-ComfyUI-W4A8) | apache-2.0 | 6.84 | Heretic W4A8 |
+| `pe-heretic-27b` | `text_encoders/qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors` | [DarkRomeo88/Qwen3.8-27B-uncensored-heretic](https://huggingface.co/DarkRomeo88/Qwen3.8-27B-uncensored-heretic-w4a8-ComfyUI) | apache-2.0 | 16.67 | Heretic INT8, NVFP4 and BF16 |
 | `tail-heretic-bf16` | `text_encoders/qwen3vl_32b_h3_ultra_uncensored_heretic_generation_tail_50_63_bf16.safetensors` | [ethanfel/Ultra-Heretic-H3](https://huggingface.co/ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot) | apache-2.0 | 14.16 | shelf — 32B generation tail |
 | `tail-stock-int8` | `text_encoders/qwen3vl_32b_h3_generation_tail_50_63_int8_convrot.safetensors` | [ethanfel/Ultra-Heretic-H3](https://huggingface.co/ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot) | apache-2.0 | 7.09 | shelf — 32B generation tail |
 | `tail-instruct-bf16` | `text_encoders/qwen3vl_32b_h3_instruct_generation_tail_50_63_bf16.safetensors` | [ethanfel/Ultra-Heretic-H3](https://huggingface.co/ethanfel/Qwen3-VL-32B-Ultra-Heretic-H3-ComfyUI-INT8-ConvRot) | apache-2.0 | 14.16 | shelf — 32B generation tail |
@@ -60,8 +66,8 @@ model_aliases_by_gpu:
   L4:
     # encoder → Heretic uncensored INT8 (24.55 GB, vs stock 25.28 GB):
     qwen3vl_32b_minimax_h3_int8_convrot.safetensors: te-heretic-int8
-    # enhancer → official 27B "best results" PE (16.1 GB):
-    qwen3.5_9b_w4a8_gptq.safetensors: pe-27b
+    # Use the matching 9B Heretic prompt enhancer on L4.
+    qwen3.5_9b_w4a8_gptq.safetensors: pe-heretic-9b
     # DiT → NVFP4 (11.68 GB, Blackwell only — put this line under a G4 block instead):
     minimax_h3_image_pruned_int8_convrot.safetensors: dit-nvfp4
 ```

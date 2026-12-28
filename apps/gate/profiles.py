@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from . import hunyuan
+from . import h3, hunyuan
 
 FORBIDDEN_KEY = re.compile(r"(token|secret|password|passwd|api[_-]?key|authorization|cookie|credential)", re.I)
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
@@ -97,14 +97,21 @@ class Workflow:
                 merged.append(dict(o))
         return merged
 
-    def app_fields(self, hy15: dict | None, *, include_mode: bool = True) -> dict:
+    def app_fields(self, hy15: dict | None, *, include_mode: bool = True, enhancer: dict | None = None) -> dict:
         inputs = [list(x) for x in self.app_inputs]
+        if h3.uses_prompt_node(self.id, inputs):
+            # The schema also allows "9101". The installed H3 prompt node has a numeric ID.
+            for item in inputs:
+                if item[0] == "9101":
+                    item[0] = 9101
         if hy15 and hy15["cfg"] == 1:
             # Negative guidance is inactive. Keep node 93 wired in the original graph.
             inputs = [x for x in inputs if x[0] != 93]
         fields = {"app_inputs": inputs, "app_outputs": list(self.app_outputs)}
         if hy15 and include_mode:
             fields["hy15"] = hy15
+        if enhancer:
+            fields["h3_enhancer"] = enhancer
         return fields
 
 
@@ -203,10 +210,12 @@ class Profile:
         # Extra workflows must remain selectable in the generic picker. Keep each
         # graph's actual App inputs even when omitting the dedicated mode selector.
         show_modes = hy15.keys() == self.workflows.keys()
+        enhancers = h3.catalog(self, accelerator)
         return [
             {"id": w.id, "title": w.title, "short_title": w.short_title, "optional": w.optional,
              "license": w.license, "prefetch": w.prefetch, "size_gb": self.total_size_gb([w.id], accelerator),
-             **w.app_fields(hy15.get(w.id), include_mode=show_modes and hy15[w.id]["mode"] != "legacy")}
+             **w.app_fields(hy15.get(w.id), include_mode=show_modes and hy15[w.id]["mode"] != "legacy",
+                            enhancer=enhancers.get(w.id))}
             for w in self.workflows.values()
         ]
 
@@ -215,8 +224,11 @@ class Profile:
         hy15 = hunyuan.catalog(self)
         workflows = self._workflow_summaries(hy15)
         by_gpu = {}
-        if hy15:
+        if hy15 or self.family in (h3.IMAGE_FAMILY, h3.VIDEO_FAMILY):
             gpus = self.model_aliases_by_gpu.keys() | {gpu for w in self.workflows.values() for gpu in w.overrides_by_gpu}
+            if self.family == h3.VIDEO_FAMILY:
+                # The L4 prompt model changes even without widget or checkpoint overrides.
+                gpus.add("L4")
             for gpu in sorted(gpus):
                 actual = self._workflow_summaries(hunyuan.catalog(self, gpu), gpu)
                 if actual != workflows:

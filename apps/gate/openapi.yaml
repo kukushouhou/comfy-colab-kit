@@ -121,7 +121,12 @@ paths:
               type: object
               required: [workflows]
               properties:
-                workflows: {type: array, items: {type: string}}
+                workflows:
+                  type: array
+                  items: {type: string}
+                  description: >-
+                    One or more IDs from models.on_demand. On H3 video profiles,
+                    @h3-enhancer requests the prompt model alone or alongside selected workflows.
       responses:
         "202": {description: fetch started}
         "400": {description: bad body}

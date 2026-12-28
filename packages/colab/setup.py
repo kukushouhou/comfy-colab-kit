@@ -940,6 +940,10 @@ def remap_models(obj, aliases):
 def _slot_type_for(wname, node=None):
     if wname in ("text", "prompt", "replace"):
         return "STRING"
+    if wname in ("enhance", "original_size"):
+        return "BOOLEAN"
+    if wname in ("seconds", "context_length") and node and node.get("type") == "KitH3Continue":
+        return "INT"
     if wname in ("seed", "noise_seed", "width", "height", "batch_size", "length", "steps"):
         return "INT"
     if wname == "image":
@@ -1205,7 +1209,8 @@ def _attach_controlnet_ref_image(g, wf):
     g["last_link_id"] = new_lid
 
     app_inputs = list(wf.get("app_inputs") or [])
-    app_inputs.insert(0, [new_nid, "image", "参考角色图 (Reference Character)"])
+    if not any(item[:2] == [new_nid, "image"] for item in app_inputs):
+        app_inputs.insert(0, [new_nid, "image", "参考角色图 (Reference Character)"])
     return {**wf, "app_inputs": app_inputs}
 
 
@@ -1631,6 +1636,185 @@ def _sync_hunyuan_metadata(g, nodes, wf):
             values[0] = f"此工作流默认采样 {steps} 步。{separator}{reference}"
 
 
+H3_VIDEO_WORKFLOWS = {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet", "h3-t2v",
+                      "h3-continue", "h3-extender-latent"}
+
+
+def _uses_h3_video_adapter(wf):
+    # New templates can still pass through prompts if a custom profile omits the
+    # optional enhancer. Old custom copies use the original, unmodified input IDs.
+    return wf["id"] in H3_VIDEO_WORKFLOWS and any(
+        len(item) >= 2 and str(item[0]) == "9101" and item[1] == "enhance" for item in wf.get("app_inputs", [])
+    )
+
+
+def _h3_app_id(nid):
+    # Profiles permit string IDs. These published graphs use numeric LiteGraph IDs.
+    return int(nid) if isinstance(nid, str) and nid.isdecimal() else nid
+
+
+def _h3_reindex_inputs(g, node):
+    slots = {inp["link"]: i for i, inp in enumerate(node["inputs"]) if inp.get("link") is not None}
+    for link in g["links"]:
+        if link[3] == node["id"]:
+            link[4] = slots[link[0]]
+
+
+def _h3_link(g, src, dst, name):
+    """Connect output 0 to an existing named socket, updating both LiteGraph endpoints."""
+    slot = next(i for i, inp in enumerate(dst["inputs"]) if inp["name"] == name)
+    out = src["outputs"][0]
+    g["last_link_id"] += 1
+    lid = g["last_link_id"]
+    out["links"] = [*(out.get("links") or []), lid]
+    dst["inputs"][slot]["link"] = lid
+    g["links"].append([lid, src["id"], 0, dst["id"], slot, out["type"]])
+
+
+def _h3_adapter(g, nid, kind, pos, size, inputs, outputs, values):
+    node = {
+        "id": nid, "type": kind, "pos": pos, "size": size, "flags": {}, "mode": 0,
+        "properties": {"Node name for S&R": kind},
+        "inputs": [{"name": name, "type": typ, "link": None} for name, typ in inputs],
+        "outputs": [{"name": typ, "type": typ, "links": []} for typ in outputs],
+        "widgets_values": values,
+    }
+    g["nodes"].append(node)
+    g["last_node_id"] = max(nid, g["last_node_id"])
+    return node
+
+
+def _h3_subgraph_prompt(g, outer, prompt):
+    """Expose the template's existing prompt socket and keep the size links in slot order."""
+    sg = next(s for s in g["definitions"]["subgraphs"] if s["id"] == outer["type"])
+    # The template omits unconnected proxy widgets from the top-level input array.
+    # Restoring the prompt before width/height also moves their target slot numbers.
+    original = {inp["name"]: inp for inp in outer["inputs"]}
+    outer["inputs"] = []
+    for port in sg["inputs"]:
+        name = port["name"]
+        inp = original.get(name) or {"name": name, "type": port["type"], "widget": {"name": name}, "link": None}
+        outer["inputs"].append(inp)
+    _h3_reindex_inputs(g, outer)
+    outer["widgets_values"][0] = ""
+    _h3_link(g, prompt, outer, "prompt")
+    # These templates also store independent example values inside their subgraphs.
+    _sync_subgraph_override(g, outer, 3, outer["widgets_values"][3])
+    for n in sg["nodes"]:
+        if n["type"] == "MiniMaxH3ImageToVideo":
+            n["widgets_values"][0] = ""
+
+
+def _h3_extender(g, nodes, prompt, continuation):
+    """Use the published motion-reference template for its two distinct native video paths."""
+    ext, final = nodes[1], nodes[2]
+    values = ext["widgets_values"]
+    ext["properties"].pop("h3_project_name", None)
+    mp = nodes[30]["widgets_values"][1]
+    if continuation:
+        # Clip 0 receives the original file-backed VIDEO. GetVideoComponents would
+        # decode the whole file and turn it into an unrelated motion reference.
+        removed = {28, 29, 30}
+        g["nodes"] = [n for n in g["nodes"] if n["id"] not in removed]
+        g["links"] = [link for link in g["links"] if link[1] not in removed and link[3] not in removed]
+        nodes[27]["outputs"][0]["links"] = []
+        ext["type"] = "KitH3Continue"
+        ext["properties"] = {"Node name for S&R": ext["type"]}
+        ext["size"] = [420, 370]
+        ext["inputs"] = ext["inputs"][:4] + [
+            {"name": "continue_existing_video", "type": "VIDEO", "link": None},
+            {"name": "prompt_text", "type": "STRING", "link": None},
+        ]
+        ext["outputs"] = ext["outputs"][:1]
+        ext["widgets_values"] = [5, int(values[8]), mp, False, values[4], 0, "randomize"]
+        ext.pop("widgets_values_named", None)
+        _h3_link(g, nodes[27], ext, "continue_existing_video")
+        _h3_link(g, prompt, ext, "prompt_text")
+        final["widgets_values"][1] = "MiniMax_H3_continue"
+    else:
+        # Leave the native clip editor and all three motion-reference links intact.
+        # The published example predates Extender 3.1.2's lazy FL2VA socket. Without
+        # it, audio_vae lands on the wrong port before the editor sorts dynamic refs.
+        ports = ext["inputs"]
+        ports.insert(3, {"name": "fl2va_model", "type": "MODEL", "shape": 7, "link": None})
+        end = next(i for i, port in enumerate(ports) if port.get("widget"))
+        ports[end:end] = [{"name": "sigmas", "type": "SIGMAS", "shape": 7, "link": None},
+                          {"name": "continue_existing_video", "type": "VIDEO", "shape": 7, "link": None}]
+        _h3_reindex_inputs(g, ext)
+        values[10:] = [json.dumps({"version": 1, "clips": [{"prompt": "", "duration": 5}]}),
+                       "manual", mp, json.dumps({"version": 2, "refs": []})]
+        pack = _h3_adapter(g, 9102, "KitH3MotionPrompt", [-1280, 5880], [360, 70],
+                           [("text", "STRING")], ["H3_PROMPT_PACK"], [])
+        _h3_link(g, prompt, pack, "text")
+        _h3_link(g, pack, ext, "prompt_pack")
+    # Final Decode's h3_video is a temporary preview. Passing through the returned
+    # VIDEO exposes the completed export without invoking a second save or encode.
+    final["widgets_values"] = final["widgets_values"][:7]  # discard the obsolete live-preview widget
+    final["outputs"] = [{"name": "video", "type": "VIDEO", "links": []},
+                        {"name": "editor_batch", "type": "VIDEO_EDITOR_BATCH", "links": []}]
+    output = _h3_adapter(g, 9103, "KitH3VideoOutput", [1380, 4350], [260, 70],
+                         [("video", "VIDEO")], [], [])
+    _h3_link(g, final, output, "video")
+
+
+def _apply_h3(g, wf):
+    wid = wf["id"]
+    enhancer = wf.get("h3_enhancer") or {}
+    g.setdefault("extra", {})["kit_h3"] = {"id": wid, "enhancer": enhancer}
+    if wid not in H3_VIDEO_WORKFLOWS:
+        return  # Image templates already have native prompt enhancement.
+    nodes = {n["id"]: n for n in g["nodes"]}
+    images = []
+    for n in nodes.values():
+        if n["type"] in ("LoadImage", "LoadVideo"):
+            n["widgets_values"][0] = ""
+        if n["type"] == "LoadImage":
+            images.append(n)
+    images.sort(key=lambda n: n["id"])
+    sockets = [("image_1", "IMAGE"), ("image_2", "IMAGE")]
+    if images:
+        selector = nodes[115]
+        selector["type"] = "KitH3Resolution"
+        selector["properties"] = {"Node name for S&R": selector["type"]}
+        selector["inputs"] = [{"name": name, "type": typ, "link": None} for name, typ in sockets]
+        # ControlNet can run with a video alone. Keep a fixed default when the image is optional.
+        default = selector["widgets_values"][0] if wid == "h3-controlnet" else "original"
+        selector["widgets_values"] = [default, selector["widgets_values"][1]]
+        for i, image in enumerate(images, 1):
+            _h3_link(g, image, selector, f"image_{i}")
+
+    if wid in ("h3-r2v", "h3-controlnet"):
+        pos = nodes[138]["pos"]
+    elif wid in ("h3-continue", "h3-extender-latent"):
+        pos = [-1280, 5060 if wid == "h3-continue" else 5520]
+    else:
+        pos = [nodes[115]["pos"][0] - 15, nodes[115]["pos"][1] - 370]
+    prompt = _h3_adapter(g, 9101, "KitH3Prompt", pos, [340, 300], sockets, ["STRING"],
+                         ["", False, enhancer.get("filename", "")])
+    for i, image in enumerate(images, 1):
+        _h3_link(g, image, prompt, f"image_{i}")
+    if wid in ("h3-r2v", "h3-controlnet"):
+        # Replace only the source of the existing prompt link, keeping its native destination.
+        old = nodes[138]
+        g["nodes"].remove(old)
+        prompt["outputs"][0]["links"] = old["outputs"][0]["links"]
+        for link in g["links"]:
+            if link[1] == old["id"]:
+                link[1] = prompt["id"]
+    elif wid in ("h3-continue", "h3-extender-latent"):
+        _h3_extender(g, nodes, prompt, wid == "h3-continue")
+    else:
+        _h3_subgraph_prompt(g, nodes[140 if wid == "h3-t2v" else 105], prompt)
+
+    # The pinned templates store a second, ordered map of widget values. Sync it
+    # after all overrides so neither sample media nor stale GPU defaults can resurface.
+    for graph in [g, *(g.get("definitions") or {}).get("subgraphs", [])]:
+        for n in graph["nodes"]:
+            named = n.get("widgets_values_named")
+            if named:
+                n["widgets_values_named"] = dict(zip(named, n["widgets_values"]))
+
+
 def prepare_workflow(wf, data, default_view):
     """Apply workflow overrides and runtime settings, then expose the same graph in App mode."""
     g = png_workflow(data) if wf["format"] == "png" else json.loads(data)
@@ -1661,8 +1845,14 @@ def prepare_workflow(wf, data, default_view):
     _bypass_uninstalled_loras(g, wf, aliases)
     _link_turbo_shift_switch(g)
     _promote_trim_audio_start(g)
+    h3_video = _uses_h3_video_adapter(wf)
+    if h3_video:
+        wf = {**wf, "app_inputs": [[_h3_app_id(nid), *rest] for nid, *rest in wf["app_inputs"]],
+              "app_outputs": [_h3_app_id(nid) for nid in wf.get("app_outputs") or []]}
     wf = _attach_controlnet_ref_image(g, wf)
     wf = _attach_continuation_color_transfer(g, wf)
+    if h3_video or (wf.get("h3_enhancer") and wf["id"] not in H3_VIDEO_WORKFLOWS):
+        _apply_h3(g, wf)
     decorate_app_nodes(g, wf)
     extra = g.setdefault("extra", {})
     if wf.get("app_outputs") or wf.get("app_inputs"):
@@ -1700,13 +1890,50 @@ def _ensure_input_assets(g):
                     pass
 
 
+def _check_legacy_h3_plugins(wf, g, registry):
+    """Check only dependencies of an explicitly requested legacy graph in a mixed preset."""
+    if registry is None:
+        try:
+            registry = json.loads(fetch(f"http://127.0.0.1:{PORT}/object_info", timeout=10))
+        except (OSError, ValueError):
+            # Older instances may not expose a complete catalog. Keep the boot
+            # installation as evidence instead of rejecting a working plugin.
+            registry = {}
+    error = f"当前实例缺少“{wf['title']}”需要的功能，请重新启动后再试。"
+    if not registry or not isinstance(registry, dict):
+        if any(not os.path.isdir(f"{COMFY}/custom_nodes/{name}") for name in wf["custom_nodes"]):
+            raise RuntimeError(error)
+        return {}
+    # A plugin might only have imported some of its classes. Check the actual
+    # types, regardless of the installation folder, and visit only active subgraphs.
+    subs = {s["id"]: s for s in (g.get("definitions") or {}).get("subgraphs", [])}
+    seen = set()
+    pending = [g]
+    while pending:
+        for node in pending.pop().get("nodes", []):
+            kind = node.get("type")
+            if node.get("mode") in (2, 4) or kind in ("Note", "MarkdownNote", "Reroute", "PrimitiveNode"):
+                continue  # Bypassed, muted and editor-only nodes never reach the backend.
+            if kind in subs:
+                if kind not in seen:
+                    seen.add(kind)
+                    pending.append(subs[kind])
+            elif kind not in registry:
+                raise RuntimeError(error)
+    return registry
+
+
 def install_workflows(update_default=True):
     d = f"{COMFY}/user/default/workflows"
     os.makedirs(d, exist_ok=True)
     default_file = None
+    registry = None
     for wf in PLAN["workflows"]:
         data = wf["inline"].encode() if wf.get("inline") else fetch(wf["url"])
         g = prepare_workflow(wf, data, PLAN.get("default_view", "app"))
+        if (PLAN.get("fetch_only") and PLAN.get("h3_video_adapter")
+                and wf.get("custom_nodes") and not _uses_h3_video_adapter(wf)):
+            registry = _check_legacy_h3_plugins(wf, g, registry)
         _ensure_input_assets(g)
         for u in wf.get("loras") or []:
             dst = f"{COMFY}/models/loras/{u.rsplit('/', 1)[1]}"
@@ -1970,11 +2197,50 @@ app.registerExtension({
 '''
 
 
+def _h3_videos():
+    return {w["id"] for w in PLAN.get("workflows", []) if _uses_h3_video_adapter(w)}
+
+
+def _check_running_h3_nodes(videos):
+    """Installed Python files do not add nodes to an already running ComfyUI process."""
+    names = {"KitH3Prompt"}
+    if videos & {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet"}:
+        names.add("KitH3Resolution")
+    if videos & {"h3-continue", "h3-extender-latent"}:
+        names.update(("MiniMaxH3Extender", "MiniMaxH3MotionContextDiskFinalDecode", "KitH3VideoOutput"))
+    if "h3-continue" in videos:
+        names.add("KitH3Continue")
+    if "h3-extender-latent" in videos:
+        names.add("KitH3MotionPrompt")
+    for name in sorted(names):
+        info = json.loads(fetch(f"http://127.0.0.1:{PORT}/object_info/{name}", timeout=10))
+        if name not in info:
+            raise RuntimeError("当前实例尚未加载新版视频功能，请重新启动后再试。")
+
+
+def _install_h3_nodes(base):
+    # The gate ships both modules beside this file in the startup tarball. Keep
+    # setup.py importable on its own for live fetch scripts and non-H3 profiles.
+    package = f"{base}/kit_h3"
+    os.makedirs(package, exist_ok=True)
+    for filename in ("h3_nodes.py", "h3_prompt.py"):
+        shutil.copyfile(os.path.join(os.path.dirname(__file__), filename), f"{package}/{filename}")
+    with open(f"{package}/__init__.py", "w", encoding="utf-8") as f:
+        f.write("from .h3_nodes import NODE_CLASS_MAPPINGS, register_video_probe\n"
+                "from .h3_prompt import KitH3Prompt\n"
+                "NODE_CLASS_MAPPINGS = {**NODE_CLASS_MAPPINGS, 'KitH3Prompt': KitH3Prompt}\n"
+                "register_video_probe()\n")
+
+
 def install_custom_nodes():
     base = f"{COMFY}/custom_nodes"
     os.makedirs(f"{base}/kit_heartbeat/web", exist_ok=True)
     open(f"{base}/kit_heartbeat/__init__.py", "w").write(HEARTBEAT_NODE)
     open(f"{base}/kit_heartbeat/web/kit.js", "w").write(KIT_JS)
+    # A mixed preset may boot with just its legacy graph. Python nodes must be
+    # registered before ComfyUI starts, even when their weights and graphs wait.
+    if not PLAN.get("fetch_only") and (PLAN.get("h3_video_adapter") or _h3_videos()):
+        _install_h3_nodes(base)
     for n in PLAN.get("custom_nodes", []):
         dst = f"{base}/{n['id']}"
         if os.path.isdir(dst):
@@ -2380,13 +2646,18 @@ def fetch_only():
     os.environ["KIT_DL_CONNS"] = str(PLAN.get("download_connections", 8))
     if PLAN.get("xet_high_performance", True):
         os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"  # only bites on the huggingface_hub fallback path
-    ids = [w["id"] for w in PLAN["workflows"]]
+    ids = PLAN.get("fetch_ids") or [w["id"] for w in PLAN["workflows"]]
     try:
+        videos = _h3_videos()
+        if videos:
+            _check_running_h3_nodes(videos)
         store = setup_model_store(PLAN)
         if store and not os.path.islink(f"{COMFY}/models"):
             point_models_to(store)
-        install_custom_nodes()
-        install_workflows(update_default=False)
+        if PLAN["workflows"]:
+            if not videos and not PLAN.get("h3_video_adapter"):
+                install_custom_nodes()
+            install_workflows(update_default=False)
         dl = Downloads(PLAN["models"], PLAN.get("download_concurrency", 8))
         dl.start()
         dl.wait([m["id"] for m in PLAN["models"]])
@@ -2475,6 +2746,26 @@ def _verify_downloaded_models(models):
         raise RuntimeError("missing or empty model file(s) after download: " + ", ".join(missing))
 
 
+def _switch_model_dests():
+    # Keep an already downloaded matching image/video enhancer without scheduling a download.
+    keep = {m["dest"] for m in PLAN.get("models") or []}
+    if PLAN.get("h3_enhancer"):
+        keep.add(PLAN["h3_enhancer"]["dest"])
+    return keep
+
+
+def _h3_enhancer_status():
+    if not PLAN.get("h3_enhancer"):
+        return {}
+    path = f"{COMFY}/models/{PLAN['h3_enhancer']['dest']}"
+    try:
+        ready = os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        # Optional enhancement must not prevent a normal wake.
+        ready = False
+    return {"h3_enhancer_ready": ready}
+
+
 def main():
     os.makedirs(LOG, exist_ok=True)
     if PLAN.get("fetch_only"):
@@ -2509,7 +2800,7 @@ def main():
             stop_watchdog()
             print(f"In-place profile switch -> {PLAN.get('profile')}: stopping current ComfyUI …", flush=True)
             _stop_comfyui_for_switch()
-            _prune_unused_models({m["dest"] for m in PLAN.get("models") or []})
+            _prune_unused_models(_switch_model_dests())
             wf_dir = f"{COMFY}/user/default/workflows"
             if os.path.isdir(wf_dir):
                 for wf_f in os.listdir(wf_dir):
@@ -2619,7 +2910,7 @@ def main():
     if not spawn_watchdog(restart=is_switch):
         if not any(t.name == "kit_watchdog" for t in threading.enumerate()):
             threading.Thread(target=watchdog, name="kit_watchdog", daemon=True).start()
-    print("KIT_READY " + json.dumps({"total_s": round(time.time() - T0), "stages": TIMES,
+    print("KIT_READY " + json.dumps({"total_s": round(time.time() - T0), "stages": TIMES, **_h3_enhancer_status(),
                                      "background_downloads": len(PLAN["models"]) - dl.files_done,
                                      "keepalive": "gate-heartbeat"}), flush=True)
     # Return instead of looping forever: a cell that never finishes blocks the Jupyter kernel, and

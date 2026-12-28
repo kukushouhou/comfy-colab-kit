@@ -8,6 +8,7 @@
 
   let activeWorkflowId = "";
   let activeHy15Id = "";
+  let activeH3 = null;
   let defaultOpened = false;
   let workflowReady = false;
   let apiBound = false;
@@ -52,7 +53,8 @@
       stageKind = "model_load";
     } else if (/^preview|^imagecompare/.test(typeLow)) {
       stageKind = "preview";
-    } else if (/textgenerate|jsonextract/.test(typeLow) || (!/encode|loader/.test(typeLow) && /prompt.*enhanc|\bpe_/.test(sig))) {
+    } else if (typeLow === "kith3prompt" ? findWidget(node, "enhance")?.value :
+      /textgenerate|jsonextract/.test(typeLow) || (!/encode|loader/.test(typeLow) && /prompt.*enhanc|\bpe_/.test(sig))) {
       stageKind = "prompt_llm";
     } else if (/sdpose|rtdetr|controlnet|dwpreprocessor|depthanything|canny/.test(sig)) {
       stageKind = "control_extract";
@@ -60,7 +62,7 @@
       stageKind = "text_encode";
     } else if (/ksamplerselect|samplerer_sde|samplerdpmpp|samplereuler|samplerlms|samplerlcm|scheduler|guider|randomnoise|manualsigmas/.test(typeLow)) {
       stageKind = "sampler_prep";
-    } else if (/ksampler|samplercustom|minimaxh3extender|\bsampler\b/.test(typeLow)) {
+    } else if (/ksampler|samplercustom|minimaxh3extender|kith3continue|\bsampler\b/.test(typeLow)) {
       stageKind = "sampler";
     } else if (/vaedecode|createvideo|motioncontextdiskfinaldecode/.test(typeLow)) {
       stageKind = "vae_decode";
@@ -68,7 +70,7 @@
       stageKind = "vae_encode";
     } else if (/resize|imagescale/.test(typeLow)) {
       stageKind = "resize";
-    } else if (/^(saveimage|saveimageadvanced|savevideo|saveanimatedwebp|saveanimatedpng|vhs_videocombine)$/.test(typeLow)) {
+    } else if (/^(saveimage|saveimageadvanced|savevideo|saveanimatedwebp|saveanimatedpng|vhs_videocombine|kith3videooutput)$/.test(typeLow)) {
       stageKind = "save";
     }
     return { nodeId: String(rawNodeId), nodeType: ntype, nodeTitle: ntitle, stageKind };
@@ -751,6 +753,56 @@
     }
   }
 
+  function trackH3Graph(a, wf) {
+    activeH3 = wf?.extra?.kit_h3 || null;
+    if (!activeH3) return;
+    // Native Run skips Easy's temporary muting. Strip only the designated,
+    // empty optional source and its links, leaving the editable graph intact.
+    if (!a.__kitH3Compile && typeof a.graphToPrompt === "function") {
+      const compile = a.graphToPrompt.bind(a);
+      a.graphToPrompt = async (...args) => {
+        const optional = { "h3-r2v": 139, "h3-controlnet": 718 }[activeH3?.id];
+        const result = await compile(...args);
+        const source = optional && result?.output?.[optional];
+        if (source?.class_type === "LoadImage" && !String(source.inputs?.image || "").trim()) {
+          pruneBypassedSourceNodes(result.output, [optional]);
+        }
+        return result;
+      };
+      a.__kitH3Compile = true;
+    }
+    if (activeH3.id !== "h3-r2v") return;
+    const selector = findNode(a.graph, 115);
+    const ratio = selector && findWidget(selector, "aspect_ratio");
+    if (!ratio) return;
+    if (!ratio.__kitRatio) {
+      // Native Run owns this hook. Compiling or failing to enqueue must keep
+      // the selection available for retry, just as it does in the Easy form.
+      const afterQueued = ratio.afterQueued;
+      ratio.afterQueued = function (...args) {
+        const result = afterQueued?.apply(this, args);
+        if (/^original_[12]$/.test(ratio.value)) applyDirectWidgetMutation(a, selector, ratio, "original");
+        return result;
+      };
+      ratio.__kitRatio = true;
+    }
+    for (const id of [137, 139]) {
+      const source = findNode(a.graph, id);
+      const image = source && findWidget(source, "image");
+      if (!image || image.__kitRatio) continue;
+      let previous = image.value;
+      const update = image.callback;
+      image.callback = function (value, ...args) {
+        if (previous !== value && /^original_[12]$/.test(ratio.value)) {
+          applyDirectWidgetMutation(a, selector, ratio, "original");
+        }
+        previous = value;
+        return update?.call(this, value, ...args);
+      };
+      image.__kitRatio = true;
+    }
+  }
+
   const bridge = {
     isReady() {
       const a = comfy();
@@ -770,6 +822,14 @@
     },
     getHy15WorkflowId() {
       return activeHy15Id;
+    },
+    getH3Workflow() {
+      if (!activeH3) return null;
+      if (!["h3-edit", "h3-t2i"].includes(activeH3.id)) {
+        const node = findNode(comfy()?.graph, 9101);
+        if (node?.type !== "KitH3Prompt" || findWidget(node, "enhancer")?.value !== activeH3.enhancer?.filename) return null;
+      }
+      return activeH3;
     },
     // Read a named pass, not every node of the same type (a graph can contain
     // duplicates, bypassed branches and disconnected copies). A wired socket
@@ -842,6 +902,9 @@
       if (options.requireHy15 && wf.extra?.kit_hy15 !== wfId) {
         throw new Error("当前显卡会话尚未安装此模式，请重新启动显卡会话。");
       }
+      if (options.requireH3 && (wf.extra?.kit_h3?.id !== wfId || wf.extra.kit_h3.enhancer?.filename !== options.requireH3)) {
+        throw new Error("当前显卡会话尚未安装此模式，请重新启动显卡会话。");
+      }
       await waitForFrontendNodesReady(a, wf);
       if (options.isCurrentWorkflow && !options.isCurrentWorkflow()) return false;
       wf = sanitizeWorkflowJson(wf);
@@ -849,6 +912,7 @@
       await a.loadGraphData(wf, true, true, fname);
       activeWorkflowId = wfId.replace(/\.json$/i, "");
       activeHy15Id = wf.extra?.kit_hy15 || "";
+      trackH3Graph(a, wf);
       workflowReady = true;
       window.__kitLoadedWf = fname;
       sessionStorage.setItem("kit.loaded_wf", fname);
@@ -1131,6 +1195,14 @@
       enforceOverridesOnCompiledOutput(a.graph, compiled?.output, effectiveOverrides);
       pruneBypassedSourceNodes(compiled?.output, bypassNodeIds);
       stripOrphanedNullClassNodes(compiled?.output);
+      const motion = compiled?.output?.["9102"];
+      if (motion?.class_type === "KitH3MotionPrompt") {
+        // Only Easy owns the first clip's prompt. Keep the native editor's
+        // timeline and any previously compiled prompt untouched.
+        compiled = { ...compiled, output: { ...compiled.output,
+          "9102": { ...motion, inputs: { ...motion.inputs, studio_submit: true } },
+        } };
+      }
       if (compiled?.output && extraEnhancerSeeds.length > 0) {
         for (const es of extraEnhancerSeeds) {
           const ent = compiled.output[es.flatId];
@@ -1223,6 +1295,7 @@
         }
         activeWorkflowId = wfId;
         activeHy15Id = wf?.extra?.kit_hy15 || "";
+        trackH3Graph(a, wf);
       }
     } catch (e) {
       console.warn("[kit] default workflow", e);
@@ -1242,6 +1315,7 @@
         const installedId = args[0]?.extra?.kit_hy15 || "";
         const result = await origLoad(...args);
         activeHy15Id = installedId;
+        trackH3Graph(a, args[0]);
         if (rawName.trim()) {
           const baseId = rawName.trim().replace(/^.*[/\\]/, "").replace(/\.json$/i, "");
           if (baseId && (baseId !== activeWorkflowId || baseId.startsWith("hy15-"))) {

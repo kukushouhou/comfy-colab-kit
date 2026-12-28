@@ -12,7 +12,7 @@ import secrets
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterator
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
@@ -111,6 +111,10 @@ def is_poisoned_prompt_text(text: str, prompt_dict: dict[str, Any] | None = None
     s = (text or "").strip()
     if not s:
         return True
+    if prompt_dict and _h3_prompt_node(prompt_dict):
+        # Startup repair must not replace a resolved H3 caption with a static
+        # guess just because the user mentioned a negative direction.
+        return False
     low = s.lower()
     if any(h in low for h in _NEGATIVE_HINTS):
         return True
@@ -188,10 +192,13 @@ def _resolve_linked_text(
     poisoned_ids: set[str] | None = None,
     visited: set[str] | None = None,
     depth: int = 0,
+    preserve_user_text: bool = False,
 ) -> str:
     if depth > 12:
         return ""
     if isinstance(val, str):
+        if preserve_user_text:
+            return val
         s = val.strip()
         return "" if is_poisoned_prompt_text(s) else s
     if not (isinstance(val, list) and len(val) >= 1):
@@ -236,6 +243,7 @@ def _resolve_linked_text(
                 poisoned_ids=poisoned_ids,
                 visited=seen,
                 depth=depth + 1,
+                preserve_user_text=preserve_user_text,
             )
             if res:
                 return res
@@ -260,10 +268,23 @@ def _resolve_linked_int(prompt_dict: dict[str, Any], val: Any, depth: int = 0) -
     return None
 
 
+def _h3_prompt_node(prompt_dict: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    if isinstance(prompt_dict, dict):
+        for nid, node in prompt_dict.items():
+            if isinstance(node, dict) and node.get("class_type") == "KitH3Prompt" and isinstance(node.get("inputs"), dict):
+                return str(nid), node["inputs"]
+    return None
+
+
 def extract_prompt_text(prompt_dict: dict[str, Any], extra_data: dict[str, Any] | None = None) -> str:
     """Extract the user's positive prompt from a ComfyUI prompt graph (ignoring LLM system/negative nodes)."""
     if not isinstance(prompt_dict, dict) or not prompt_dict:
         return ""
+    h3 = _h3_prompt_node(prompt_dict)
+    if h3:
+        # The video adapter owns the original, including dialogue and negative
+        # directions. Other text fields and switches can belong to the sampler.
+        return _resolve_linked_text(prompt_dict, h3[1].get("text"), preserve_user_text=True)
     poisoned_ids = _collect_poisoned_node_ids(prompt_dict)
 
     # 1. Follow sampler & conditioning 'positive' links across multi-hop & enhancer graphs
@@ -392,6 +413,27 @@ ENHANCER_EMPTY_WARNING = (
 )
 
 
+def _h3_enhancement(prompt_dict: dict[str, Any], outputs: dict[str, Any]) -> tuple[str, bool] | None:
+    """Return (caption, explicit empty result) for H3, or None for other graphs."""
+    h3 = _h3_prompt_node(prompt_dict)
+    if not h3:
+        return None
+    nid, inputs = h3
+    output = outputs.get(nid)
+    # A linked switch may invert or combine values. Only the running node
+    # knows its result, and only the enabled branch emits this history slot.
+    switch = inputs.get("enhance")
+    if not isinstance(switch, list) and _resolve_linked_bool(prompt_dict, switch) is not True:
+        return "", False
+    if not isinstance(output, dict) or "kit_h3_enhanced" not in output:
+        return "", False
+    values = output["kit_h3_enhanced"]
+    if not isinstance(values, list):
+        values = [values]
+    caption = next((v.strip() for v in values if isinstance(v, str) and v.strip()), "")
+    return caption, not caption
+
+
 def extract_enhanced_prompt(
     prompt_dict: dict[str, Any],
     history_item: dict[str, Any],
@@ -403,6 +445,9 @@ def extract_enhanced_prompt(
     outputs = history_item.get("outputs")
     if not isinstance(outputs, dict) or not outputs:
         return ""
+    h3 = _h3_enhancement(prompt_dict, outputs)
+    if h3 is not None:
+        return h3[0]
     # If the workflow contains enhancer switch nodes and ALL of them resolved to False, enhancer was disabled
     if isinstance(prompt_dict, dict) and prompt_dict:
         enh_switches: list[bool] = []
@@ -463,12 +508,15 @@ def detect_enhancer_empty_output(
     """Return True when Prompt Enhancer was active (`switch=True`) for a non-empty user prompt,
     yet `JsonExtractString` / `PreviewAny` silently output an empty string `""` (LLM refusal or `<think>` truncation).
     """
-    if not (raw_prompt or "").strip():
-        return False
     if not isinstance(prompt_dict, dict) or not prompt_dict or not isinstance(history_item, dict):
         return False
     outputs = history_item.get("outputs")
     if not isinstance(outputs, dict) or not outputs:
+        return False
+    h3 = _h3_enhancement(prompt_dict, outputs)
+    if h3 is not None:
+        return h3[1]
+    if not (raw_prompt or "").strip():
         return False
 
     has_active_enhancer_switch = False
@@ -510,6 +558,68 @@ def detect_enhancer_empty_output(
                 if _clean_enhanced_candidate(v).strip():
                     return False
     return saw_enhancer_output_slot
+
+
+def _archive_prompts(prompt_dict: dict[str, Any], item: dict[str, Any], raw_prompt: str) -> tuple[str, str, str]:
+    """Use the same resolved prompt, caption and warning for live jobs and imported history."""
+    h3 = _h3_prompt_node(prompt_dict)
+    outputs = item.get("outputs")
+    if h3 and isinstance(outputs, dict):
+        # A static graph can't tell which switch branch ran or join arbitrary
+        # strings. Older histories without this slot retain the graph fallback.
+        output = outputs.get(h3[0])
+        original = output.get("kit_h3_original") if isinstance(output, dict) else None
+        if isinstance(original, list) and original and isinstance(original[0], str):
+            raw_prompt = original[0]
+    caption = extract_enhanced_prompt(prompt_dict, item, raw_prompt)
+    if caption or not detect_enhancer_empty_output(prompt_dict, item, raw_prompt):
+        return raw_prompt, caption, ""
+    if h3:
+        return raw_prompt, "", "提示词润色未返回有效内容，本次视频已使用你填写的原文。"
+    return raw_prompt, "", ENHANCER_EMPTY_WARNING
+
+
+def _is_h3_video_graph(prompt: dict[str, Any]) -> bool:
+    return any(
+        isinstance(node, dict) and node.get("class_type") in (
+            "KitH3Prompt", "KitH3Continue", "KitH3MotionPrompt", "KitH3VideoOutput",
+            "MiniMaxH3ReferenceToVideo", "MiniMaxH3ImageToVideo", "MiniMaxH3Extender",
+            "MiniMaxH3FunControlNetApply", "MiniMaxH3MotionContextDiskFinalDecode",
+        )
+        for node in prompt.values()
+    )
+
+
+def _history_media(prompt: dict[str, Any], history: dict[str, Any]) -> list[tuple[str, str, str, str, str]]:
+    """Collect ComfyUI media references, excluding H3 source and preview files."""
+    outputs = history.get("outputs")
+    if not isinstance(outputs, dict):
+        return []
+    h3_video = _is_h3_video_graph(prompt)
+    collected = []
+    seen = set()
+    for nid, node_out in outputs.items():
+        if not isinstance(node_out, dict):
+            continue
+        # Ignore plugin-specific preview fields such as h3_video. KitH3VideoOutput
+        # publishes a standard videos entry only inside ComfyUI's output root.
+        for key in ("images", "videos", "gifs", "audio"):
+            entries = node_out.get(key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                fn = str(entry.get("filename") or "").strip()
+                sub = str(entry.get("subfolder") or "").strip()
+                ftype = str(entry.get("type") or "output").strip()
+                if h3_video and ftype in ("input", "temp"):
+                    continue  # LoadVideo and intermediate previews aren't generated clips.
+                if not fn or (fn, sub, ftype) in seen:
+                    continue
+                seen.add((fn, sub, ftype))
+                collected.append((str(nid), key, fn, sub, ftype))
+    return collected
 
 
 def _strip_orphaned_null_class_nodes(prompt_dict: dict[str, Any]) -> int:
@@ -582,44 +692,46 @@ def extract_seed(prompt_dict: dict[str, Any]) -> int | None:
     return None
 
 
-def iter_input_string_values(prompt_dict: dict[str, Any]) -> list[tuple[str, str, str]]:
-    """Yield (node_id, field_name, string_val) for every string scalar inside node inputs."""
-    out: list[tuple[str, str, str]] = []
+def _media_slots(prompt_dict: dict[str, Any]) -> Iterator[tuple[str, str, Any, Any]]:
+    """Keep custom slot names eligible for both archive lookup and substitution."""
+    h3_video = _is_h3_video_graph(prompt_dict)
+    h3_prompt = _h3_prompt_node(prompt_dict) if h3_video else None
+    text = h3_prompt[1].get("text") if h3_prompt else None
+    text_source = str(text[0]) if isinstance(text, list) and text else None
 
-    def walk(node_id: str, field_name: str, obj: Any) -> None:
-        if isinstance(obj, str):
-            s = obj.strip()
-            if s:
-                out.append((node_id, field_name, s))
-        elif isinstance(obj, dict):
-            for k, v in obj.items():
-                walk(node_id, str(k), v)
-        elif isinstance(obj, list):
-            for item in obj:
-                walk(node_id, field_name, item)
+    def walk(nid: str, field: str, obj: Any) -> Iterator[tuple[str, str, Any, Any]]:
+        for key, value in (obj.items() if isinstance(obj, dict) else enumerate(obj)):
+            name = str(key) if isinstance(obj, dict) else field
+            if h3_video and name.lower().rsplit("_", 1)[-1] in ("text", "prompt", "caption"):
+                continue  # H3 dialogue may literally name one of the uploaded files.
+            if isinstance(value, str) and value.strip():
+                yield nid, name, obj, key
+            elif isinstance(value, (list, dict)):
+                if h3_video and isinstance(value, list) and len(value) == 2 and isinstance(value[1], int):
+                    continue  # A ComfyUI [node_id, output_index] link isn't a file.
+                yield from walk(nid, name, value)
 
     for nid, node in prompt_dict.items():
         if isinstance(node, dict) and isinstance(node.get("inputs"), dict):
-            walk(str(nid), "", node["inputs"])
-    return out
+            if h3_video and (str(nid) == text_source or node.get("class_type") == "KitH3Prompt"
+                             or str(node.get("class_type")).lower() in _PROMPT_TEXT_NODES):
+                continue
+            yield from walk(str(nid), "", node["inputs"])
+
+
+def iter_input_string_values(prompt_dict: dict[str, Any]) -> Iterator[tuple[str, str, str]]:
+    for nid, field, owner, key in _media_slots(prompt_dict):
+        yield nid, field, owner[key].strip()
 
 
 def _replace_filename_in_prompt(prompt_dict: dict[str, Any], old_name: str, new_name: str) -> None:
     if old_name == new_name:
         return
 
-    def walk(obj: Any) -> Any:
-        if isinstance(obj, dict):
-            return {k: walk(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [walk(x) for x in obj]
-        if isinstance(obj, str) and obj.strip() == old_name:
-            return new_name
-        return obj
-
-    for nid, node in list(prompt_dict.items()):
-        if isinstance(node, dict) and isinstance(node.get("inputs"), dict):
-            node["inputs"] = walk(node["inputs"])
+    # The job stores one association per asset. Update every matching slot.
+    for _, _, owner, key in _media_slots(prompt_dict):
+        if owner[key].strip() == old_name:
+            owner[key] = new_name
 
 
 async def startup_restore(settings: Settings, store: ArchiveStore, db_path: Path) -> GateDB:
@@ -631,6 +743,20 @@ async def startup_restore(settings: Settings, store: ArchiveStore, db_path: Path
     if repaired:
         log.info("auto-repaired %d historical job prompt_text entries", repaired)
     return db
+
+
+class _UploadedInputs(dict[str, tuple[str, str]]):
+    """Names present on this VM, with their content and ComfyUI's actual name."""
+
+    def add(self, name: str, sha256: str = "", actual: str = "") -> None:
+        actual = actual or name
+        self[name] = self[actual] = (sha256, actual)
+
+    def resolve(self, name: str, sha256: str) -> str:
+        entry = self.get(name)
+        if entry and entry[0] == sha256 and self.get(entry[1]) == entry:
+            return entry[1]
+        return ""
 
 
 class JobManager:
@@ -656,7 +782,7 @@ class JobManager:
         self.thumbs_dir = thumbs_dir or Path(settings.thumbs_dir or (Path(settings.state_dir).parent / "thumbs"))
         self.poll_interval_s = poll_interval_s
 
-        self._vm_uploaded_files: set[str] = set()
+        self._vm_uploaded_files = _UploadedInputs()
         self._filename_aliases: dict[str, str] = {}
         self._staging_tasks: dict[str, asyncio.Task] = {}
         self._vm_epoch: int = 0
@@ -920,6 +1046,15 @@ class JobManager:
         project_id: str = DEFAULT_PROJECT_ID,
         dek: bytes | None = None,
     ) -> dict[str, Any]:
+        """Offline uploads have no VM receipt, so their requested name is final."""
+        pending = await self._prepare_input(filename, data, mime, project_id, dek)
+        name = f"{subfolder}/{pending['filename']}" if subfolder else pending["filename"]
+        return self._register_input(pending, name)
+
+    async def _prepare_input(
+        self, filename: str, data: bytes, mime: str, project_id: str, dek: bytes | None
+    ) -> dict[str, Any]:
+        """Archive the bytes first, without assigning an unconfirmed VM name."""
         pid = (project_id or "").strip() or DEFAULT_PROJECT_ID
         proj = self.db.get_project(pid, include_secrets=False)
         is_vault = bool(proj and proj.get("mode") == "vault")
@@ -944,18 +1079,6 @@ class JobManager:
                 resolved_mime,
                 encrypt_fn=lambda b: encrypt_bytes(eff_dek, b),
             )
-            asset = self.db.upsert_input_asset(
-                sha256=sha256,
-                filename=clean_name,
-                mime=resolved_mime,
-                size_bytes=len(data),
-                storage_backend=blob.storage_backend,
-                storage_key=blob.storage_key,
-                remote_id=blob.remote_id,
-                thumb_relpath=thumb_rel,
-                project_id=pid,
-                encrypted=True,
-            )
         else:
             ext = Path(clean_name).suffix.lower() or _ext_from_mime(resolved_mime)
             blob = await self.store.put_input(sha256, ext, data, resolved_mime)
@@ -963,24 +1086,18 @@ class JobManager:
             thumb_rel = await asyncio.to_thread(
                 save_thumbnail, self.thumbs_dir, thumb_bucket, sha256[:16], 0, data, resolved_mime
             )
-            asset = self.db.upsert_input_asset(
-                sha256=sha256,
-                filename=clean_name,
-                mime=resolved_mime,
-                size_bytes=len(data),
-                storage_backend=blob.storage_backend,
-                storage_key=blob.storage_key,
-                remote_id=blob.remote_id,
-                thumb_relpath=thumb_rel,
-                project_id=pid,
-                encrypted=False,
-            )
-        key = f"{subfolder}/{clean_name}" if subfolder else clean_name
-        self._filename_aliases[f"{pid}:{clean_name}"] = asset["id"]
-        self._filename_aliases[f"{pid}:{key}"] = asset["id"]
+        return dict(
+            sha256=sha256, filename=clean_name, mime=resolved_mime, size_bytes=len(data),
+            storage_backend=blob.storage_backend, storage_key=blob.storage_key, remote_id=blob.remote_id,
+            thumb_relpath=thumb_rel, project_id=pid, encrypted=is_vault,
+        )
+
+    def _register_input(self, pending: dict[str, Any], name: str) -> dict[str, Any]:
+        asset = self.db.upsert_input_asset(**{**pending, "filename": name})
+        pid = asset["project_id"]
+        self._filename_aliases[f"{pid}:{name}"] = asset["id"]
         if pid == DEFAULT_PROJECT_ID:
-            self._filename_aliases[clean_name] = asset["id"]
-            self._filename_aliases[key] = asset["id"]
+            self._filename_aliases[name] = asset["id"]
         self.mark_db_dirty()
         return asset
 
@@ -1047,7 +1164,7 @@ class JobManager:
         )
         return web.json_response({
             **asset,
-            "name": asset["filename"],
+            "name": parsed["filename"],
             "subfolder": parsed["subfolder"],
             "type": parsed["type"],
         }, status=201)
@@ -1062,14 +1179,7 @@ class JobManager:
         self.session.touch()
         pid = (project_id or "").strip() or DEFAULT_PROJECT_ID
         parsed = await self._parse_upload_multipart(request)
-        asset = await self.store_input_bytes(
-            parsed["filename"],
-            parsed["data"],
-            mime=parsed["mime"],
-            subfolder=parsed["subfolder"],
-            project_id=pid,
-            dek=dek,
-        )
+        pending = await self._prepare_input(parsed["filename"], parsed["data"], parsed["mime"], pid, dek)
         form = aiohttp.FormData(quote_fields=False)
         form.add_field(
             parsed["field_name"] if parsed["field_name"] in ("image", "file") else "image",
@@ -1084,56 +1194,36 @@ class JobManager:
         if parsed["overwrite"]:
             form.add_field("overwrite", parsed["overwrite"])
 
-        client = await self.proxy.client()
-        url = f"{self.proxy.backend}{request.path}"
-        async with client.post(
-            url,
-            data=form,
-            headers=self._backend_headers(),
-            timeout=aiohttp.ClientTimeout(total=180),
-        ) as resp:
-            raw = await resp.read()
-            if resp.status >= 400:
-                return web.Response(
-                    status=resp.status,
-                    body=raw,
-                    content_type=resp.headers.get("Content-Type", "application/json"),
-                )
-            try:
-                out = json.loads(raw)
-            except ValueError:
-                out = {"name": parsed["filename"], "subfolder": parsed["subfolder"], "type": parsed["type"]}
-            if isinstance(out, dict):
-                b_name = str(out.get("name") or parsed["filename"])
-                b_sub = str(out.get("subfolder") or parsed["subfolder"] or "").strip("/")
-                vm_key = f"{b_sub}/{b_name}" if b_sub else b_name
-                self._vm_uploaded_files.add(b_name)
-                self._vm_uploaded_files.add(vm_key)
-                self._filename_aliases[f"{pid}:{b_name}"] = asset["id"]
-                self._filename_aliases[f"{pid}:{vm_key}"] = asset["id"]
-                if pid == DEFAULT_PROJECT_ID:
-                    self._filename_aliases[b_name] = asset["id"]
-                    self._filename_aliases[vm_key] = asset["id"]
-                if b_name != parsed["filename"]:
-                    aliased = self.db.upsert_input_asset(
-                        sha256=asset["sha256"],
-                        filename=b_name,
-                        mime=asset["mime"],
-                        size_bytes=asset["size_bytes"],
-                        storage_backend=asset["storage_backend"],
-                        storage_key=asset["storage_key"],
-                        remote_id=asset["remote_id"],
-                        thumb_relpath=asset["thumb_relpath"],
-                        project_id=pid,
-                        encrypted=bool(asset.get("encrypted")),
-                    )
-                    self._filename_aliases[f"{pid}:{b_name}"] = aliased["id"]
-                    self._filename_aliases[f"{pid}:{vm_key}"] = aliased["id"]
-                    if pid == DEFAULT_PROJECT_ID:
-                        self._filename_aliases[b_name] = aliased["id"]
-                        self._filename_aliases[vm_key] = aliased["id"]
-                return web.json_response(out, status=resp.status)
-            return web.Response(status=resp.status, body=raw, content_type="application/json")
+        vm_key = ""
+        try:
+            client = await self.proxy.client()
+            async with client.post(
+                f"{self.proxy.backend}{request.path}", data=form, headers=self._backend_headers(),
+                timeout=aiohttp.ClientTimeout(total=180),
+            ) as resp:
+                raw = await resp.read()
+                if resp.status >= 400:
+                    return web.Response(status=resp.status, body=raw,
+                                        content_type=resp.headers.get("Content-Type", "application/json"))
+                try:
+                    out = json.loads(raw)
+                except ValueError:
+                    out = None
+                if isinstance(out, dict) and out.get("name"):
+                    vm_key = self._upload_name(out, parsed["filename"], parsed["subfolder"])
+                return web.Response(status=resp.status, body=raw, content_type="application/json")
+        finally:
+            # Preserve a failed upload for reselection without displacing the
+            # successful file under its original name, including after restart.
+            self._register_input(pending, vm_key or self.staged_input_name_for_asset(pending))
+            if vm_key:
+                self._vm_uploaded_files.add(vm_key, pending["sha256"])
+
+    @staticmethod
+    def _upload_name(receipt: dict[str, Any], filename: str, subfolder: str = "") -> str:
+        folder = str(receipt.get("subfolder", subfolder) or "").strip("/")
+        name = str(receipt.get("name") or filename)
+        return f"{folder}/{name}" if folder else name
 
     # ── Enqueue & Proxy Interception ──────────────────────────────────────────
     async def ensure_asset_thumbnail(
@@ -1206,16 +1296,24 @@ class JobManager:
     @staticmethod
     def staged_input_name_for_asset(asset: dict[str, Any]) -> str:
         clean_base = Path(asset.get("filename") or "reference.png").name or "reference.png"
-        if asset.get("kind") == "input":
-            return clean_base
+        # Archived inputs can share a filename even within a single project.
+        # Both asset kinds use the ref_ format recoverable from the database.
         sha10 = str(asset.get("sha256") or "")[:10]
-        return f"ref_{sha10}_{clean_base}" if sha10 else f"ref_{clean_base}"
+        prefix = f"ref_{sha10}_" if sha10 else "ref_"
+        if sha10 and clean_base.startswith(prefix):
+            return clean_base  # A failed direct upload already has a recovery name.
+        # Keep the extension and whole UTF-8 characters inside Colab's 255-byte
+        # filename limit. The original archive record keeps its full name.
+        suffix = Path(clean_base).suffix
+        limit = 255 - len((prefix + suffix).encode("utf-8"))
+        stem = Path(clean_base).stem.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+        return prefix + stem + suffix
 
     async def _upload_bytes_to_vm_input(self, fname: str, data: bytes, mime: str) -> str:
         client = await self.proxy.client()
         form = aiohttp.FormData(quote_fields=False)
         form.add_field("image", data, filename=fname, content_type=mime or "application/octet-stream")
-        form.add_field("overwrite", "true")
+        form.add_field("overwrite", "false")
         async with client.post(
             f"{self.proxy.backend}/upload/image",
             data=form,
@@ -1229,28 +1327,28 @@ class JobManager:
                 out = await resp.json()
             except ValueError:
                 out = {}
-            uploaded_name = str((out or {}).get("name") or fname)
-            self._vm_uploaded_files.add(fname)
-            self._vm_uploaded_files.add(uploaded_name)
-            return uploaded_name
+            return self._upload_name(out or {}, fname)
 
     async def _stage_asset_bg(
         self, asset: dict[str, Any], staged_name: str, *, dek: bytes | None = None
     ) -> str:
         try:
-            if staged_name in self._vm_uploaded_files:
-                return staged_name
+            cached_name = self._vm_uploaded_files.resolve(staged_name, asset["sha256"])
+            if cached_name:
+                return cached_name
             data = await self.read_asset_bytes(asset, dek=dek)
             if data is None:
                 raise FileNotFoundError(f"asset {asset['id']} missing bytes")
             uploaded = await self._upload_bytes_to_vm_input(staged_name, data, asset.get("mime", ""))
+            self._vm_uploaded_files.add(staged_name, asset["sha256"], uploaded)
             pid = str(asset.get("project_id") or DEFAULT_PROJECT_ID)
             self._filename_aliases[f"{pid}:{uploaded}"] = asset["id"]
             if pid == DEFAULT_PROJECT_ID:
                 self._filename_aliases[uploaded] = asset["id"]
             return uploaded
         finally:
-            self._staging_tasks.pop(staged_name, None)
+            if self._staging_tasks.get(staged_name) is asyncio.current_task():
+                self._staging_tasks.pop(staged_name)
 
     async def stage_archive_asset_as_input(
         self,
@@ -1258,6 +1356,7 @@ class JobManager:
         *,
         target_project_id: str = "",
         dek: bytes | None = None,
+        wait_ready: bool = False,
     ) -> dict[str, Any]:
         """Stage an archived input/output asset onto the ComfyUI VM without client image round-trip."""
         self.session.touch()
@@ -1271,17 +1370,30 @@ class JobManager:
             self._filename_aliases[f"{target_project_id}:{staged_name}"] = asset["id"]
         if src_pid == DEFAULT_PROJECT_ID:
             self._filename_aliases[staged_name] = asset["id"]
-        cached = staged_name in self._vm_uploaded_files
+        ready_name = self._vm_uploaded_files.resolve(staged_name, asset["sha256"])
+        cached = bool(ready_name)
+        if wait_ready and self.session.machine.state != State.READY:
+            raise RuntimeError("VM not ready for input staging")
         if not cached and self.session.machine.state == State.READY:
             existing = self._staging_tasks.get(staged_name)
             if existing is None or existing.done():
-                task = asyncio.create_task(self._stage_asset_bg(asset, staged_name, dek=dek))
-                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-                self._staging_tasks[staged_name] = task
+                existing = asyncio.create_task(self._stage_asset_bg(asset, staged_name, dek=dek))
+                existing.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                self._staging_tasks[staged_name] = existing
+            if wait_ready:
+                # A browser abandoning a probe must not cancel a shared upload.
+                try:
+                    ready_name = await asyncio.shield(existing)
+                except asyncio.CancelledError:
+                    if not existing.cancelled():
+                        raise
+                    raise RuntimeError("VM changed during input staging") from None
+        if ready_name and target_project_id:
+            self._filename_aliases[f"{target_project_id}:{ready_name}"] = asset["id"]
         return {
             "ok": True,
             "asset_id": asset["id"],
-            "name": staged_name,
+            "name": ready_name or staged_name,
             "cached": cached,
             "url": asset["url"],
             "thumb_url": asset.get("thumb_url") or asset["url"],
@@ -1712,6 +1824,10 @@ class JobManager:
                 continue
             ct = str(node.get("class_type") or "").lower()
             inps = node.get("inputs")
+            if ct == "kith3prompt" and isinstance(inps, dict):
+                # Override only this input. A linked boolean can control turbo too.
+                inps["enhance"] = False
+                continue
             if "switch" not in ct or not isinstance(inps, dict):
                 continue
             if not _traces_to_enhancer_llm(patched, inps.get("on_true")):
@@ -1808,14 +1924,24 @@ class JobManager:
                 updated = self.decrypt_job_for_view(updated, eff_dek)
             self._publish_job_event(updated, "queued")
             return updated, ""
-        # Completed job -> clone into a fresh queued job in the same project
+        # A completed job may have used a bare name that now belongs to a
+        # different upload. Clone its original asset link, not the new alias.
+        for inp in job.get("inputs") or []:
+            old_name = self._linked_input_name(prompt_payload, inp)
+            if not old_name:
+                continue
+            current = self._match_input_asset(old_name, project_id=pid)
+            if current and current["sha256"] != inp["sha256"]:
+                name = self.staged_input_name_for_asset(inp)
+                self._filename_aliases[f"{pid}:{name}"] = inp["id"]
+                _replace_filename_in_prompt(prompt_payload, old_name, name)
         new_job = await self.enqueue_prompt(
             prompt_payload,
             profile_id=job["profile_id"],
             project_id=pid,
             submitted_by=job.get("submitted_by", ""),
             workflow_id=job.get("workflow_id", ""),
-            extra_data=job.get("extra_data") or {},
+            extra_data=dec_job.get("extra_data") or {},
             input_asset_ids=[inp["id"] for inp in job.get("inputs") or []],
             disable_enhancer=disable_enhancer,
             allowed_project_ids={pid, *(str(inp.get("project_id") or DEFAULT_PROJECT_ID) for inp in job.get("inputs") or [])},
@@ -2769,6 +2895,13 @@ class JobManager:
         except asyncio.CancelledError:
             raise
 
+    @staticmethod
+    def _linked_input_name(prompt: dict[str, Any], asset: dict[str, Any]) -> str:
+        for nid, field, name in iter_input_string_values(prompt):
+            if nid == asset.get("node_id") and field == asset.get("field_name"):
+                return name
+        return ""
+
     async def _rehydrate_inputs(
         self, job: dict[str, Any], prompt_to_send: dict[str, Any]
     ) -> tuple[bool, bool, str]:
@@ -2777,33 +2910,41 @@ class JobManager:
         """
         client = await self.proxy.client()
         for inp in job.get("inputs") or []:
-            prompt_fname = ""
-            nid = str(inp.get("node_id") or "")
-            fld = str(inp.get("field_name") or "")
-            if nid and fld and isinstance(prompt_to_send.get(nid), dict):
-                raw_v = (prompt_to_send[nid].get("inputs") or {}).get(fld)
-                if isinstance(raw_v, str) and raw_v.strip():
-                    prompt_fname = raw_v.strip()
-            fname = prompt_fname or self.staged_input_name_for_asset(inp)
+            staged = self.staged_input_name_for_asset(inp)
+            original = self._linked_input_name(prompt_to_send, inp)
+            if not original:
+                original = inp["filename"] if inp["kind"] == "input" else staged
+            fname = original
+            if fname in self._vm_uploaded_files and not self._vm_uploaded_files.resolve(fname, inp["sha256"]):
+                # Older jobs have bare filenames. Don't replace another job's
+                # live input when rehydrating different bytes under the same name.
+                fname = staged
 
             inflight = self._staging_tasks.get(fname)
             if inflight is not None and not inflight.done():
                 try:
-                    uploaded_bg = await inflight
-                    if uploaded_bg != fname:
-                        _replace_filename_in_prompt(prompt_to_send, fname, uploaded_bg)
+                    await asyncio.shield(inflight)
+                except asyncio.CancelledError:
+                    if not inflight.cancelled():
+                        raise
+                    return False, True, "VM changed during input staging"
                 except Exception:  # noqa: BLE001
-                    pass
+                    pass  # A failed background upload can still be restored from the archive below.
 
-            if fname in self._vm_uploaded_files:
+            ready_name = self._vm_uploaded_files.resolve(fname, inp["sha256"])
+            if ready_name:
+                _replace_filename_in_prompt(prompt_to_send, original, ready_name)
                 continue
             data = await self.read_asset_bytes(inp)
             if data is None:
                 return False, False, f"input asset '{fname}' missing from archive store"
 
+            folder, _, basename = fname.rpartition("/")
             form = aiohttp.FormData(quote_fields=False)
-            form.add_field("image", data, filename=fname, content_type=inp["mime"])
-            form.add_field("overwrite", "true")
+            form.add_field("image", data, filename=basename, content_type=inp["mime"])
+            if folder:
+                form.add_field("subfolder", folder)
+            form.add_field("overwrite", "false")
             try:
                 async with client.post(
                     f"{self.proxy.backend}/upload/image",
@@ -2820,11 +2961,9 @@ class JobManager:
                         out = await resp.json()
                     except ValueError:
                         out = {}
-                    uploaded_name = str((out or {}).get("name") or fname)
-                    self._vm_uploaded_files.add(fname)
-                    self._vm_uploaded_files.add(uploaded_name)
-                    if uploaded_name != fname:
-                        _replace_filename_in_prompt(prompt_to_send, fname, uploaded_name)
+                    uploaded_name = self._upload_name(out or {}, basename, folder)
+                    self._vm_uploaded_files.add(fname, inp["sha256"], uploaded_name)
+                    _replace_filename_in_prompt(prompt_to_send, original, uploaded_name)
             except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
                 return False, True, f"input rehydrate connection error: {exc}"
         return True, False, ""
@@ -2836,6 +2975,7 @@ class JobManager:
         start_time: float,
         *,
         dek: bytes | None = None,
+        media: list[tuple[str, str, str, str, str]] | None = None,
     ) -> None:
         job_id = job["id"]
         profile_id = job["profile_id"]
@@ -2848,27 +2988,11 @@ class JobManager:
 
         bucket = self._storage_bucket(project_id, profile_id)
         yyyy_mm = datetime.fromtimestamp(start_time, tz=timezone.utc).strftime("%Y-%m")
-        outputs = history_item.get("outputs") or {}
-
-        collected: list[tuple[str, str, str, str, str]] = []
-        seen: set[tuple[str, str, str]] = set()
-        for nid, node_out in outputs.items():
-            if not isinstance(node_out, dict):
-                continue
-            for key in ("images", "videos", "gifs", "audio"):
-                for entry in node_out.get(key) or []:
-                    if not isinstance(entry, dict):
-                        continue
-                    fn = str(entry.get("filename") or "").strip()
-                    sub = str(entry.get("subfolder") or "").strip()
-                    ftype = str(entry.get("type") or "output").strip()
-                    if not fn or (fn, sub, ftype) in seen:
-                        continue
-                    seen.add((fn, sub, ftype))
-                    collected.append((str(nid), key, fn, sub, ftype))
+        if media is None:
+            media = _history_media(job.get("prompt") or {}, history_item)
 
         client = await self.proxy.client()
-        for idx, (nid, field_key, fn, sub, ftype) in enumerate(collected):
+        for idx, (nid, field_key, fn, sub, ftype) in enumerate(media):
             view_url = (
                 f"{self.proxy.backend}/view?filename={quote(fn)}"
                 f"&subfolder={quote(sub)}&type={quote(ftype)}"
@@ -3231,30 +3355,27 @@ class JobManager:
                                     return
 
                                 if st.get("completed") or status_str == "success" or item.get("outputs"):
-                                    raw_pt_cur = str(dec_job.get("prompt_text") or "")
-                                    enh_txt = extract_enhanced_prompt(
-                                        prompt_to_send,
-                                        item,
-                                        raw_prompt=raw_pt_cur,
-                                    )
-                                    enh_empty = detect_enhancer_empty_output(
-                                        prompt_to_send,
-                                        item,
-                                        raw_prompt=raw_pt_cur,
-                                    )
-                                    stored_enh = (
-                                        encrypt_text_field(eff_dek, enh_txt, aad=str(job.get("client_prompt_id") or ""))
-                                        if (is_vault and eff_dek and enh_txt)
-                                        else (enh_txt or "")
-                                    )
+                                    old_text = str(dec_job.get("prompt_text") or "")
+                                    raw_pt, enh_txt, warn_msg = _archive_prompts(prompt_to_send, item, old_text)
                                     arch_kwargs: dict[str, Any] = {
-                                        "enhanced_prompt": stored_enh,
-                                        "warning_message": ENHANCER_EMPTY_WARNING if enh_empty else "",
+                                        "enhanced_prompt": enh_txt,
+                                        "warning_message": warn_msg,
                                     }
+                                    if raw_pt != old_text:
+                                        arch_kwargs["prompt_text"] = raw_pt
+                                    if is_vault and eff_dek:
+                                        for key in ("prompt_text", "enhanced_prompt"):
+                                            if arch_kwargs.get(key):
+                                                arch_kwargs[key] = encrypt_text_field(
+                                                    eff_dek, arch_kwargs[key], aad=job["client_prompt_id"]
+                                                )
                                     updated = self.db.update_job_status(job_id, "archiving", **arch_kwargs)
                                     self._publish_job_event(updated, "archiving")
                                     try:
-                                        await self._archive_outputs(updated or job, item, start_time, dek=eff_dek)
+                                        await self._archive_outputs(
+                                            updated or job, item, start_time, dek=eff_dek,
+                                            media=_history_media(prompt_to_send, item),
+                                        )
                                     except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
                                         updated = self.db.update_job_status(
                                             job_id,
@@ -3465,13 +3586,6 @@ class JobManager:
                     continue
                 if status.get("status_str") not in ("success", None):
                     continue
-                outputs = item.get("outputs")
-                if not isinstance(outputs, dict) or not any(
-                    isinstance(no, dict) and any(no.get(k) for k in ("images", "videos", "gifs", "audio"))
-                    for no in outputs.values()
-                ):
-                    continue
-
                 prompt_tuple = item.get("prompt")
                 prompt_dict: dict[str, Any] = {}
                 extra_data: dict[str, Any] = {}
@@ -3481,16 +3595,13 @@ class JobManager:
                     if len(prompt_tuple) > 3 and isinstance(prompt_tuple[3], dict):
                         extra_data = prompt_tuple[3]
 
+                media = _history_media(prompt_dict, item)
+                if not media:
+                    continue
                 now = self.session.clock()
                 profile_id = self.session.machine.profile or self.settings.default_profile
                 accel = self.session.active_accelerator
-                raw_pt = extract_prompt_text(prompt_dict)
-                enh_pt = extract_enhanced_prompt(prompt_dict, item, raw_prompt=raw_pt)
-                warn_msg = (
-                    ENHANCER_EMPTY_WARNING
-                    if detect_enhancer_empty_output(prompt_dict, item, raw_prompt=raw_pt)
-                    else ""
-                )
+                raw_pt, enh_pt, warn_msg = _archive_prompts(prompt_dict, item, extract_prompt_text(prompt_dict))
                 job = self.db.create_job(
                     client_prompt_id=pid,
                     profile_id=profile_id,
@@ -3514,7 +3625,7 @@ class JobManager:
                     started_at=now,
                 ) or job
                 try:
-                    await self._archive_outputs(job, item, now)
+                    await self._archive_outputs(job, item, now, media=media)
                 except Exception as exc:  # noqa: BLE001
                     log.warning("failed archiving untracked history item %s: %s", pid, exc)
                     self.db.delete_job(job["id"], delete_unshared_outputs=True)
