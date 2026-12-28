@@ -134,6 +134,45 @@ async def test_setup_failure_marks_failed_then_retry_restarts(tmp_path):
     assert "stop" not in colab.calls
 
 
+@pytest.mark.parametrize("action", ["retry", "switch"])
+async def test_setup_handoff_ignores_previous_stream_tail(tmp_path, action):
+    reported = asyncio.Event()
+    release_tail = asyncio.Event()
+    ready = "KIT_READY {}"
+    signal = "KIT_STAGE download fail 3.0" if action == "retry" else ready
+
+    class DelayedSetup(FakeColab):
+        async def exec_stream(self, name, code, timeout_s):
+            async for line in super().exec_stream(name, code, timeout_s):
+                yield line
+                if line == signal and not reported.is_set():
+                    # The UI already offers retry/switch, but the old CLI is still streaming.
+                    reported.set()
+                    await release_tail.wait()
+
+    colab = DelayedSetup(lines=["KIT_STAGE download start", signal, "KIT_FAILED stage=download"], new_delay=0)
+    s = make(tmp_path, colab)
+    await s.wake(None)
+    await asyncio.wait_for(reported.wait(), timeout=2)
+    previous = s._task
+    assert s.machine.state == (State.FAILED if action == "retry" else State.READY)
+    colab.lines = [ready]
+    try:
+        handoff = s.wake(None) if action == "retry" else s.switch("moss-image")
+        result = await asyncio.wait_for(handoff, timeout=2)
+        assert previous.done()
+    finally:
+        release_tail.set()
+    await asyncio.wait_for(s._task, timeout=2)
+
+    assert not result.joined and not result.refused
+    assert s.machine.state == State.READY
+    assert s.machine.profile == ("tiny" if action == "retry" else "moss-image")
+    assert len(colab.new_kwargs) == 1
+    assert colab.calls.count("exec") == 2
+    assert "stop" not in colab.calls
+
+
 async def test_wake_refused_by_budget(tmp_path):
     s = make(tmp_path, FakeColab(), DAILY_CU_BUDGET="1")
     s.ledger.add(2.0)

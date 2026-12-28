@@ -917,6 +917,14 @@ class Session:
                 out.append(g_up)
         return out
 
+    async def _retire_setup_task(self) -> None:
+        # FAILED and READY can be visible before the setup stream closes. Finish
+        # its local reader before handing the same GPU to the next setup.
+        previous = self._task
+        if previous is not None and not previous.done() and previous is not asyncio.current_task():
+            previous.cancel()
+            await asyncio.gather(previous, return_exceptions=True)
+
     async def wake(self, profile_id: str | None, by: str = "", ip: str = "",
                    workflows: list[str] | None = None, accelerator: str | None = None,
                    accelerators: list[str] | None = None,
@@ -948,6 +956,7 @@ class Session:
                     pre_adopted_vm = (self.active_accelerator, self.active_high_mem, "")
                 else:
                     await self._stop_locked("restart after failure")
+            await self._retire_setup_task()
             self._archive_logs()
             self.bus.clear_logs()
             self._reset_runtime_log_state()
@@ -1374,6 +1383,7 @@ class Session:
                 if profile_id == m.profile:
                     return WakeResult(True, m.state.value, profile_id, mode="noop")
                 if not cold and self.active_accelerator:
+                    await self._retire_setup_task()
                     if self._fetch_task and not self._fetch_task.done():
                         self._fetch_task.cancel()
                     m.profile = profile_id
