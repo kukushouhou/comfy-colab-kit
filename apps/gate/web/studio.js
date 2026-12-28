@@ -1619,6 +1619,12 @@
                 ? "如需换卡或改回队列抢卡，请先在 Colab 网页断开当前实例后点「刷新」"
                 : "To switch GPUs or return to queue hunting, disconnect in Colab Web and click Refresh"}
             </div>
+            <div class="sleep-web-script-row">
+              <span class="sleep-web-script-desc">${isZh() ? "网页端老被降级到 L4？安装脚本锁定高配卡" : "Prevent Colab Web L4 downgrade"}</span>
+              <a href="/_gate/static/colab-gpu-hunter.user.js" target="_blank" rel="noopener noreferrer" class="sleep-web-script-link" id="sleep-web-script-link">
+                <span>${isZh() ? "安装抢卡脚本" : "Install Script"}</span><span>↗</span>
+              </a>
+            </div>
           </div>
           ${noticeHtml}
         `;
@@ -1639,6 +1645,12 @@
               ${rightBusy ? MINI_SPIN_SVG : ""}
               <span>${esc(rightTxt)}</span>
             </button>
+          </div>
+          <div class="sleep-web-script-row">
+            <span class="sleep-web-script-desc">${isZh() ? "网页端老被降级到 L4？安装脚本锁定高配卡" : "Prevent Colab Web L4 downgrade"}</span>
+            <a href="/_gate/static/colab-gpu-hunter.user.js" target="_blank" rel="noopener noreferrer" class="sleep-web-script-link" id="sleep-web-script-link">
+              <span>${isZh() ? "安装抢卡脚本" : "Install Script"}</span><span>↗</span>
+            </a>
           </div>
           ${noticeHtml}
         `;
@@ -1841,6 +1853,10 @@
         <div class="hunt-web-actions">
           <a href="https://colab.research.google.com/notebooks/empty.ipynb" target="_blank" rel="noopener noreferrer" class="hunt-web-link" id="hunt-web-open-link">
             <span>${isZh() ? "打开 Colab 网页" : "Open Colab Web"}</span>
+            <span>↗</span>
+          </a>
+          <a href="/_gate/static/colab-gpu-hunter.user.js" target="_blank" rel="noopener noreferrer" class="hunt-web-link" id="hunt-web-script-link">
+            <span>${isZh() ? "安装抢卡脚本" : "Install Script"}</span>
             <span>↗</span>
           </a>
           <button type="button" class="hunt-adopt-btn" id="hunt-adopt-btn" ${adoptBtnDisabled ? "disabled" : ""}>

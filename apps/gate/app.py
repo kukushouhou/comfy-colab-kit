@@ -3241,6 +3241,18 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/tokens", list_agent_tokens_endpoint)
     r.add_post("/_gate/tokens", create_agent_token_endpoint)
     r.add_post("/_gate/tokens/{id}/revoke", revoke_agent_token_endpoint)
+    async def colab_hunter_userscript_route(request: web.Request) -> web.StreamResponse:
+        script_path = WEB / "colab-gpu-hunter.user.js"
+        if not script_path.is_file():
+            return err(404, "not_found", "Userscript not found.")
+        return web.Response(
+            text=script_path.read_text(encoding="utf-8"),
+            content_type="text/javascript",
+            charset="utf-8",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    r.add_get("/_gate/static/colab-gpu-hunter.user.js", colab_hunter_userscript_route)
     r.add_static("/_gate/static/", WEB, show_index=False)
     r.add_route("*", "/{tail:.*}", catch_all)
 
