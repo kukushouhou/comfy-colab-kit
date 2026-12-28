@@ -231,6 +231,13 @@ h1{font-size:22px;font-weight:700;letter-spacing:-.01em;margin:10px 0 6px;backgr
 :root[data-theme=light] h1{background-image:linear-gradient(110deg,var(--fg) 35%,var(--o) 50%,var(--fg) 65%)}
 @keyframes shine{0%{background-position:100% 0}100%{background-position:-150% 0}}
 .muted{color:var(--muted)}.sub{font-size:12px;max-width:390px;min-height:18px;margin:0 auto;text-wrap:balance;word-break:break-word;overflow-wrap:anywhere;line-height:1.5}
+.failed-cd-banner{margin:10px 0 4px;padding:10px 12px;border-radius:12px;border:1px solid rgba(249,171,0,.45);background:rgba(249,171,0,.11);display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;font-size:12px;color:var(--fg)}
+.failed-cd-banner.urgent{border-color:rgba(239,68,68,.55);background:rgba(239,68,68,.12);color:var(--bad)}
+.failed-cd-title{font-weight:700;line-height:1.35}
+.failed-cd-sub{font-size:11.5px;color:var(--muted);line-height:1.35;margin-top:2px}
+.failed-cd-clock{font:700 16px var(--mono);font-variant-numeric:tabular-nums;color:var(--y);flex-shrink:0}
+:root[data-theme=light] .failed-cd-clock{color:#B45309}
+.failed-cd-banner.urgent .failed-cd-clock{color:var(--bad)}
 .stages{list-style:none;padding:0;margin:12px 0 2px;position:relative}
 .stages li{display:grid;grid-template-columns:20px minmax(0,1fr) auto;gap:8px;align-items:center;padding:5px 0;color:var(--muted);font-size:12.5px}
 .stages li .k{width:16px;height:16px;border-radius:50%;border:1.5px solid var(--line2);display:grid;place-items:center;font-size:9.5px}
@@ -815,6 +822,10 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
     </span>
   </div>
   <div class="hero"><img src="/_gate/static/logo.svg" alt=""><h1 id="title">ComfyUI is sleeping</h1><div class="muted sub" id="sub"></div></div>
+  <div class="failed-cd-banner" id="failed-cd-banner" hidden>
+    <div style="min-width:0"><div class="failed-cd-title" id="failed-cd-title"></div><div class="failed-cd-sub" id="failed-cd-sub"></div></div>
+    <div class="failed-cd-clock" id="failed-cd-clock">03:00</div>
+  </div>
   <ol class="stages" id="stages" hidden></ol>
   <div class="prog" id="prog" hidden><div class="prow"><span id="plabel">Overall</span><span id="eta"></span></div><div class="bar"><i id="pbar"></i></div><div class="sm" id="pdl"></div></div>
   <div class="wake-grid" id="wake-grid">
@@ -2531,12 +2542,33 @@ function render(){
  if(st==="failed"){
   w.disabled=!canWake;
   w.title=canWake?"":t("wake_disabled_hint");
-  $("wicon").innerHTML=SVG_ROTATE;$("wtext").textContent=t("retry_btn");
+  $("wicon").innerHTML=SVG_ROTATE;
+  const keptGpu = S && S.accelerator ? S.accelerator : "";
+  const failLeftRaw = (S && S.failed_auto_stop_in_s != null) ? Math.max(0, Math.ceil(Number(S.failed_auto_stop_in_s) - Math.max(0, (Date.now() - (render.lastSyncTime || Date.now())) / 1000))) : null;
+  const cdEl = $("failed-cd-banner");
+  if(cdEl){
+   if(keptGpu && failLeftRaw != null){
+    const mm = String(Math.floor(failLeftRaw / 60)).padStart(2, "0");
+    const ss = String(failLeftRaw % 60).padStart(2, "0");
+    cdEl.hidden = false;
+    cdEl.classList.toggle("urgent", failLeftRaw <= 30);
+    $("failed-cd-title").textContent = lang==="zh" ? `当前显卡 ${keptGpu} 仍保留中` : `GPU ${keptGpu} is still kept`;
+    $("failed-cd-sub").textContent = lang==="zh" ? "无操作将在倒计时结束后自动关机释放显卡" : "Auto-stops and releases GPU when countdown ends";
+    $("failed-cd-clock").textContent = `${mm}:${ss}`;
+   }else{
+    cdEl.hidden = true;
+   }
+  }
+  $("wtext").textContent = (keptGpu && failLeftRaw != null)
+   ? (lang==="zh" ? `保留 ${keptGpu} 重试部署` : `Retry on ${keptGpu}`)
+   : t("retry_btn");
  }else if(st==="sleeping"){
+  if($("failed-cd-banner"))$("failed-cd-banner").hidden=true;
   w.disabled=!canWake;
   w.title=canWake?"":t("wake_disabled_hint");
   $("wicon").innerHTML=SVG_ZAP;$("wtext").textContent=t("wake_btn");
  }else{
+  if($("failed-cd-banner"))$("failed-cd-banner").hidden=true;
   w.disabled=true;
   w.title="";
   $("wicon").innerHTML=SVG_SPIN;$("wtext").textContent=t("starting_btn");
@@ -2551,7 +2583,11 @@ function render(){
   stopBtn.classList.toggle("disabled", !canStop);
   stopBtn.title = canStop ? "" : t("stop_disabled_hint");
  }
- stopBtn.textContent=isPureHunting?(lang==="zh"?"取消抢卡":"Cancel hunt"):t("stop_btn");
+ stopBtn.textContent=isPureHunting
+  ?(lang==="zh"?"取消抢卡":"Cancel hunt")
+  :(st==="failed"&&S&&S.accelerator&&S.failed_auto_stop_in_s!=null
+    ?(lang==="zh"?"立即关机释放显卡":"Stop & release GPU")
+    :t("stop_btn"));
 
  function fmtRate(r){if(r==null||isNaN(r))return"";return Number(r).toFixed(2).replace(/\.?0+$/,"");}
  function renderGpuStatus(){

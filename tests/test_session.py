@@ -130,7 +130,8 @@ async def test_setup_failure_marks_failed_then_retry_restarts(tmp_path):
     r = await s.wake(None)
     assert not r.joined
     await wait_for(lambda: s.machine.state == State.READY)
-    assert "stop" in colab.calls
+    # Setup failure keeps the live GPU attached for the 3-minute grace window and retries in place.
+    assert "stop" not in colab.calls
 
 
 async def test_wake_refused_by_budget(tmp_path):

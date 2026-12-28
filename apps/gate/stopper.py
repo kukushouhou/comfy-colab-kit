@@ -26,6 +26,8 @@ class Snapshot:
     hunting: bool = False
     extra_session_s: float = 0.0
     boot_started: float | None = None
+    has_active_vm: bool = False
+    stop_interrupted: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,7 +63,14 @@ def evaluate(cfg: AutoStop, s: Snapshot) -> Decision:
     if s.state in (State.SLEEPING, State.STOPPING):
         return Decision(False)
     if s.state == State.FAILED:
-        return Decision(True, "failed")
+        # Give a 3-minute grace countdown when a live GPU VM is still attached so the user can
+        # retry on the same GPU without losing a hard-won A100/G4; auto-stop if unattended.
+        if s.stop_interrupted or not s.has_active_vm or cfg.failed_grace_min <= 0:
+            return Decision(True, "failed")
+        left = cfg.failed_grace_min * 60 - (s.now - s.state_since)
+        if left <= 0:
+            return Decision(True, "failed", remaining_s=0)
+        return Decision(False, warn="failed_countdown", remaining_s=left)
     boot_like = s.state in (
         State.ALLOCATING, State.SWITCHING, State.INSTALLING,
         State.DOWNLOADING, State.BOOTING, State.SMOKE_TESTING,

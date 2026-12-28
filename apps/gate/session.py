@@ -771,6 +771,11 @@ class Session:
                 else None
             ),
             "warn": d.warn,
+            "failed_auto_stop_in_s": (
+                round(max(0.0, d.remaining_s), 1)
+                if m.state == State.FAILED and d.warn == "failed_countdown" and d.remaining_s is not None
+                else None
+            ),
             "can_extend": stopper.can_extend(acfg, m.extends_used),
             "auto_stop": {
                 "idle_timeout_min": acfg.idle_timeout_min,
@@ -915,7 +920,13 @@ class Session:
             if not ok:
                 return WakeResult(False, m.state.value, m.profile, refused=why)
             if m.state == State.FAILED and pre_adopted_vm is None:
-                await self._stop_locked("restart after failure")
+                fail_reason = (m.reason or "").lower()
+                stop_interrupted = "stop interrupted" in fail_reason or fail_reason.startswith("stop failed:")
+                if self.active_accelerator and not stop_interrupted:
+                    # Keep the already-allocated GPU VM alive and retry setup in place instead of releasing it.
+                    pre_adopted_vm = (self.active_accelerator, self.active_high_mem, "")
+                else:
+                    await self._stop_locked("restart after failure")
             self._archive_logs()
             self.bus.clear_logs()
             self._reset_runtime_log_state()
@@ -1590,12 +1601,17 @@ class Session:
     def _snapshot(self) -> stopper.Snapshot:
         m = self.machine
         is_hunting = bool(m.state == State.ALLOCATING and not self.active_accelerator and self.hunt.get("active"))
+        fail_reason = (m.reason or "").lower()
+        stop_interrupted = m.state == State.FAILED and (
+            "stop interrupted" in fail_reason or fail_reason.startswith("stop failed:")
+        )
         return stopper.Snapshot(
             now=self.clock(), state=m.state, state_since=m.since, session_started=m.session_started,
             last_activity=self.last_activity, queue_busy=self.queue_busy, open_clients=self.open_clients,
             clients_zero_since=self.clients_zero_since, extends_used=m.extends_used,
             cu_today=self.ledger.today(), cu_month=self.ledger.month(), cu_balance=self.ledger.balance,
-            hunting=is_hunting, extra_session_s=m.extra_session_s, boot_started=self.boot_started)
+            hunting=is_hunting, extra_session_s=m.extra_session_s, boot_started=self.boot_started,
+            has_active_vm=bool(self.active_accelerator), stop_interrupted=stop_interrupted)
 
     async def tick(self) -> stopper.Decision:
         accrued = self._accrue()

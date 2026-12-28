@@ -105,6 +105,7 @@ class AutoStop:
     extend_hours: float = 1.0
     warn_before_min: int = 10
     boot_timeout_min: int = 40
+    failed_grace_min: float = 3.0
     stop_on_page_close_min: int = 5
     quiet_hours: tuple[dtime, dtime] | None = None
     daily_cu_budget: float = 12.0
@@ -240,6 +241,7 @@ class Settings:
             extend_hours=_float(env, "EXTEND_HOURS", 1.0, 0.1),
             warn_before_min=_int(env, "WARN_BEFORE_MIN", 10),
             boot_timeout_min=_int(env, "BOOT_TIMEOUT_MIN", 40, 1),
+            failed_grace_min=_float(env, "FAILED_GRACE_MIN", 3.0, 0.0),
             stop_on_page_close_min=_int(env, "STOP_ON_PAGE_CLOSE_MIN", 0),
             quiet_hours=parse_quiet_hours(env.get("QUIET_HOURS")),
             daily_cu_budget=_float(env, "DAILY_CU_BUDGET", 12.0),

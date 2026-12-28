@@ -138,8 +138,8 @@ global.fetch = async (url) => global.__fetchResponder(String(url));
   const p2 = api.parseAssignPayload(")]}'\n" + JSON.stringify({ endpoint: "gpu-l4-s-abc123" }));
   assert.strictEqual(p2.acc, "L4", "must infer L4 from endpoint when accelerator key is absent");
 
-  // 3) XHR hook intercepts BEFORE pre-send addEventListener sees 200, and works on reused XHR & arraybuffer
-  global.__xhrResponder = () => ({ status: 200, body: jspbL4 });
+  // 3) XHR hook intercepts HTTP 404 NewAssignmentPrereqs L4 downgrade BEFORE pre-send listener, and allows 404 A100 prereq
+  global.__xhrResponder = () => ({ status: 404, body: jspbL4 });
   const xhr = new FakeXHR();
   let seenStatus = 0;
   let seenBody = "";
@@ -151,7 +151,7 @@ global.fetch = async (url) => global.__fetchResponder(String(url));
     }
   });
   xhr.send();
-  assert.strictEqual(seenStatus, 503, "pre-send listener must see synthetic 503 failure for L4");
+  assert.strictEqual(seenStatus, 503, "HTTP 404 NewAssignmentPrereqs L4 downgrade must be blocked as 503");
   assert(seenBody.includes("Blocked downgrade to L4"), "body must carry synthetic failure");
 
   // Reuse same XHR instance with arraybuffer responseType -> must still intercept!
@@ -160,7 +160,7 @@ global.fetch = async (url) => global.__fetchResponder(String(url));
   xhr.send();
   assert.strictEqual(xhr.status, 503, "reused XHR with arraybuffer must still be blocked");
 
-  // Reuse same XHR instance for A100 (allowed) -> must pass through with status 200!
+  // Reuse same XHR instance for HTTP 404 A100 prereq (allowed) -> must pass through with status 404 untouched!
   const jspbA100 = ")]}'\n" + JSON.stringify([
     5,
     "Requested entity was not found.",
@@ -169,11 +169,11 @@ global.fetch = async (url) => global.__fetchResponder(String(url));
       ["tokA100", 0, "VARIANT_GPU", "a100", "nbhA100"],
     ]],
   ]);
-  global.__xhrResponder = () => ({ status: 200, body: jspbA100 });
+  global.__xhrResponder = () => ({ status: 404, body: jspbA100 });
   xhr.responseType = "";
   xhr.open("POST", "/$rpc/google.internal.colab.v1.RuntimeService/GetAssignment");
   xhr.send();
-  assert.strictEqual(xhr.status, 200, "allowed A100 must pass through untouched");
+  assert.strictEqual(xhr.status, 404, "allowed A100 404 prereq must pass through untouched");
 
   // 4) Fetch hook also blocks L4 downgrade as 503 and lets A100 pass
   global.__fetchResponder = async () => new FakeResponse(jspbL4, { status: 200 });
@@ -190,3 +190,78 @@ global.fetch = async (url) => global.__fetchResponder(String(url));
     res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
     assert res.returncode == 0, res.stderr + "\n" + res.stdout
     assert "AJAX_HOOK_AND_UI_DRIVER_TESTS_OK" in res.stdout
+
+
+async def test_failed_state_3min_grace_countdown_and_inplace_gpu_retry(tmp_path):
+    """Init failure with a live GPU waits 3 minutes before auto-stop and retries in place without releasing the GPU."""
+    from gate import stopper
+    from gate.session import Session
+    from gate.state import State
+
+    now = [1000.0]
+    s = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path),
+        "DEFAULT_PROFILE": "tiny",
+        "AGENT_TOKEN_FILE": "",
+        "FAILED_GRACE_MIN": "3",
+    })
+    prof = {"tiny": load_profile(ROOT / "tests/fixtures/profiles/tiny")}
+    colab = FakeColab()
+    sess = Session(s, prof, colab, clock=lambda: now[0])
+
+    # Simulate an active A100 failing during download
+    sess.machine.profile = "tiny"
+    sess.machine.to(State.ALLOCATING, "wake")
+    sess.active_accelerator = "A100"
+    sess.active_high_mem = True
+    sess.machine.to(State.INSTALLING, "install")
+    sess.machine.to(State.DOWNLOADING, "download")
+    sess.machine.to(State.FAILED, "ReadTimeout during model download")
+
+    # 1) Within 3 minutes: tick() must NOT auto-stop, and status exposes remaining countdown
+    now[0] = 1060.0  # 60s elapsed -> 120s left
+    dec = await sess.tick()
+    assert dec.stop is False
+    assert dec.warn == "failed_countdown"
+    assert dec.remaining_s == pytest.approx(120.0)
+    assert sess.machine.state == State.FAILED
+    assert "stop" not in colab.calls
+    st = sess.status()
+    assert st["failed_auto_stop_in_s"] == pytest.approx(120.0)
+
+    # 2) Retrying while within grace window reuses the live A100 without calling colab.stop()
+    res = await sess.wake(profile_id="tiny", by="owner@example.com")
+    assert res.refused == ""
+    assert "stop" not in colab.calls
+    assert sess._adopted_vm_result is not None or sess.active_accelerator == "A100"
+    if sess._task:
+        sess._task.cancel()
+
+    # 3) If unattended past 3 minutes, tick() auto-stops and releases the GPU
+    sess2 = Session(s, prof, FakeColab(), clock=lambda: now[0])
+    now[0] = 2000.0
+    sess2.machine.profile = "tiny"
+    sess2.machine.to(State.ALLOCATING, "wake")
+    sess2.active_accelerator = "A100"
+    sess2.machine.to(State.FAILED, "setup crashed")
+    now[0] = 2181.0  # 181s > 180s grace
+    dec2 = await sess2.tick()
+    assert dec2.stop is True and dec2.reason == "failed"
+    assert sess2.machine.state == State.SLEEPING
+
+    # 4) Pure stopper rule: stop_interrupted or no active VM stops immediately
+    cfg = s.auto_stop
+    snap_no_vm = stopper.Snapshot(
+        now=2010.0, state=State.FAILED, state_since=2000.0, session_started=None,
+        last_activity=2000.0, queue_busy=False, open_clients=0, clients_zero_since=None,
+        extends_used=0, cu_today=0.0, cu_month=0.0, cu_balance=100.0, has_active_vm=False,
+    )
+    assert stopper.evaluate(cfg, snap_no_vm).stop is True
+    snap_int = stopper.Snapshot(
+        now=2010.0, state=State.FAILED, state_since=2000.0, session_started=2000.0,
+        last_activity=2000.0, queue_busy=False, open_clients=0, clients_zero_since=None,
+        extends_used=0, cu_today=0.0, cu_month=0.0, cu_balance=100.0, has_active_vm=True, stop_interrupted=True,
+    )
+    assert stopper.evaluate(cfg, snap_int).stop is True
+

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Comfy Colab Kit - 高配卡防降级抢卡助手
 // @namespace    https://github.com/kukushouhou/comfy-colab-kit
-// @version      0.2.0
+// @version      0.3.0
 // @description  Hook Google Colab 网页原生 AJAX（XHR/fetch），拦截自动降级到 L4/T4 并直接构造失败；同时驱动 Colab 原生界面按自定义高配显卡顺序（如 G4 → H100 → A100）自动点选轮询抢卡。
 // @author       Comfy Colab Kit
 // @match        https://colab.research.google.com/*
@@ -344,28 +344,31 @@
       emitAssignOutcome({ outcome: "too_many", status });
       return { block: false };
     }
-    if (status >= 500 || status === 404) {
-      emitAssignOutcome({ outcome: "unavailable", status });
+
+    // Parse payload BEFORE checking status === 404: Colab's GetAssignment returns HTTP 404
+    // with NewAssignmentPrereqs (including the proposed accelerator like "l4") in its body.
+    const info = parseAssignPayload(rawText);
+    const allowed = allowedGpuSet();
+    if (info.acc) {
+      if (config.blockDowngrade && allowed.size && !allowed.has(info.acc)) {
+        pushLog(`已拦截自动降级（服务端企图给 ${info.acc}）`, "warn");
+        setStatus(`已拦截降级 (${info.acc})`, "warn");
+        emitAssignOutcome({ outcome: "downgrade_blocked", got: info.acc, kind: info.kind });
+        return {
+          block: true,
+          acc: info.acc,
+          isJspb: info.kind === "prereq_jspb" || info.kind === "assigned_jspb",
+        };
+      }
+      if (info.endpoint && allowed.has(info.acc)) {
+        emitAssignOutcome({ outcome: "assigned", got: info.acc, endpoint: info.endpoint });
+      }
+      // Valid prereq (e.g. 404 NewAssignmentPrereqs for an allowed GPU): let Colab continue to CreateAssignment
       return { block: false };
     }
 
-    const info = parseAssignPayload(rawText);
-    const allowed = allowedGpuSet();
-    if (!info.acc) return { block: false };
-
-    if (config.blockDowngrade && allowed.size && !allowed.has(info.acc)) {
-      pushLog(`已拦截自动降级（服务端企图给 ${info.acc}）`, "warn");
-      setStatus(`已拦截降级 (${info.acc})`, "warn");
-      emitAssignOutcome({ outcome: "downgrade_blocked", got: info.acc, kind: info.kind });
-      return {
-        block: true,
-        acc: info.acc,
-        isJspb: info.kind === "prereq_jspb" || info.kind === "assigned_jspb",
-      };
-    }
-
-    if (info.endpoint && allowed.has(info.acc)) {
-      emitAssignOutcome({ outcome: "assigned", got: info.acc, endpoint: info.endpoint });
+    if (status >= 500 || status === 404) {
+      emitAssignOutcome({ outcome: "unavailable", status });
     }
     return { block: false };
   }
@@ -674,15 +677,22 @@
     return null;
   }
 
-  function detectConnectedGpuFromUi() {
+  function detectConnectedGpuFromUi(fallbackGpu = "") {
     const all = collectDeepElements(document.body);
     for (const el of all) {
       if (!isVisible(el)) continue;
       const tag = String(el.tagName || "").toUpperCase();
-      if (tag === "COLAB-CONNECT-BUTTON" || /connect-button|ram|disk/i.test(String(el.id || el.className || ""))) {
+      if (tag === "COLAB-CONNECT-BUTTON" || /connect-button/i.test(String(el.id || el.className || ""))) {
         const txt = elText(el);
-        const m = txt.match(/\b(G4|H100|A100|L4|T4|B200|H200)\b/i);
-        if (m) return normalizeGpu(m[1]);
+        // Never treat disconnected/connecting states ("连接 H100 高 RAM", "正在连接", "正在分配") as connected!
+        if (/连接|重新连接|正在分配|正在初始化|connect|reconnect|allocat|initializ/i.test(txt)) {
+          return "";
+        }
+        // Real connected state shows both RAM and Disk/磁盘 resource gauges
+        if (/RAM/i.test(txt) && /(磁盘|Disk)/i.test(txt)) {
+          const m = txt.match(/\b(G4|H100|A100|L4|T4|B200|H200)\b/i);
+          return m ? normalizeGpu(m[1]) : normalizeGpu(fallbackGpu);
+        }
       }
     }
     return "";
@@ -698,12 +708,18 @@
     }
   }
 
+  function isRuntimeDialogOpen() {
+    if (findDeepByText(/硬件加速器|Hardware accelerator/i)) return true;
+    const hasSave = Boolean(findDeepByText(/^(保存|Save)$/i, isClickableTag));
+    const hasGpuRadio = Boolean(
+      findGpuOptionInDialog("A100") || findGpuOptionInDialog("L4") || findGpuOptionInDialog("G4") || findGpuOptionInDialog("T4"),
+    );
+    return hasSave && hasGpuRadio;
+  }
+
   async function openChangeRuntimeDialog(epoch) {
-    // Already open?
-    if (findDeepByText(/更改运行时类型|Change runtime type/i, (el) => el.tagName !== "BUTTON")) {
-      return true;
-    }
-    // Path A: click "代码执行程序" / "Runtime" top menu -> "更改运行时类型" / "Change runtime type"
+    if (isRuntimeDialogOpen()) return true;
+    // Path A: click #runtime-menu-button or "代码执行程序" / "Runtime" top menu -> "更改运行时类型" / "Change runtime type"
     const runtimeMenu =
       document.getElementById("runtime-menu-button") ||
       findDeepByText(/^(代码执行程序|Runtime)$/i, isClickableTag);
@@ -711,16 +727,12 @@
       safeClick(runtimeMenu);
       const menuItem = await waitForDeep(
         () => findDeepByText(/更改运行时类型|Change runtime type/i, isClickableTag),
-        2000,
+        2500,
         epoch,
       );
       if (menuItem) {
         safeClick(menuItem);
-        const dlg = await waitForDeep(
-          () => findDeepByText(/硬件加速器|Hardware accelerator/i),
-          2500,
-          epoch,
-        );
+        const dlg = await waitForDeep(() => (isRuntimeDialogOpen() ? true : null), 4000, epoch);
         if (dlg) return true;
       }
     }
@@ -736,16 +748,12 @@
       safeClick(arrow);
       const menuItem = await waitForDeep(
         () => findDeepByText(/更改运行时类型|Change runtime type/i, isClickableTag),
-        2000,
+        2500,
         epoch,
       );
       if (menuItem) {
         safeClick(menuItem);
-        const dlg = await waitForDeep(
-          () => findDeepByText(/硬件加速器|Hardware accelerator/i),
-          2500,
-          epoch,
-        );
+        const dlg = await waitForDeep(() => (isRuntimeDialogOpen() ? true : null), 4000, epoch);
         if (dlg) return true;
       }
     }
@@ -815,8 +823,8 @@
       await sleepCancelable(300);
     }
 
-    // If saving didn't auto-connect (e.g. notebook was disconnected), click Connect
-    const connectBtn = findDeepByText(/^(连接|重新连接|Connect|Reconnect)$/i, isClickableTag);
+    // If saving didn't auto-connect (e.g. notebook shows "连接 H100 高 RAM"), click the Connect button
+    const connectBtn = findDeepByText(/^(连接|重新连接|Connect|Reconnect)(?:\s|$)/i, isClickableTag);
     if (connectBtn) {
       safeClick(connectBtn);
     }
@@ -824,9 +832,9 @@
     const ev = await waitPromise;
     if (runtime.runEpoch !== epoch) return { outcome: "stopped" };
 
-    // Also check top-right UI badge in case Colab connected via an unhooked channel
+    // Also check top-right UI gauge (RAM + 磁盘) in case Colab connected via an unhooked channel
     if (ev.outcome === "timeout") {
-      const uiGpu = detectConnectedGpuFromUi();
+      const uiGpu = detectConnectedGpuFromUi(gpu);
       if (uiGpu && allowedGpuSet().has(uiGpu)) {
         return { outcome: "assigned", got: uiGpu };
       }
