@@ -109,7 +109,7 @@ stateDiagram-v2
 
 > [!IMPORTANT]
 > **Compute Unit (CU) Accrual**:
-> Compute units accrue continuously whenever a Colab VM exists in Google's cloud. Therefore, **all boot states** (`allocating`, `installing`, `downloading`, `booting`, `smoke_testing`), **`ready`**, **`switching`**, and **`failed`** are designated as **billing states**. If a session enters `failed`, the gate's auto-stop engine promptly executes `colab stop` to prevent unintentional credit consumption.
+> Compute units accrue continuously whenever a Colab VM exists in Google's cloud. Therefore, **all boot states** (`allocating`, `installing`, `downloading`, `booting`, `smoke_testing`), **`ready`**, **`switching`**, and **`failed`** are designated as **billing states**. In `failed`, the gate keeps an attached GPU for 3 minutes by default so the user can retry on the same GPU or stop it early. Billing continues until the VM is released. The gate stops the VM when the countdown expires and skips the countdown if a stop failed or was interrupted.
 
 ---
 

@@ -147,7 +147,7 @@ KIT_READY {"bootstrap": 14.2, "deps": 8.5, "models": 24.1, "comfy_boot": 9.4, "t
   - `comfy_boot` / `tunnel` → `booting`
   - `smoke` → `smoke_testing`
   - `KIT_READY <json>` → transitions the gateway to `ready` and activates the reverse proxy.
-  - `KIT_FAILED stage=<name> error=<repr>` → transitions the gateway to `failed` and triggers immediate VM cleanup.
+  - `KIT_FAILED stage=<name> error=<repr>` → transitions the gateway to `failed`. An attached GPU stays available for a retry for 3 minutes by default. Compute units still accrue until the user stops the VM or the gate releases it after the countdown.
 - **Kernel Freedom Requirement**:
   `setup.py` **must exit cleanly** after printing `KIT_READY` (spawning the background watchdog as a detached daemon with `KIT_WATCHDOG_ONLY=1`). Returning from `setup.py` frees the Colab Jupyter kernel so the gateway can execute periodic `colab exec` heartbeats every ~90 s to prevent Colab's idle runtime reaper from disconnecting the VM.
 

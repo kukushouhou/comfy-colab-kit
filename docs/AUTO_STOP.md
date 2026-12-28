@@ -14,7 +14,9 @@ flowchart TD
     CheckBilling -- No --> Sleep["Idle Wait (sleeping / stopping)"]
     CheckBilling -- Yes --> CheckFailed{State == failed?}
 
-    CheckFailed -- Yes --> StopVM["Trigger colab stop\n(Release GPU immediately)"]
+    CheckFailed -- Yes --> CheckGrace{"GPU attached, stop not interrupted,\nand retry window still open?"}
+    CheckGrace -- Yes --> Retry["Keep GPU for retry or manual stop\n(3 min by default, CU still accrue)"]
+    CheckGrace -- No --> StopVM["Trigger colab stop\n(Release GPU immediately)"]
     CheckFailed -- No --> CheckBootTimeout{Boot duration >\nBOOT_TIMEOUT_MIN?}
 
     CheckBootTimeout -- Yes --> StopVM
@@ -55,7 +57,7 @@ Before `colab new` is called, the gate evaluates admission policies. If a rule t
 
 | Reason | Trigger Condition | Knob / Variable |
 |---|---|---|
-| `failed` | Booting encountered fatal error (VM exists, immediate shutdown) | Handled automatically |
+| `failed` | Keep the attached GPU for a retry until the countdown expires. Compute units still accrue. Skip the countdown if no GPU is attached or a stop failed or was interrupted. | `FAILED_GRACE_MIN` (default 3 minutes, 0 disables the countdown) |
 | `boot_timeout` | VM has been in a boot state longer than allowed limit | `BOOT_TIMEOUT_MIN` (default: 40m) |
 | `quiet_hours` / `daily_budget` / `monthly_budget` / `low_balance` | Policy threshold breached while session was active | Evaluated every 30s |
 | `max_session` | Session duration ≥ `MAX_SESSION_HOURS` + extensions × `EXTEND_HOURS` | `MAX_SESSION_HOURS` (default: 6h) |
