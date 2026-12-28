@@ -15,6 +15,8 @@ from typing import Any
 
 import yaml
 
+from . import hunyuan
+
 FORBIDDEN_KEY = re.compile(r"(token|secret|password|passwd|api[_-]?key|authorization|cookie|credential)", re.I)
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 URL_RE = re.compile(r"^(https://[^\s?#]+|hf://[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(@[A-Za-z0-9_.-]+)?/[^\s?#]+)$")
@@ -78,6 +80,7 @@ class Workflow:
     prefetch: bool = False  # download this workflow's models in the background on every wake (else on demand)
     overrides_by_gpu: dict[str, tuple[dict, ...]] = field(default_factory=dict)
     short_title: str = ""
+    fixed_models: bool = False
 
     def effective_overrides(self, accelerator: str | None = None) -> list[dict]:
         """Return widget overrides merged with GPU-specific overrides (matched by (node, widget_index))."""
@@ -93,6 +96,16 @@ class Workflow:
                 idx_by_key[key] = len(merged)
                 merged.append(dict(o))
         return merged
+
+    def app_fields(self, hy15: dict | None, *, include_mode: bool = True) -> dict:
+        inputs = [list(x) for x in self.app_inputs]
+        if hy15 and hy15["cfg"] == 1:
+            # Negative guidance is inactive. Keep node 93 wired in the original graph.
+            inputs = [x for x in inputs if x[0] != 93]
+        fields = {"app_inputs": inputs, "app_outputs": list(self.app_outputs)}
+        if hy15 and include_mode:
+            fields["hy15"] = hy15
+        return fields
 
 
 @dataclass(frozen=True)
@@ -169,8 +182,9 @@ class Profile:
         wf_ids = workflow_ids or [w.id for w in self.workflows.values() if not w.optional]
         need: list[str] = []
         for wid in wf_ids:
-            for mid in self.workflows[wid].models:
-                rmid = self.resolve_model_id(mid, accelerator) if accelerator else mid
+            workflow = self.workflows[wid]
+            for mid in workflow.models:
+                rmid = mid if workflow.fixed_models else self.resolve_model_id(mid, accelerator)
                 if rmid not in need:
                     need.append(rmid)
         return [self.models[m] for m in need]
@@ -185,8 +199,28 @@ class Profile:
             ids |= {self.resolve_model_id(i, accelerator) if accelerator else i for i in self.smoke.models}
         return round(sum(self.models[i].size_gb or 0 for i in ids), 2)
 
+    def _workflow_summaries(self, hy15: dict[str, dict], accelerator: str | None = None) -> list[dict]:
+        # Extra workflows must remain selectable in the generic picker. Keep each
+        # graph's actual App inputs even when omitting the dedicated mode selector.
+        show_modes = hy15.keys() == self.workflows.keys()
+        return [
+            {"id": w.id, "title": w.title, "short_title": w.short_title, "optional": w.optional,
+             "license": w.license, "prefetch": w.prefetch, "size_gb": self.total_size_gb([w.id], accelerator),
+             **w.app_fields(hy15.get(w.id), include_mode=show_modes and hy15[w.id]["mode"] != "legacy")}
+            for w in self.workflows.values()
+        ]
+
     def summary(self) -> dict:
         eff_family = self.family or re.split(r"[（(·]", self.title, maxsplit=1)[0].strip() or self.id
+        hy15 = hunyuan.catalog(self)
+        workflows = self._workflow_summaries(hy15)
+        by_gpu = {}
+        if hy15:
+            gpus = self.model_aliases_by_gpu.keys() | {gpu for w in self.workflows.values() for gpu in w.overrides_by_gpu}
+            for gpu in sorted(gpus):
+                actual = self._workflow_summaries(hunyuan.catalog(self, gpu), gpu)
+                if actual != workflows:
+                    by_gpu[gpu] = actual
         return {
             "id": self.id,
             "family": eff_family,
@@ -202,11 +236,8 @@ class Profile:
             "app_default": self.app_default,
             "size_gb_default": self.wake_size_gb(),
             "size_gb_all_installed": self.total_size_gb(),
-            "workflows": [{"id": w.id, "title": w.title, "short_title": w.short_title, "optional": w.optional,
-                           "license": w.license, "prefetch": w.prefetch, "size_gb": self.total_size_gb([w.id]),
-                           "app_inputs": [list(x) for x in w.app_inputs],
-                           "app_outputs": list(w.app_outputs)}
-                          for w in self.workflows.values()],
+            "workflows": workflows,
+            **({"workflows_by_gpu": by_gpu} if by_gpu else {}),
         }
 
 
@@ -329,12 +360,16 @@ def parse_profile(data: dict, path: Path) -> Profile:
         raw_wshort = w.get("short_title", "")
         if not isinstance(raw_wshort, str):
             raise ProfileError(f"{ctx}.short_title must be a string")
+        fixed_models = w.get("fixed_models", False)
+        if not isinstance(fixed_models, bool):
+            raise ProfileError(f"{ctx}.fixed_models must be a boolean")
         # outputs may be empty: some official templates keep SaveImage inside a subgraph,
         # in which case App mode shows the subgraph's own outputs.
         workflows[wid] = Workflow(wid, str(w.get("title", wid)), url, str(lic), fmt, wm, wn, inputs, outputs,
                                   overrides, bool(w.get("optional", False)),
                                   file, str(w.get("source", "")), loras, bool(w.get("prefetch", False)),
-                                  overrides_by_gpu=gpu_overrides, short_title=raw_wshort.strip())
+                                  overrides_by_gpu=gpu_overrides, short_title=raw_wshort.strip(),
+                                  fixed_models=fixed_models)
     # a scaffold profile may have no workflows yet; then app_default is optional
     app_default = data.get("app_default") or (None if not workflows else _req(data, "app_default", pid))
     if workflows and app_default not in workflows:
@@ -511,7 +546,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
             return tuple(out_m)
 
         vworkflows = {
-            wid: dataclasses.replace(wf, models=_remap_tuple(wf.models))
+            wid: wf if wf.fixed_models else dataclasses.replace(wf, models=_remap_tuple(wf.models))
             for wid, wf in workflows.items()
         }
         vsmoke = (

@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import stopper
+from . import hunyuan, stopper
 from .budget import Ledger
 from .colab import (
     ColabError,
@@ -76,6 +76,15 @@ def _find_repo_root() -> Path:
 
 
 REPO_ROOT = _find_repo_root()
+COLAB_DIR = REPO_ROOT / "packages/colab" if (REPO_ROOT / "packages/colab").is_dir() else REPO_ROOT / "colab"
+
+
+def _reused_vm(ready_line: str) -> bool:
+    try:
+        details = json.loads(ready_line.partition(" ")[2])
+    except ValueError:
+        return False  # Older runners may omit the optional KIT_READY metadata.
+    return isinstance(details, dict) and details.get("reused") is True
 
 
 @dataclass
@@ -187,12 +196,14 @@ class Session:
         self._upgrade_hold_task: asyncio.Task | None = None
         self._upgrade_stop_task: asyncio.Task | None = None
         self._upgrade_on_demand: list[str] = []
+        self._upgrade_pending_models: dict[str, list[str]] = {}
         self.upgrade: dict[str, Any] = self._empty_upgrade()
         self.upgrade_history: deque[dict[str, Any]] = deque(maxlen=80)
         self.event_hooks: list[Callable[[str, dict[str, Any]], Any]] = []
         self._task: asyncio.Task | None = None
         self._fetch_task: asyncio.Task | None = None
-        self.on_demand: list[str] = []      # installed workflows whose models are not on the VM yet
+        self.on_demand: list[str] = []      # missing either the workflow itself or some weights
+        self._pending_models: dict[str, list[str]] = {}  # installed HY graphs on this VM only
         self.fetching: list[str] = []
         self.fetch_error = ""
         self._runtime_pull_lock = asyncio.Lock()
@@ -562,6 +573,9 @@ class Session:
             m.extends_used = int(d.get("extends_used", 0))
             m.extra_session_s = max(0.0, float(d.get("extra_session_s", 0.0) or 0.0))
             self.workflows = d.get("workflows")
+            self._pending_models = {}
+            if m.is_billing:
+                self.on_demand = self._unverified_workflows(m.profile, [])
             saved_sess_name = str(d.get("active_session_name") or "").strip()
             self.active_session_name = saved_sess_name or self.settings.colab_session_name
             self.active_accelerator = str(d.get("active_accelerator") or "")
@@ -574,9 +588,12 @@ class Session:
             self.progress = d.get("progress") or {}
             self.stage_durations = d.get("stage_durations") or {}
             saved_upg = d.get("upgrade")
+            self._upgrade_pending_models = {}
             if isinstance(saved_upg, dict) and saved_upg.get("state") == "ready" and saved_upg.get("allocated_gpu"):
                 self.upgrade = {**self._empty_upgrade(), **saved_upg}
-                self._upgrade_on_demand = list(self.upgrade.get("on_demand") or [])
+                self._upgrade_on_demand = self._unverified_workflows(
+                    self.upgrade.get("target_profile") or m.profile, list(self.upgrade.get("on_demand") or []))
+                self.upgrade["on_demand"] = list(self._upgrade_on_demand)
             else:
                 self.upgrade = self._empty_upgrade()
                 self._upgrade_on_demand = []
@@ -695,6 +712,7 @@ class Session:
             self._upgrade_gpu_profiles = {}
             self._upgrade_ambiguous_alloc = False
             self._upgrade_on_demand = []
+            self._upgrade_pending_models = {}
             self.standby_cu = 0.0
             if need_stop:
                 self.live_consumption_rate = None
@@ -702,6 +720,7 @@ class Session:
         if st == State.SLEEPING:
             m.session_started = None
             m.extra_session_s = 0.0
+            self.on_demand, self._pending_models = [], {}
             self.boot_started = None
             self.active_accelerator = ""
             self.active_high_mem = False
@@ -1363,6 +1382,7 @@ class Session:
                     self.parallel = {}
                     self.stage_durations = {}
                     self.on_demand = []
+                    self._pending_models = {}
                     self.fetching = []
                     self.fetch_error = ""
                     self._reset_runtime_log_state()
@@ -1386,6 +1406,44 @@ class Session:
                 pending.add(w.id)
         return sorted(pending)
 
+    def _unverified_workflows(self, profile_id: str | None, pending: list[str]) -> list[str]:
+        # Restarts lose the installation record, and a reused VM skips setup.
+        # Re-fetch the graph when selected. The downloader skips existing weights.
+        profile = self.profiles.get(profile_id or "")
+        if not profile:
+            return pending
+        unknown = set(hunyuan.catalog(profile))
+        if profile.app_default == "hy15-720p-t2v":
+            unknown.discard(profile.app_default)  # Only the historical default predates the mode selector.
+        return sorted(set(pending) | unknown) if unknown else pending
+
+    @staticmethod
+    def _pending_hy15_models(plan: dict) -> dict[str, list[str]]:
+        return {w["id"]: plan["on_demand"][w["id"]] for w in plan["workflows"]
+                if w.get("hy15") and w["id"] in plan["on_demand"]}
+
+    def _begin_workflow_downloads(self, profile: Profile, plan: dict) -> None:
+        self.on_demand = self._initial_on_demand_workflows(profile, plan)
+        self._pending_models = self._pending_hy15_models(plan)
+        self.fetching, self.fetch_error = [], ""
+
+    def _mark_fetched(self, workflow_ids: list[str]) -> None:
+        ready = set(workflow_ids)
+        profile = self.profiles.get(self.machine.profile or "") if self._pending_models else None
+        if profile:
+            available = {m.id for wid in ready & hunyuan.catalog(profile, self.active_accelerator).keys()
+                         for m in profile.models_for([wid], self.active_accelerator)}
+            # Only graphs installed by this VM's plan can share a successful fetch.
+            # A graph omitted at wake still needs its JSON, even with identical models.
+            for wid, missing in list(self._pending_models.items()):
+                remaining = [mid for mid in missing if mid not in available]
+                if remaining and wid not in ready:
+                    self._pending_models[wid] = remaining
+                else:
+                    del self._pending_models[wid]
+                    ready.add(wid)
+        self.on_demand = [wid for wid in self.on_demand if wid not in ready]
+
     async def _switch_in_place(self, profile_id: str) -> None:
         name = self.active_session_name or self.settings.colab_session_name
         gpu = self.active_accelerator or self.profiles[profile_id].accelerator
@@ -1398,7 +1456,7 @@ class Session:
                 actual_accelerator=gpu,
                 in_place_switch=True,
             )
-            self.on_demand, self.fetching, self.fetch_error = self._initial_on_demand_workflows(profile, plan), [], ""
+            self._begin_workflow_downloads(profile, plan)
             tgz = self._kit_tarball(plan)
             try:
                 await self.colab.upload(name, tgz, "/content/kit.tgz")
@@ -1470,8 +1528,25 @@ class Session:
             json.dump(plan, fd)
             fd.close()
             await self.colab.upload(name, fd.name, "/content/kit/fetch-plan.json")
-            code = ("import os, runpy\nos.environ['KIT_PLAN']='/content/kit/fetch-plan.json'\n"
-                    "_kit = runpy.run_path('/content/kit/colab/setup.py', run_name='__main__'); del _kit\n")
+            if any(w.get("hy15") for w in plan["workflows"]):
+                # An older live VM can report KIT_FETCHED without applying the new
+                # settings. Run just this fetch with the matching installer.
+                runner = "/content/kit/colab/fetch-hy15.py"
+                await self.colab.upload(name, str(COLAB_DIR / "setup.py"), runner)
+                code = (
+                    "import os, runpy\n"
+                    "_kit_prev_plan = os.environ.get('KIT_PLAN')\n"
+                    "try:\n"
+                    "    os.environ['KIT_PLAN'] = '/content/kit/fetch-plan.json'\n"
+                    f"    _kit = runpy.run_path('{runner}', run_name='__main__'); del _kit\n"
+                    "finally:\n"
+                    "    if _kit_prev_plan is None: os.environ.pop('KIT_PLAN', None)\n"
+                    "    else: os.environ['KIT_PLAN'] = _kit_prev_plan\n"
+                    "    del _kit_prev_plan\n"
+                )
+            else:
+                code = ("import os, runpy\nos.environ['KIT_PLAN']='/content/kit/fetch-plan.json'\n"
+                        "_kit = runpy.run_path('/content/kit/colab/setup.py', run_name='__main__'); del _kit\n")
             async for line in self.colab.exec_stream(name, code, self.settings.auto_stop.boot_timeout_min * 60):
                 clean = redact_secrets(line)
                 if clean.startswith("KIT_FETCHED"):
@@ -1567,6 +1642,7 @@ class Session:
         self.progress = {}
         self.parallel = {}
         self.on_demand, self.fetching = [], []
+        self._pending_models = {}
         self._reset_runtime_log_state()
         if self._fetch_task and not self._fetch_task.done():
             self._fetch_task.cancel()
@@ -1629,9 +1705,8 @@ class Session:
 
     def _kit_tarball(self, plan: dict) -> str:
         fd = tempfile.NamedTemporaryFile(suffix=".tgz", delete=False)
-        colab_dir = REPO_ROOT / "packages/colab" if (REPO_ROOT / "packages/colab").is_dir() else REPO_ROOT / "colab"
         with tarfile.open(fileobj=fd, mode="w:gz") as tar:
-            tar.add(colab_dir, arcname="colab",
+            tar.add(COLAB_DIR, arcname="colab",
                     filter=lambda ti: None if "__pycache__" in ti.name else ti)
             data = json.dumps(plan).encode()
             info = tarfile.TarInfo("plan.json")
@@ -1718,12 +1793,15 @@ class Session:
             except (IndexError, ValueError):
                 d = {}
             if clean.startswith("KIT_FETCHED"):
-                self.on_demand = [w for w in self.on_demand if w not in (d.get("workflows") or [])]
+                self._mark_fetched(d.get("workflows") or [])
             else:
                 self.fetch_error = str(d.get("error", "fetch failed"))
             self.bus.publish("state", self.status())
         elif clean.startswith("KIT_READY"):
             if self.machine.state != State.READY and self.machine.can(State.READY):
+                if _reused_vm(clean):
+                    self.on_demand = self._unverified_workflows(self.machine.profile, self.on_demand)
+                    self._pending_models = {}
                 self.clients_zero_since = self.clock() if self.open_clients == 0 else None
                 self.boot_started = None
                 self.touch()
@@ -2314,7 +2392,7 @@ class Session:
             })
             asyncio.create_task(self.refresh_usage())
             plan = build_plan(profile, self.settings, self.workflows, actual_accelerator=allocated_gpu)
-            self.on_demand, self.fetching, self.fetch_error = self._initial_on_demand_workflows(profile, plan), [], ""
+            self._begin_workflow_downloads(profile, plan)
             self._reset_runtime_log_state()
             tgz = self._kit_tarball(plan)
             try:
@@ -2513,6 +2591,7 @@ class Session:
         self._upgrade_gpu_profiles = {}
         self._upgrade_ambiguous_alloc = False
         self._upgrade_on_demand = []
+        self._upgrade_pending_models = {}
         self.standby_cu = 0.0
         if need_stop:
             self.live_consumption_rate = None
@@ -2712,6 +2791,7 @@ class Session:
                 self.upgrade = self._empty_upgrade()
                 self._upgrade_gpu_profiles = {}
                 self._upgrade_on_demand = []
+                self._upgrade_pending_models = {}
                 self._force(State.FAILED, f"新实例隧道激活失败: {detail}")
                 raise ColabError(f"新实例 {new_gpu} 隧道激活失败: {detail}") from exc
 
@@ -2727,6 +2807,7 @@ class Session:
             self.session_cu = self.standby_cu
             self.standby_cu = 0.0
             self.on_demand = promoted_on_demand
+            self._pending_models, self._upgrade_pending_models = self._upgrade_pending_models, {}
             self._reset_runtime_log_state()
             self.machine.session_started = self.upgrade.get("allocated_at") or self.clock()
             self.machine.extends_used = 0
@@ -2779,6 +2860,11 @@ class Session:
             except ValueError:
                 pass
         elif clean.startswith("KIT_READY"):
+            if _reused_vm(clean):
+                self._upgrade_on_demand = self._unverified_workflows(
+                    self.upgrade.get("target_profile") or self.machine.profile, self._upgrade_on_demand)
+                self.upgrade["on_demand"] = list(self._upgrade_on_demand)
+                self._upgrade_pending_models = {}
             return True
         elif clean.startswith("KIT_FAILED"):
             raise ColabError(clean[len("KIT_FAILED"):].strip() or "upgrade setup failed")
@@ -3037,6 +3123,7 @@ class Session:
             plan = build_plan(target_profile, self.settings, plan_wfs, actual_accelerator=alloc_gpu, defer_tunnel=True)
             self._upgrade_on_demand = self._initial_on_demand_workflows(target_profile, plan)
             self.upgrade["on_demand"] = list(self._upgrade_on_demand)
+            self._upgrade_pending_models = self._pending_hy15_models(plan)
             tgz = self._kit_tarball(plan)
             try:
                 await self.colab.upload(standby_name, tgz, "/content/kit.tgz")

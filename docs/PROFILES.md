@@ -15,12 +15,34 @@ JSON Schema validation specification: [`packages/schemas/profile.schema.json`](.
 | [`wan-ltx-video`](../profiles/examples/wan-ltx-video/) | `wan22-ti2v-5b` | ~16.9 GB core / ~19.8 GB | Wan 2.2 5B Text/Image-to-Video (TI2V) and Wan 2.1 1.3B T2V (`prefetch: true`) |
 | [`ltx-video`](../profiles/examples/ltx-video/) | `ltx23-t2v` | ~40.0 GB core (FP8) / ~69.8 GB (BF16) | Lightricks LTX-2.3 22B native audio-video (T2V, I2V, optional FLF2V & IA2V audio-driven) + distilled LoRA + 2x spatial upscaler + Gemma 3 12B (`heretic` & `bf16` variants), plus optional LTX-Video 2B lightweight silent workflows |
 | [`ltx25-video`](../profiles/examples/ltx25-video/) | `ltx25-t2v` | ~41.8 GB core (INT8) / ~39.2 GB (NVFP4) / ~71.1 GB (BF16) | Lightricks LTX-2.5 22B native audio-video + Gemma 4 12B encoder + 2x spatial upscaler (T2V, I2V, FLF2V; `heretic` uncensored INT8, `nvfp4` G4, and `bf16` full-precision variants) |
-| [`hunyuan-video`](../profiles/examples/hunyuan-video/) | `hy15-720p-t2v` | ~27.0 GB core (FP16) / ~19.3 GB (FP8) | Tencent HunyuanVideo 1.5 8.3B (`Qwen2.5-VL 7B` + `ByT5` dual text encoders) 720p T2V & I2V, with automatic L4 FP8 CFG-distilled fallback and dedicated `hunyuan-video-fp8` variant |
+| [`hunyuan-video`](../profiles/examples/hunyuan-video/) | `hy15-720p-t2v` | ~27.0 GB core (FP16) / ~19.3 GB (FP8) | HunyuanVideo 1.5 8.3B with 480p previews and 720p fast and fine modes for text-to-video and first-frame image-to-video. The default workflow retains automatic L4 fallback and the `hunyuan-video-fp8` variant. |
 | [`sd-latest`](../profiles/examples/sd-latest/) | `sd35-large` | ~15 GB core / ~22 GB | SD 3.5 Large fp8, TurboX 8-step acceleration, SD 3.5 Medium turbo (gated, optional) |
 | [`qwen-image`](../profiles/examples/qwen-image/) | `qwen21-turbo-t2i` | ~27 GB core / ~43 GB | Qwen-Image 2.1 Turbo T2I, full text-to-image, and Turbo / full image editing; optional shelf: W4A8 enhancer/encoder builds & BF16 encoder (alias-switchable) |
 | [`minimax-h3-image`](../profiles/examples/minimax-h3-image/) | `h3-t2i` | ~44.9 GB core / ~79 GB | MiniMax-H3-Image 33.1B DiT W4A8 (L4-optimized zero-OOM), Qwen3-VL 32B INT8, 6-step native 4K T2I & Multi-Ref Edit; optional shelf (declared-only, alias-switchable): DiT NVFP4/BF16, stock TE BF16, Ultra-Heretic uncensored TE (int8/bf16), 2B–27B enhancer builds & 32B generation tails |
 | [`minimax-h3-video`](../profiles/examples/minimax-h3-video/) | `h3-r2v` | ~42.98 GB core (~34.61 GB L4) / ~54.68 GB full | MiniMax-H3 TriPRISM 8-step TurboFusion (`A100` 80G `--high-mem` → `G4` 96G → `L4` 24G auto-fallback via `dit-triprism-w6a8`; per-GPU `megapixels` via `overrides_by_gpu`; dual selectable video decoders `sol-vae-*` + `video-vae-*`); 6 workflows: Ref2V/I2V/T2V w/ native stereo audio, `h3-extend` (`ColorTransfer` anchor + RelayVSR ×2), `h3-extender-latent` (zero-MP4 latent chaining), `h3-controlnet` Fun ControlNet-Union 2.0 depth/pose/canny V2V; optional shelf (declared-only): Ultra-Heretic uncensored TE (int8/bf16), stock TE BF16, official FL2VA/Ref2VA FP8/INT8/BF16 DiTs, TriPRISM W4A8 & 42-block Tiny, Pika/turbo LoRAs |
 | [`longcat-avatar`](../profiles/examples/longcat-avatar/) | `longcat-avatar-16` | ~21.90 GB core | Meituan LongCat-Video-Avatar 1.6 (13.6B INT8 ConvRot DiT + 8-step DMD/OPSD dual LoRAs + Whisper-large-v3 + Kim_Vocal_2) audio-driven talking-head & digital-human video (`A100` 80G `--high-mem` → `G4` 96G → `L4` 24G auto-fallback with 4-block async streaming prefetch) |
+
+### HunyuanVideo 1.5 modes
+
+Both profiles expose the same modes. Replace `<task>` with `t2v` for text or `i2v` for a first frame.
+The default clip is 121 frames at 24 fps. All modes use Euler sampling with the simple scheduler.
+
+| Workflow | Default size | Steps | CFG | Shift | Weights and acceleration |
+|---|---|---:|---:|---:|---|
+| `hy15-480p-t2v-fast` | 848 × 480 | 4 | 1 | 5 | FP8 CFG-distilled model and LightX2V LoRA |
+| `hy15-480p-i2v-fast` | 848 × 480 | 8 | 1 | 7 | FP8 step-distilled model |
+| `hy15-720p-<task>-fast` | 1280 × 720 | 20 | 6 | 7 | FP16 with caching |
+| `hy15-720p-<task>-fine` | 1280 × 720 | 50 | 6 | 9 for text, 7 for a first frame | FP16 without caching |
+| `hy15-720p-<task>-lora` | 1280 × 720 | 4 | 1 | 5 | Experimental FP16 and LightX2V LoRA, opt-in only |
+
+The three LoRA workflows fetch their [community graphs](https://github.com/kyuz0/amd-strix-halo-comfyui-toolboxes/tree/7e77f04c2926153fdb7265752192a1029503149f/workflows) by URL on request.
+Both experimental HD graphs specify the 480p text-to-video LoRA. HD quality and compatibility need separate GPU verification.
+Choosing 720p fast or fine keeps the FP16 model even on an L4. Allow enough memory and disk space for it.
+These two modes share the same weights for a given task. A plain wake downloads only the original default model, two text encoders and VAE. Image-to-video also needs SigCLIP.
+
+The original `hy15-720p-t2v` and `hy15-720p-i2v` IDs keep their previous model selection.
+On FP16 they use 20 steps at CFG 6 without caching. On L4 or with `hunyuan-video-fp8` they use 50 steps at CFG 1 with the distilled checkpoint, at 480p for text and 720p for a first frame.
+The negative prompt is hidden whenever CFG is 1.
 
 ---
 
@@ -81,6 +103,7 @@ workflows:
 - **`fallback_accelerators`**: Ordered fallback GPU tiers (`L4`, `A100`, `G4`, `T4`, `H100`). When Colab returns `503` or capacity errors, `comfy-gate` reconciles active sessions, retries with jittered backoff, and falls back down the chain (overridable per wake via `POST /_gate/wake` `accelerator`).
 - **`high_mem`**: Boolean (default `false`); passes `--high-mem` to `colab new` for `A100` (80 GB VRAM, `2,039 GB/s`, `~7.2 CU/h`), `T4`, or `CPU` and enables `high_mem`-aware CU accounting.
 - **`model_aliases_by_gpu`**: Maps GPU tier → `{upstream_filename: model_id}` (merged over `model_aliases` inside `build_plan(..., actual_accelerator=...)` once allocation succeeds), so a 24 GB `L4` fallback downloads only its compatible smaller checkpoint (`core: true`) instead of an 80 GB/96 GB tier model.
+- **Workflow `fixed_models`** defaults to `false`. Set it to `true` when a workflow requires specific weights on every GPU. Its declared model dependencies bypass variant `models_map` substitutions and GPU overrides. Its loader filenames bypass profile-wide aliases. Per-workflow widget overrides still apply.
 - **Workflow `overrides_by_gpu`**: Optional per-workflow map of GPU tier → `[{node, widget_index, value}]`, merged over `overrides` inside `build_plan(..., actual_accelerator=...)` (matching keys `(node, widget_index)` overwrite base overrides). Ideal for scaling default `megapixels` or step counts automatically based on the GPU actually allocated.
 - **First-class Precision & Edition Tiers (`variants`) & Optional Style Tags (`tags`)**: A single `profile.yaml` can declare a `variants:` list of derived profiles (e.g. `INT8`, `NVFP4`, `BF16`, or `Heretic` uncensored editions) that share the base directory's workflows and model catalog while swapping weights via `models_map`. `load_all()` expands every variant into a first-class selectable profile sharing the same `family`, automatically populating the two-level cascading model selector on the Wake page, per-GPU queue picker, and Background Upgrade modal without duplicating workflow JSON files. Profiles (and individual variants) may also set an optional `tags:` list (e.g. `["偏写实"]`, `["卡通/二次元"]`) to display specialization tags next to the automatically derived modality badges (`图片`, `视频`, `有声`, `3D`).
 

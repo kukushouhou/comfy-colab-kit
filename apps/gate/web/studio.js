@@ -83,6 +83,7 @@
     _sessStopTimer: null,
     _sessToastTimer: null,
     activeWorkflowId: "",
+    hy15: null,
     widgets: [],
     seedLocked: {},
     uploadedThumbs: {},
@@ -622,6 +623,11 @@
 
   function extractProfileWorkflowChips(prof) {
     const wfs = Array.isArray(prof?.workflows) ? prof.workflows : [];
+    if (wfs.some((w) => w.hy15)) {
+      const labels = isZh() ? ["文生视频 / 首帧图生视频", "480p 快速试片", "720p 快速", "720p 精细"]
+        : ["Text / Image to Video", "480p Preview", "720p Fast", "720p Fine"];
+      return labels.map((label) => ({ label, full: label, mods: ["vid"], opt: false }));
+    }
     const baseCounts = new Map();
     const rawItems = wfs.map((wf) => {
       const full = String(wf?.title || wf?.id || "").trim();
@@ -1906,15 +1912,29 @@
   // ── Header Mode Switch, Timer & Stop Controls ────────────────────────────
   function setMode(nextMode) {
     flushPendingBridgeWrites(false);
+    if (nextMode === "pro" && st.hy15?.isolating) {
+      window.showToast?.(isZh() ? "请先准备好当前项目的模型，再打开高级视图。" : "Prepare the current project before opening Pro.");
+      return;
+    }
+    const previous = st.mode;
     st.mode = nextMode === "pro" ? "pro" : "easy";
     if (st.mode === "pro" && typeof stopEasyAudio === "function") stopEasyAudio();
     try { localStorage.setItem("kit.view_mode", st.mode); } catch (_) { /* ignore */ }
     syncHeaderAndViewport();
     if (st.mode === "easy") {
+      if (previous === "pro" && st.hy15 && !st.hy15.loading) {
+        const bridge = getBridge();
+        const opened = bridge?.getActiveWorkflowId();
+        if (opened && (opened !== st.hy15.proStart ||
+          (opened === st.activeWorkflowId && bridge.getHy15WorkflowId?.() !== opened))) {
+          adoptHy15Workflow(opened);
+        }
+      }
       syncEasyFormFromBridge();
       refreshEasyJobs();
     } else {
       const bridge = getBridge();
+      if (st.hy15 && previous !== "pro") st.hy15.proStart = bridge?.getActiveWorkflowId();
       if (bridge && typeof bridge.setProGraphMode === "function") bridge.setProGraphMode();
     }
     renderOnDemandFetchUi();
@@ -1981,8 +2001,10 @@
     if (isReady) {
       if (frame) {
         frame.classList.add("frame-mounted");
-        frame.classList.toggle("frame-visible", st.mode === "pro");
-        frame.classList.toggle("frame-hidden", st.mode === "easy");
+        const visible = st.mode === "pro" && !st.hy15?.isolating;
+        frame.inert = Boolean(st.hy15?.isolating);
+        frame.classList.toggle("frame-visible", visible);
+        frame.classList.toggle("frame-hidden", !visible);
       }
       if (studioEl) {
         studioEl.hidden = st.mode !== "easy";
@@ -3532,7 +3554,10 @@
   function activeProfileObj() {
     const s = currentStatus();
     const pid = s?.profile || currentSelectedProfileId();
-    return currentProfiles().find((p) => p.id === pid) || currentProfiles()[0] || null;
+    const prof = currentProfiles().find((p) => p.id === pid) || currentProfiles()[0] || null;
+    const gpu = String(s?.accelerator || s?.gpu || "").toUpperCase();
+    const workflows = prof?.workflows_by_gpu?.[gpu];
+    return Array.isArray(workflows) && workflows.length ? { ...prof, workflows } : prof;
   }
 
   function isVideoDecoderWidget(w) {
@@ -3696,7 +3721,7 @@
       let options = {};
       if (widgetName === "image") {
         kind = "image";
-        defaultVal = isLongCat ? "" : "example.png";
+        defaultVal = (isLongCat || wf.hy15) ? "" : "example.png";
       } else if (widgetName === "audio") {
         kind = "audio";
         defaultVal = isLongCat ? "" : "reference_audio.mp3";
@@ -3781,9 +3806,9 @@
         const isH = widgetName === "height" || widgetName === "resize_type.height_1" || /高|height/i.test(rawLbl);
         const isDur = /秒|时长|duration/i.test(rawLbl) || (widgetName === "value_1" && isVideoWf && !isH);
         const isFps = widgetName === "fps" || widgetName === "frame_rate" || /流畅度|帧率|\bfps\b/i.test(rawLbl);
-        if (isW) defaultVal = isVideoWf ? 832 : 1024;
-        else if (isH) defaultVal = isVideoWf ? 480 : 1024;
-        else if (widgetName === "length") defaultVal = 81;
+        if (isW) defaultVal = wf.hy15?.width ?? (isVideoWf ? 832 : 1024);
+        else if (isH) defaultVal = wf.hy15?.height ?? (isVideoWf ? 480 : 1024);
+        else if (widgetName === "length") defaultVal = wf.hy15?.frames ?? 81;
         else if (isFps) defaultVal = 24;
         else if (widgetName === "denoise") defaultVal = 0.75;
         else if (widgetName === "strength") defaultVal = 0.85;
@@ -3860,6 +3885,8 @@
     if (!wfId) return false;
     const s = currentStatus();
     if (!s || s.state !== "ready") return false;
+    const h = st.hy15;
+    if (h?.fetchRequest) return false;
     const fetching = Array.isArray(s.models?.fetching) ? s.models.fetching : [];
     if (fetching.includes(wfId)) return true;
     if (fetching.length > 0) {
@@ -3868,21 +3895,31 @@
       }
       return false;
     }
+    if (h) {
+      h.fetchRequest = wfId;
+      h.fetchFailed = "";
+      renderOnDemandFetchUi();
+    }
     try {
       await gateApi("/_gate/fetch", { method: "POST", body: JSON.stringify({ workflows: [wfId] }) });
+      if (h && (h !== st.hy15 || !currentStatus()?.models?.on_demand?.includes(wfId))) return true;
       st.graphBannerDismissed = false;
       st._dismissedFetchError = "";
       st._pendingLoadWfAfterFetch = wfId;
       st._activeFetchingWf = wfId;
-      if (s.models) {
-        s.models.fetching = Array.from(new Set([...(s.models.fetching || []), wfId]));
-        s.models.fetch_error = "";
+      const models = h ? currentStatus().models : s.models;
+      if (models) {
+        models.fetching = Array.from(new Set([...(models.fetching || []), wfId]));
+        models.fetch_error = "";
+        if (h) st._prevFetchingCount = models.fetching.length;
       }
       renderWorkflowTabs();
       renderOnDemandFetchUi();
       return true;
     } catch (e) {
+      if (h && h !== st.hy15) return false;
       const msg = String(e?.message || "");
+      if (h && !/fetch_in_progress|409/i.test(msg)) h.fetchFailed = wfId;
       if (typeof window.showToast === "function") {
         if (/fetch_in_progress|409/i.test(msg)) {
           window.showToast(isZh() ? "已有其他补充模型正在下载中，请稍候完成后再试" : "Another model download is already in progress");
@@ -3891,6 +3928,60 @@
         }
       }
       return false;
+    } finally {
+      if (h && h === st.hy15) {
+        h.fetchRequest = "";
+        renderOnDemandFetchUi();
+      }
+    }
+  }
+
+  function renderHy15Download(wf, card, prog, pending, downloading, failed) {
+    const h = st.hy15;
+    const zh = isZh();
+    const ready = hy15CanWrite(getBridge(), wf.id);
+    const starting = h.fetchRequest === wf.id;
+    const state = downloading || starting ? (zh ? "下载中，尚未运行" : "Downloading")
+      : failed ? (zh ? "下载失败，尚未运行" : "Download failed")
+      : pending ? (zh ? "需下载模型，尚未运行" : "Download required")
+      : h.loadError ? (zh ? "加载失败，尚未运行" : "Could not load")
+      : !ready ? (zh ? "准备中，尚未运行" : "Preparing") : "";
+    h.planState = state ? (zh ? `计划参数 · ${state}` : `Planned settings · ${state}`) : "";
+    const stateEl = $("hy15-plan-state");
+    if (stateEl) stateEl.textContent = h.planState;
+    card.hidden = st.mode !== "easy" || ready || (!pending && !downloading && !h.loadError);
+    if (card.hidden) {
+      card.innerHTML = "";
+    } else if (downloading || starting) {
+      const pct = downloading ? prog.pct : 0;
+      card.className = "easy-fetch-card downloading";
+      card.innerHTML = `<div class="easy-fetch-title">${zh ? `正在下载模型 ${pct}%，完成后请点「运行」。` : `Downloading ${pct}%. Click Run when ready.`}</div>
+        <div class="kit-fetch-prog-track"><div class="kit-fetch-prog-fill" style="width:${pct}%"></div></div>
+        <div class="easy-fetch-meta">${downloading ? esc([`${prog.doneGb} / ${prog.totalGb} GB`, prog.rateTxt, prog.etaTxt].filter(Boolean).join(" · ")) : ""}</div>`;
+    } else {
+      const retry = failed || h.loadError;
+      const msg = h.loadError
+        ? (zh ? "当前模式未能加载，视频尚未生成。请重试，若刚升级过，请重新启动显卡会话。" : "Could not load this mode. Retry or restart the GPU session after an upgrade.")
+        : failed ? (zh ? "下载未完成，视频尚未生成。请重试。" : "Download failed. No video generated. Please retry.")
+        : (zh ? "当前模式需要下载模型。下载完成后，点击「运行」生成视频。" : "Download the model first. Click Run when ready to generate a video.");
+      card.className = "easy-fetch-card" + (retry ? " error" : "");
+      card.innerHTML = `<div class="easy-fetch-head"><span class="easy-fetch-title">${msg}</span>
+        <button type="button" class="kit-fetch-btn" id="easy-fetch-${retry ? "retry" : "start"}-btn">${retry ? (zh ? "重试" : "Retry") : (zh ? "立即下载" : "Download")}</button></div>`;
+      card.querySelector("button").onclick = () => pending ? triggerOnDemandFetch(wf.id) : selectEasyWorkflow(wf.id);
+    }
+    if (st.submitting || st.mode !== "easy") return;
+    const staging = h.spec?.task === "i2v" && h.imageRequest;
+    const run = $("easy-run-btn");
+    if (run) {
+      run.disabled = Boolean(!ready || staging);
+      run.textContent = zh ? "运行" : "Run";
+    }
+    // The collapsed mobile bar is never shown alongside the download card.
+    const mobile = $("easy-mobile-run");
+    if (mobile) {
+      mobile.disabled = Boolean(starting || downloading || (!pending && (!ready || staging)));
+      mobile.textContent = starting || downloading ? `${downloading ? prog.pct : 0}%`
+        : failed ? (zh ? "重试" : "Retry") : pending ? (zh ? "下载" : "Download") : (zh ? "运行" : "Run");
     }
   }
 
@@ -3919,7 +4010,11 @@
     const prog = computeFetchProgress(s, fetchingWf);
 
     // 1. Easy Studio Fetch Card & Run Button sync
-    if (easyCard) {
+    if (easyCard && curWf && st.hy15) {
+      const failed = st.hy15.fetchFailed === curWf.id || (fetchErr && st._lastFailedFetchWf === curWf.id);
+      renderHy15Download(curWf, easyCard, prog, onDemand.includes(curWf.id),
+        fetching.includes(curWf.id), onDemand.includes(curWf.id) && failed);
+    } else if (easyCard) {
       const curIsFetching = Boolean(curWf && fetching.includes(curWf.id));
       const curIsPending = Boolean(curWf && onDemand.includes(curWf.id));
       const curHasError = Boolean(curWf && curIsPending && fetchErr && (!st._lastFailedFetchWf || st._lastFailedFetchWf === curWf.id));
@@ -4005,7 +4100,8 @@
         proBanner.innerHTML = "";
       } else {
         proBanner.hidden = false;
-        proBanner.className = "pro-fetch-banner" + (fetching.length === 0 && hasVisibleErr ? " error" : "");
+        proBanner.className = "pro-fetch-banner" + (wfs.some((w) => w.hy15) ? " hy15-banner" : "")
+          + (fetching.length === 0 && hasVisibleErr ? " error" : "");
         if (fetching.length > 0) {
           const wfName = wfShortTitle(fetchingWf);
           const extra = [
@@ -4021,7 +4117,7 @@
             <div class="kit-fetch-prog-track"><div class="kit-fetch-prog-fill" style="width:${prog.pct}%"></div></div>
           `;
         } else if (hasVisibleErr) {
-          const retryId = st._lastFailedFetchWf || (pendingWfs[0] && pendingWfs[0].id) || "";
+          const retryId = st._lastFailedFetchWf || (!st.hy15 && pendingWfs[0]?.id) || "";
           proBanner.innerHTML = `
             <div class="pro-fetch-row">
               <span class="easy-fetch-err-txt">${esc(isZh() ? `补充模型下载失败：${fetchErr}` : `Model download failed: ${fetchErr}`)}</span>
@@ -4071,6 +4167,194 @@
     }
   }
 
+  function hy15Workflow(prof, task, mode) {
+    // The catalog emits HY metadata as a complete set only. For custom or
+    // incomplete model lists we keep the ordinary workflow picker.
+    return prof.workflows.find((w) => w.hy15?.task === task && w.hy15.mode === mode);
+  }
+
+  function hy15Default(prof) {
+    const s = currentStatus();
+    const gpu = String(s?.accelerator || s?.gpu || prof.accelerator || "").toUpperCase();
+    const preview = gpu === "L4" || prof.id === "hunyuan-video-fp8";
+    return hy15Workflow(prof, "t2v", preview ? "preview" : "fast");
+  }
+
+  function adoptHy15Workflow(id) {
+    const prof = activeProfileObj();
+    const wf = prof?.workflows?.find((w) => w.id === id);
+    if (!wf || !hy15Default(prof) || (!wf.hy15 && !/^hy15-720p-(t2v|i2v)$/.test(id))) return;
+    // Filenames alone do not identify configured modes. Preserve a manually
+    // opened legacy graph or an old same-name file as the user's native graph.
+    const native = !wf.hy15 || getBridge()?.getHy15WorkflowId?.() !== id;
+    if (!st.hy15) renderWorkflowTabs();
+    st.hy15.nativeId = native ? id : "";
+    st.activeWorkflowId = id;
+    renderWorkflowTabs();
+    st.hy15.opened = id;
+    st.hy15.reload = false;
+    st.easyFormWarn = "";
+    st.missingReqSlotKey = "";
+  }
+
+  function hy15GraphMatches(bridge, id) {
+    // A pending download leaves the previous canvas in place. Its filename
+    // may match a preset even after we have left an unmarked native graph.
+    return bridge.getActiveWorkflowId() === id &&
+      (st.hy15.nativeId === id || bridge.getHy15WorkflowId?.() === id);
+  }
+
+  function hy15CanWrite(bridge, id) {
+    const h = st.hy15;
+    const s = currentStatus();
+    return Boolean(h && h.readyId === id && id === st.activeWorkflowId && !h.loading &&
+      s?.state === "ready" && !s.private_task_gate?.locked && h.project === currentActiveProjectId() &&
+      !s.models?.on_demand?.includes(id) && !s.models?.fetching?.includes(id) &&
+      bridge?.isReady() && hy15GraphMatches(bridge, id));
+  }
+
+  // Only creative inputs follow a task or tier change. The graph owns the
+  // checkpoint, sampler and acceleration parameters, including edits in Pro.
+  function hy15Field(w) {
+    if (isPrimaryPromptWidget(w)) return "prompt";
+    if (isNegativePromptWidget(w)) return "negative";
+    if (w.kind === "image" || w.kind === "seed") return w.kind;
+    if (isFrameLengthWidget(w, true)) return "frames";
+    return "";
+  }
+
+  function hy15LiveSettings(plan, bridge) {
+    const t2v = plan.task === "t2v";
+    const nodes = bridge.readActiveNodeWidgets?.({
+      UNETLoader: 12, BasicScheduler: t2v ? 128 : 126, CFGGuider: t2v ? 131 : 129,
+      ModelSamplingSD3: t2v ? 132 : 130, KSamplerSelect: t2v ? 130 : 128,
+      EasyCache: 105, LoraLoaderModelOnly: t2v ? 148 : 142, CreateVideo: 101, RandomNoise: t2v ? 129 : 127,
+    });
+    // Older bridges can still run the native graph; keep the catalog settings
+    // until the frame reloads with support for reading the hidden widgets.
+    if (!nodes) return plan;
+    const model = nodes.UNETLoader?.unet_name;
+    const cache = nodes.EasyCache;
+    const lora = nodes.LoraLoaderModelOnly;
+    return {
+      ...plan, model, precision: model === plan.model ? plan.precision : detectPrecisionTag(model),
+      steps: nodes.BasicScheduler?.steps,
+      scheduler: nodes.BasicScheduler?.scheduler,
+      sampler: nodes.KSamplerSelect?.sampler_name,
+      cfg: nodes.CFGGuider?.cfg,
+      shift: nodes.ModelSamplingSD3?.shift,
+      fps: nodes.CreateVideo?.fps,
+      cache: Boolean(cache), cache_threshold: cache?.reuse_threshold,
+      cache_start: cache?.start_percent, cache_end: cache?.end_percent,
+      lora: !lora || lora.strength_model === 0 ? "" : lora.lora_name,
+      lora_strength: lora?.strength_model,
+      seedMode: nodes.RandomNoise?.control_after_generate,
+    };
+  }
+
+  function syncHy15Form(wf, bridge, waiting) {
+    const h = st.hy15;
+    const id = wf.id;
+    const native = h.nativeId === id;
+    const plan = native ? { task: id.includes("-i2v") ? "i2v" : "t2v", mode: "native" } : wf.hy15;
+    const canLoad = !waiting && !h.loading && bridge?.isReady();
+    const live = canLoad && !h.reload && hy15GraphMatches(bridge, id);
+    const readBack = live && (h.readyId === id || h.opened === id);
+    const spec = live ? hy15LiveSettings(plan, bridge) : plan;
+    const inputs = wf.app_inputs.slice();
+    // All HY 1.5 templates keep the negative encoder wired, including the
+    // distilled variants where it is omitted from the App controls by default.
+    if (live && !inputs.some(([nid]) => String(nid) === "93")) inputs.push([93, "text", "不想出现的内容"]);
+    const widgets = live ? bridge.readPromotedInputs(inputs, { explicitOnly: true }) : fallbackInputsFromProfile(wf);
+    const width = widgets.find(isWidthWidget);
+    const height = widgets.find(isHeightWidget);
+    const prevWidth = st.widgets.find(isWidthWidget);
+    const prevHeight = st.widgets.find(isHeightWidget);
+    if (native) spec.resolution = /_480p_/i.test(spec.model || "") ? "480p" : "720p";
+    const res = spec.resolution;
+    const manualSize = readBack && width && height && (h.opened === id
+      ? width.value !== spec.width || height.value !== spec.height
+      : width.value !== prevWidth?.value || height.value !== prevHeight?.value);
+    if (manualSize) h.custom[res] = [width.value, height.value];
+    const tier = getDimensionClarityTiers(true, 16, spec).find((t) => t.id === (res === "480p" ? "sd" : "hd"));
+    // With no explicit size choice, keep the actual per-GPU graph defaults.
+    const dims = h.custom[res] || tier.dims[h.ratio];
+    const apply = (w, val) => {
+      if (val === undefined || val === w.value) return;
+      w.value = val;
+      if (live) writeWidgetToBridge(bridge, w, val);
+    };
+    if (!readBack && dims && width && height) {
+      apply(width, dims[0]);
+      apply(height, dims[1]);
+    }
+    for (const w of widgets) {
+      const field = hy15Field(w);
+      if (!field) continue;
+      const key = `${w.nodeId}:${w.widgetName}`;
+      if (!readBack) apply(w, h.values[field]);
+      if (field === "image" && readBack && w.value !== h.values.image) {
+        clearSlotUploadedThumb(key);
+        h.imageRequest = null;
+      }
+      if (field === "seed") {
+        if ((readBack || !h.seedMode) && spec.seedMode) h.seedMode = spec.seedMode;
+        st.seedLocked[key] = Boolean(h.seedMode && h.seedMode !== "randomize");
+        if (live && !readBack && spec.seedMode && h.seedMode !== spec.seedMode) {
+          bridge.writeWidgetValue(w.nodeId, "control_after_generate", h.seedMode);
+        }
+      }
+      // Keep explicit edits (including empty strings), not the default duration
+      // from a different GPU or task. Pro changes are read back from the canvas.
+      const previous = st.widgets.find((item) => hy15Field(item) === field);
+      if (live && (field !== "frames" || (readBack && w.value !== previous?.value))) h.values[field] = w.value;
+    }
+    h.spec = spec;
+    h.waiting = waiting;
+    // Linked inputs are absent from the editable form. The native graph still
+    // supplies their values and can be submitted without reloading anything.
+    h.readyId = live ? id : "";
+    if (live) h.opened = "";
+    h.loadError = false;
+    st.widgets = widgets;
+    if (h.isolating && live) {
+      h.isolating = false;
+      syncHeaderAndViewport();
+      if (st.mode === "pro") bridge.setProGraphMode();
+    }
+    if (canLoad && !live && (st.mode === "easy" || h.isolating)) {
+      // There is only one Comfy canvas. Finish the current load before loading
+      // the latest selection, never applying the draft to an intermediate graph.
+      h.loading = id;
+      h.reload = false;
+      bridge.loadWorkflow(id, {
+        requireHy15: !native,
+        isCurrentWorkflow: () => h === st.hy15 && st.activeWorkflowId === id && getBridge() === bridge,
+      }).then((loaded) => {
+        if (h !== st.hy15) return;
+        h.loading = "";
+        if (loaded !== false && bridge === getBridge() && !hy15GraphMatches(bridge, id) && st.activeWorkflowId === id) {
+          h.loadError = true;
+          renderOnDemandFetchUi();
+        } else {
+          syncEasyFormFromBridge();
+        }
+      }).catch(() => {
+        if (h !== st.hy15) return;
+        h.loading = "";
+        if (st.activeWorkflowId !== id) return syncEasyFormFromBridge();
+        h.loadError = true;
+        if (h.isolating) {
+          st.mode = "easy";
+          syncHeaderAndViewport();
+        }
+        renderOnDemandFetchUi();
+      });
+    }
+    renderEasyControls();
+    renderOnDemandFetchUi();
+  }
+
   function renderWorkflowTabs() {
     const tabsEl = $("easy-wf-tabs");
     if (!tabsEl) return;
@@ -4083,13 +4367,30 @@
     const onDemand = new Set(s?.models?.on_demand || []);
     const fetching = new Set(s?.models?.fetching || []);
     const fetchErr = String(s?.models?.fetch_error || "").trim();
-    const wfs = prof.workflows;
+    let wfs = prof.workflows;
+    const hyDefault = hy15Default(prof);
+    tabsEl.classList.toggle("hy15-tabs", Boolean(hyDefault));
+    if (hyDefault) {
+      st.hy15 ||= { project: currentActiveProjectId(), values: {}, custom: {}, hdMode: "fast" };
+      const native = st.hy15.nativeId && st.hy15.nativeId === st.activeWorkflowId;
+      const current = wfs.find((w) => w.id === st.activeWorkflowId && (w.hy15 || native)) || hyDefault;
+      st.activeWorkflowId = current.id;
+      const { task, mode } = native
+        ? { task: current.id.includes("-i2v") ? "i2v" : "t2v", mode: "fast" } : current.hy15;
+      if (mode === "fast" || mode === "fine") st.hy15.hdMode = mode;
+      wfs = ["t2v", "i2v"].map((t) => t === task ? { ...current, hy15: { task } } : hy15Workflow(prof, t, mode === "lora" ? "fast" : mode));
+    }
     if (!st.activeWorkflowId || !wfs.some((w) => w.id === st.activeWorkflowId)) {
       const firstReady = wfs.find((w) => !w.optional) || wfs[0];
       st.activeWorkflowId = (firstReady && firstReady.id) || "";
     }
     const dlProg = computeFetchProgress(s, wfs.find((w) => fetching.has(w.id)));
     tabsEl.innerHTML = wfs.map((w) => {
+      if (w.hy15) {
+        const active = w.id === st.activeWorkflowId;
+        const label = w.hy15.task === "t2v" ? (isZh() ? "文生视频" : "Text to Video") : (isZh() ? "首帧图生视频" : "Image to Video");
+        return `<button type="button" role="tab" aria-selected="${active}" class="easy-wf-tab ${active ? "active" : ""}" data-wf="${esc(w.id)}">${label}</button>`;
+      }
       const shortTitle = wfShortTitle(w);
       const isFetching = fetching.has(w.id);
       const needFetch = onDemand.has(w.id);
@@ -4103,7 +4404,10 @@
     }).join("");
 
     tabsEl.querySelectorAll(".easy-wf-tab").forEach((btn) => {
-      btn.onclick = () => selectEasyWorkflow(btn.dataset.wf);
+      btn.onclick = () => {
+        if (st.hy15 && btn.dataset.wf === st.activeWorkflowId) return;
+        selectEasyWorkflow(btn.dataset.wf);
+      };
     });
 
     const mobWf = $("easy-mobile-wf");
@@ -4115,7 +4419,9 @@
 
   async function selectEasyWorkflow(wfId, pendingUpload = null) {
     if (!wfId) return;
+    if (st.hy15 && wfId === st.activeWorkflowId && !pendingUpload && !st.hy15.loadError && st.hy15.nativeId !== wfId) return;
     flushPendingBridgeWrites(st.mode === "easy");
+    if (st.hy15) st.hy15.nativeId = "";
     st.activeWorkflowId = wfId;
     st.easyFormWarn = "";
     st.missingReqSlotKey = "";
@@ -4129,6 +4435,12 @@
     const onDemand = s?.models?.on_demand || [];
     const fetching = s?.models?.fetching || [];
     const needsModels = onDemand.includes(wfId) || fetching.includes(wfId);
+    if (st.hy15) {
+      st.hy15.opened = "";
+      st.hy15.reload = Boolean(st.hy15.loadError || st.hy15.isolating);
+      syncEasyFormFromBridge();
+      return;
+    }
     if (needsModels) {
       // Show pending download card (or live progress if already fetching) without loading missing-model graph into ComfyUI
       renderOnDemandFetchUi();
@@ -4160,6 +4472,10 @@
     const wfWaitingModels = onDemand.includes(wf.id) || fetching.includes(wf.id);
 
     const bridge = getBridge();
+    if (wf.hy15 || st.hy15?.nativeId === wf.id) {
+      syncHy15Form(wf, bridge, wfWaitingModels);
+      return;
+    }
     const isBridgeReady = Boolean(bridge && bridge.isReady());
     if (isBridgeReady && !wfWaitingModels) {
       const bridgeWf = bridge.getActiveWorkflowId();
@@ -4254,6 +4570,7 @@
     const ready = Boolean(bridge && bridge.isReady());
     const bridgeWf = ready ? (bridge.getActiveWorkflowId() || st.activeWorkflowId || "") : "";
     for (const { wfId, w, val, editKey } of entries) {
+      if (st.hy15 && !hy15CanWrite(bridge, wfId)) continue;
       const sameWf = !bridgeWf || !wfId || bridgeWf === wfId;
       if (ready && sameWf && writeWidgetToBridge(bridge, w, val, skipRedraw)) {
         delete st.preBridgeEdits[editKey];
@@ -4277,6 +4594,14 @@
     const mobInput = $("easy-mobile-prompt");
     if (mobInput && isPrimaryPromptWidget(w)) {
       mobInput.value = String(val || "");
+    }
+    if (st.hy15) {
+      const field = hy15Field(w);
+      if (field) st.hy15.values[field] = val;
+      if (!hy15CanWrite(getBridge(), wfId)) {
+        if (rerender) renderEasyControls();
+        return;
+      }
     }
     if (debounceText && !rerender) {
       st.preBridgeEdits[editKey] = val;
@@ -4408,10 +4733,10 @@
     return Boolean(w && w.kind === "multiline" && !isNegativePromptWidget(w));
   }
 
-  async function uploadFileToComfy(file) {
+  async function uploadFileToComfy(file, overwrite = true) {
     const fd = new FormData();
     fd.append("image", file, file.name);
-    fd.append("overwrite", "true");
+    fd.append("overwrite", String(overwrite));
     const r = await fetch("/upload/image", { method: "POST", body: fd });
     const j = await r.json().catch(() => ({}));
     if (r.status === 423 && window.kitProjects?.handleLockedError) {
@@ -4501,8 +4826,85 @@
     return sha10 ? `ref_${sha10}_${rawName}` : `ref_${rawName}`;
   }
 
+  function readHy15ImageSize(url) {
+    return new Promise((resolve) => {
+      if (typeof Image === "undefined") return resolve(null);
+      const image = new Image();
+      const finish = (size) => {
+        clearTimeout(timer);
+        image.onload = image.onerror = null;
+        resolve(size);
+      };
+      // A missing thumbnail must not permanently block a valid staged input.
+      const timer = setTimeout(() => finish(null), 8000);
+      image.onload = () => finish(image.naturalWidth && image.naturalHeight
+        ? { w: image.naturalWidth, h: image.naturalHeight } : null);
+      image.onerror = () => finish(null);
+      image.src = url;
+    });
+  }
+
+  async function setHy15Reference(mw, { file, asset }) {
+    const h = st.hy15;
+    const request = {};
+    const key = `${mw.nodeId}:${mw.widgetName}`;
+    h.imageRequest = request;
+    const current = () => h === st.hy15 && h.imageRequest === request && h.project === currentActiveProjectId();
+    renderOnDemandFetchUi();
+    let localUrl = "";
+    try {
+      const id = asset?.id || asset?.assetId;
+      let name, url, dims;
+      if (file) {
+        if (file.type && !file.type.startsWith("image/")) throw new Error(isZh() ? "请先选择一张图片。" : "Choose an image.");
+        url = localUrl = URL.createObjectURL(file);
+        dims = await readHy15ImageSize(url);
+        if (!current()) return false;
+        if (!dims) throw new Error(isZh() ? "图片没能打开，请换一张再试。" : "Could not open that image. Choose another.");
+        // Ask ComfyUI to disambiguate duplicate filenames. A late upload must
+        // not overwrite the bytes referenced by a more recent selection.
+        name = await uploadFileToComfy(file, false);
+      } else {
+        const result = asset.src === "comfy" ? { name: asset.filename }
+          : await gateApi(`/_gate/archive/assets/${encodeURIComponent(id)}/stage_input`, { method: "POST" });
+        if (!current()) return false;
+        name = result.name || computeOptimisticStagedName(asset);
+        url = result.thumb_url || asset.thumb_url || asset.thumbUrl || asset.url || asset.assetUrl
+          || `/_gate/archive/assets/${encodeURIComponent(id)}`;
+        dims = st.refDimsCache[url]?.w ? st.refDimsCache[url] : await readHy15ImageSize(url);
+      }
+      if (!current()) return false;
+      // A failed remote size probe leaves the current dimensions intact.
+      st.refDimsCache[url] = dims || "failed";
+      setSlotUploadedThumb(key, url);
+      localUrl = "";
+      h.values.image = name;
+      // The user can move between tiers or tasks while the server copies the image.
+      // Use the new slot when present, otherwise retain it for the next image task.
+      const slot = st.widgets.find((w) => w.kind === "image");
+      if (slot) {
+        st.openAssetSlotIdx = st.mobilePickerSlotIdx = -1;
+        st.easyFormWarn = st.missingReqSlotKey = "";
+        if (!h.custom[h.spec.resolution]) h.ratio = "ref";
+        setWidgetVal(slot, name, true);
+      }
+      if (file) refreshAssetLibrary();
+      return true;
+    } catch (err) {
+      if (current()) window.showToast?.(err.message);
+      return false;
+    } finally {
+      if (localUrl) URL.revokeObjectURL(localUrl);
+      if (current()) {
+        h.imageRequest = null;
+        renderOnDemandFetchUi();
+      }
+    }
+  }
+
   async function applyArchivedAssetToWidget(mw, asset) {
     if (!mw || !asset) return;
+    if (st.hy15) return setHy15Reference(mw, { asset });
     const wkey = `${mw.nodeId}:${mw.widgetName}`;
     const rawUrl = asset.url || asset.assetUrl || `/_gate/archive/assets/${encodeURIComponent(asset.id || asset.assetId)}`;
     // 音频槽位的“缩略图”就是试听与波形的数据源，必须指向原始音频而不是封面图
@@ -4760,9 +5162,11 @@
     const cached = st.refDimsCache[url];
     if (cached && cached.w > 0 && cached.h > 0) return cached;
     if (cached === undefined && typeof Image !== "undefined") {
-      st.refDimsCache[url] = "loading";
+      const cache = st.refDimsCache;
+      cache[url] = "loading";
       const img = new Image();
       img.onload = () => {
+        if (cache !== st.refDimsCache) return;
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           st.refDimsCache[url] = { w: img.naturalWidth, h: img.naturalHeight };
           // Avoid wiping an in-progress text edit / IME composition; the size is applied on the next render or at Run.
@@ -4775,16 +5179,16 @@
         }
       };
       // Tradeoff note: a failed probe only disables auto-follow for this image (keeps current size); never blocks Run.
-      img.onerror = () => { st.refDimsCache[url] = "failed"; };
+      img.onerror = () => { cache[url] = "failed"; };
       img.src = url;
     }
     return null;
   }
 
-  function computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW) {
+  function computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW, preserveRatio = false) {
     const base = tierObj.dims["1:1"] || [1024, 1024];
     const area = base[0] * base[1];
-    const r = Math.min(3, Math.max(1 / 3, refDims.w / refDims.h));
+    const r = preserveRatio ? refDims.w / refDims.h : Math.min(3, Math.max(1 / 3, refDims.w / refDims.h));
     const wRaw = Math.sqrt(area * r);
     return [
       snapDimToStep(wRaw, alignStep, widthW.options.min ?? 64, widthW.options.max ?? 8192),
@@ -5021,15 +5425,16 @@
     c.globalAlpha = 1;
   }
 
-  function getDimensionClarityTiers(isVideoWf, alignStep) {
+  function getDimensionClarityTiers(isVideoWf, alignStep, hy15 = null) {
     if (isVideoWf) {
       const hdShort = alignStep >= 32 ? 704 : 720;
+      const sdWidth = hy15?.resolution === "480p" ? (hy15.width ?? 848) : 832;
       return [
         {
           id: "sd",
           title: isZh() ? "流畅标清" : "Standard 480p",
           sub: isZh() ? "480p · 省显存速度快" : "Faster & lower VRAM",
-          dims: { "16:9": [832, 480], "9:16": [480, 832], "1:1": [640, 640], "4:3": [736, 544], "3:4": [544, 736] },
+          dims: { "16:9": [sdWidth, 480], "9:16": [480, sdWidth], "1:1": [640, 640], "4:3": [736, 544], "3:4": [544, 736] },
         },
         {
           id: "hd",
@@ -5182,19 +5587,104 @@
     return base;
   }
 
+  function hy15ModeHtml(prof, wf, spec, width, height, frames) {
+    const zh = isZh();
+    const preview = spec.mode === "preview";
+    const native = spec.mode === "native";
+    const open = Boolean(st.hy15.details);
+    const advanced = zh ? "由高级视图控制" : "Set in Pro";
+    const steps = (n) => n == null ? advanced : zh ? `${n} 步` : `${n} steps`;
+    const technology = (p) => {
+      const items = [steps(p.steps)];
+      if (p.lora && p.lora_strength !== 0) items.push(/lightx2v/i.test(p.lora) ? "LightX2V LoRA" : "LoRA");
+      if (/step_distilled/i.test(p.model)) items.push(zh ? "步数蒸馏" : "Step distillation");
+      if (p.cache) items.push("EasyCache");
+      if (items.length === 1) items.push(zh ? "关闭缓存" : "Cache off");
+      return items.join(" · ");
+    };
+    const cards = ["fast", "fine"].map((mode) => {
+      const fast = mode === "fast";
+      const active = spec.mode === mode || (fast && spec.mode === "lora");
+      const target = active ? wf : hy15Workflow(prof, spec.task, mode);
+      const p = active ? spec : target.hy15;
+      const title = fast ? (zh ? "快速生成" : "Fast") : (zh ? "精细生成" : "Fine");
+      const note = p.lora && p.lora_strength !== 0
+        ? (zh ? "用加速权重减少步数，动作可能不连贯。" : "Fewer steps, motion may be less smooth.")
+        : p.cache
+          ? (zh ? "相近步骤复用结果，快速运动可能丢细节。" : "Reuses similar steps. Fast motion may lose detail.")
+          : (zh ? "逐步计算，适合复杂动作和细节，耗时更长。" : "Computes every step. More time for motion and detail.");
+      return `<button type="button" class="easy-mode-card ${active ? "active" : ""}" data-hy15-mode="${esc(target.id)}" aria-pressed="${active}">
+        <span class="easy-card-title">${title}</span><span class="hy15-tech">${esc(technology(p))}</span>
+        <span class="easy-card-sub">${note}</span></button>`;
+    }).join("");
+    const previewNote = spec.lora && spec.lora_strength !== 0
+      ? (zh ? "用加速权重减少步数，方便先看构图。细节可能简化。" : "Preview framing in fewer steps. Detail may be simplified.")
+      : /step_distilled/i.test(spec.model)
+        ? (zh ? "用专门训练的模型减少计算步数，方便先看动作。画面纹理可能减少。" : "Preview motion with a distilled model. Textures may be softer.")
+        : (zh ? "适合先看构图和动作，细节可能简化。" : "Preview framing and motion. Detail may be simplified.");
+    const type = /cfg_distilled/i.test(spec.model) ? (zh ? "引导蒸馏" : "CFG distilled")
+      : /step_distilled/i.test(spec.model) ? (zh ? "步数蒸馏" : "Step distilled") : (zh ? "标准" : "Standard");
+    const task = spec.task === "t2v" ? (zh ? "文生视频" : "Text to Video") : (zh ? "首帧图生视频" : "Image to Video");
+    const model = spec.model && spec.precision && spec.model === wf.hy15?.model && !native
+      ? [zh ? "混元视频 1.5" : "HunyuanVideo 1.5", task, type, spec.precision].join(" · ")
+      : spec.model || advanced;
+    const sampler = spec.sampler === "euler" ? "Euler" : spec.sampler;
+    const lora = spec.lora_strength === 0 ? "" : (/lightx2v/i.test(spec.lora) ? "LightX2V" : spec.lora);
+    const strength = Number.isInteger(spec.lora_strength) ? spec.lora_strength.toFixed(1) : spec.lora_strength ?? advanced;
+    const row = (label, val, full = false) => `<div class="${full ? "wide" : ""}"><dt>${label}</dt><dd>${esc(val ?? advanced)}</dd></div>`;
+    const percent = (v) => `${Number((v * 100).toFixed(3))}%`;
+    const negative = spec.cfg == null ? advanced : Number(spec.cfg) === 1
+      ? (zh ? "不参与本次生成。引导强度为 1，切回支持此设置的模式可继续编辑。" : "Unused at CFG 1. Switch back to a supported mode to edit.")
+      : st.widgets.some(isNegativePromptWidget) ? (zh ? "支持，填写后生效" : "Active when filled") : advanced;
+    const dimensions = width == null || height == null ? advanced : `${width}×${height}`;
+    const length = frames == null ? advanced : `${frames}${zh ? "帧" : " frames"}`;
+    const rate = spec.fps == null ? advanced : `${spec.fps}fps`;
+    return `<div class="easy-field hy15-mode">
+      <div class="easy-field-head">
+        <div class="easy-lbl">${native ? (zh ? "高级设置" : "Pro settings") : preview ? (zh ? "快速预览" : "Quick preview") : (zh ? "生成模式" : "Generation mode")}
+          ${preview || native ? `<span class="hy15-tech">${esc(technology(spec))}</span>` : ""}</div>
+        <button type="button" class="hy15-details-toggle" id="hy15-details-toggle" aria-controls="hy15-details" aria-expanded="${open}">
+          ${open ? (zh ? "收起详情 ▴" : "Hide details ▴") : (zh ? "参数详情 ▾" : "Parameters ▾")}</button>
+      </div>
+      ${preview ? `<div class="easy-card-sub">${previewNote}</div>` : `<div class="easy-mode-grid">${cards}</div>`}
+      <div id="hy15-details" ${open ? "" : "hidden"}>
+        <div id="hy15-plan-state" role="status">${esc(st.hy15.planState)}</div>
+        <dl>
+          ${row(zh ? "主模型" : "Model", model, true)}
+          ${row(zh ? "输出规格" : "Output", `${dimensions} / ${length} / ${rate}`, true)}
+          ${row(zh ? "采样器 / 调度" : "Sampler / Schedule", `${sampler ?? advanced} / ${spec.scheduler ?? advanced}`)}
+          ${row(zh ? "采样步数" : "Steps", steps(spec.steps))}
+          ${row(zh ? "引导强度 CFG" : "CFG", spec.cfg)}
+          ${row(zh ? "采样偏移 Shift" : "Shift", spec.shift)}
+          ${row(zh ? "加速权重 LoRA" : "LoRA", lora == null ? advanced : lora ? `${lora} · ${zh ? "强度" : "Strength"} ${strength}` : (zh ? "未使用" : "None"))}
+          ${row(zh ? "缓存 EasyCache" : "EasyCache", spec.cache ? (zh ? "开启" : "On") : (zh ? "关闭" : "Off"))}
+          ${spec.cache ? row(zh ? "复用阈值" : "Reuse threshold", spec.cache_threshold == null ? advanced : Number(spec.cache_threshold).toLocaleString("en", {minimumFractionDigits: 2, maximumFractionDigits: 8}))
+            + row(zh ? "允许复用的区间" : "Reuse interval", spec.cache_start == null || spec.cache_end == null ? advanced : `${percent(spec.cache_start)} – ${percent(spec.cache_end)}`) : ""}
+          ${row(zh ? "不想出现的内容" : "Negative prompt", negative, true)}
+        </dl>
+      </div>
+    </div>`;
+  }
+
   function renderEasyControls() {
     const formEl = $("easy-form-scroll");
     if (!formEl) return;
 
     const prof = activeProfileObj();
     const curWf = prof?.workflows?.find((w) => w.id === st.activeWorkflowId) || prof?.workflows?.[0] || null;
+    const hy = st.hy15;
+    const hySpec = hy?.spec;
+    const seedSequence = hy?.seedMode === "increment" ? (isZh() ? "每次递增" : "Increment")
+      : hy?.seedMode === "decrement" ? (isZh() ? "每次递减" : "Decrement") : "";
+    formEl.classList.toggle("hy15-form", Boolean(hySpec));
     const isVideoWf = isVideoWorkflowContext(prof, curWf, st.widgets);
     const mediaWidgets = st.widgets.filter(isMediaWidget);
     const enhancerWidget = st.widgets.find(isEnhancerWidget) || null;
     const mainPrompt = st.widgets.find(isPrimaryPromptWidget) || null;
     const refTagSpec = resolveReferenceTagSpec(prof, curWf, mediaWidgets);
     const otherWidgets = st.widgets.filter(
-      (w) => w !== enhancerWidget && w !== mainPrompt && !isMediaWidget(w)
+      (w) => w !== enhancerWidget && w !== mainPrompt && !isMediaWidget(w) &&
+        !(Number(hySpec?.cfg) === 1 && isNegativePromptWidget(w))
     );
 
     syncEasyFormWarnBanner();
@@ -5280,11 +5770,11 @@
         return `
           <div class="easy-ref-slot" data-ref-slot-wrap="${idx}">
             <div class="easy-ref-card ${hasVal ? "filled" : ""} ${isOpen ? "open" : ""} ${isMissingReq ? "missing-req" : ""}" data-ref-idx="${idx}">
-              ${thumbHtml}
+              ${hySpec ? `<button type="button" class="hy15-ref-pick" data-trigger-upload="${idx}" aria-label="${isZh() ? "选择参考图" : "Choose image"}">${thumbHtml}</button>` : thumbHtml}
               <div class="easy-ref-meta">
                 <div class="easy-ref-name" title="${esc(hasVal ? curName : emptyPrompt)}">${esc(nameLine)}</div>
                 <div class="easy-ref-actions">
-                  <button type="button" class="easy-ref-link" data-open-library="${idx}">
+                  <button type="button" class="easy-ref-link" data-open-library="${idx}"${hySpec && !isMobileViewport() ? ` aria-expanded="${isOpen}"` : ""}>
                     ${isMobileViewport()
                       ? (isZh() ? "打开素材库 →" : "Asset Library →")
                       : (isOpen ? (isZh() ? "收起素材库 ▲" : "Hide Library ▲") : (hasVal ? (isZh() ? "更换素材 ▾" : "Change ▾") : (isZh() ? "从素材库选择 ▾" : "Choose Asset ▾")))}
@@ -5415,6 +5905,31 @@
     const customSizeSw = (widthW && heightW) ? (otherWidgets.find(isCustomSizeSwitchWidget) || null) : null;
     const pairedSet = (widthW && heightW) ? new Set([widthW, heightW, ...(customSizeSw ? [customSizeSw] : [])]) : new Set();
     let pairRendered = false;
+    const hyTier = !hySpec || hySpec.mode === "native" ? "" : hySpec.resolution === "480p" ? "sd" : "hd";
+    const clarityHtml = (tiers, active) => {
+      if (hySpec) {
+        const preview = hy15Workflow(prof, hySpec.task, "preview").hy15;
+        const n = hySpec.mode === "preview" ? hySpec.steps : preview.steps;
+        tiers[0].title = isZh() ? "流畅标清 / 480p" : "Standard / 480p";
+        tiers[0].sub = n == null ? (isZh() ? "由高级视图控制" : "Set in Pro")
+          : isZh() ? `快速预览 · ${n} 步` : `Quick preview · ${n} steps`;
+        tiers[1].title = isZh() ? "高清画质 / 720p" : "HD / 720p";
+        tiers[1].sub = isZh() ? "细节更清晰" : "Sharper details";
+      }
+      const cards = tiers.map((t) => `
+        <button type="button" class="easy-clarity-card ${active === t.id ? "active" : ""}" data-dim-clarity="${t.id}" aria-pressed="${active === t.id}">
+          <div class="easy-card-title">${esc(t.title)}</div>
+          <div class="easy-card-sub">${esc(t.sub)}</div>
+        </button>
+      `).join("");
+      return `<div class="easy-field">
+        <span class="easy-lbl">${isZh() ? "画面清晰度" : "Quality & Resolution"}</span>
+        <div class="easy-clarity-grid ${tiers.length >= 3 ? "cols-3" : ""}">${cards}</div>
+      </div>`;
+    };
+    // In HY the quality selector chooses a workflow, even when a linked
+    // width or height leaves aspect-ratio editing to the native graph.
+    if (hySpec && !pairedSet.size) htmlParts.push(clarityHtml(getDimensionClarityTiers(true, 16, hySpec), hyTier));
 
     for (const w of otherWidgets) {
       if (segSkip.has(w)) continue;
@@ -5427,25 +5942,31 @@
         pairRendered = true;
         const wKeyStr = `${widthW.nodeId}:${widthW.widgetName}`;
         const hKeyStr = `${heightW.nodeId}:${heightW.widgetName}`;
-        const alignStep = Math.max(16, Number(widthW.options?.step) || 16, Number(heightW.options?.step) || 16);
+        const alignStep = hySpec ? 16 : Math.max(16, Number(widthW.options?.step) || 16, Number(heightW.options?.step) || 16);
         let curW = Number(widthW.value ?? (isVideoWf ? 832 : 1024));
         let curH = Number(heightW.value ?? (isVideoWf ? 480 : 1024));
         let det = detectRatioAndClarity(curW, curH, isVideoWf, alignStep);
-        const tiers = getDimensionClarityTiers(isVideoWf, alignStep);
+        const tiers = getDimensionClarityTiers(isVideoWf, alignStep, hySpec);
+        if (hySpec) {
+          det.matchedTier = hyTier;
+          if (hy.custom[hySpec.resolution]) det.matchedRatio = "";
+        }
         const customSizeEnabled = customSizeSw ? Boolean(customSizeSw.value) : true;
         const refImgSlot = customSizeSw ? null : (mediaWidgets.find((m) => m.kind === "image") || null);
         const wfKey = curWf?.id || st.activeWorkflowId || "";
-        const followRef = Boolean(refImgSlot) && st.dimFollowRef[wfKey] !== false;
+        const followRef = Boolean(refImgSlot) && (hySpec
+          ? !hy.custom[hySpec.resolution] && hy.ratio === "ref"
+          : st.dimFollowRef[wfKey] !== false);
         const refDims = followRef ? getRefImageDims(refImgSlot) : null;
         if (followRef && refDims) {
           const tierObj = tiers.find((t) => t.id === (det.matchedTier || det.fallbackTier)) || tiers[0];
-          const [fw, fh] = computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW);
+          const [fw, fh] = computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW, Boolean(hySpec));
           if (fw !== curW || fh !== curH) {
             setWidgetVal(widthW, fw, false);
             setWidgetVal(heightW, fh, false);
             curW = fw;
             curH = fh;
-            det = detectRatioAndClarity(curW, curH, isVideoWf, alignStep);
+            if (!hySpec) det = detectRatioAndClarity(curW, curH, isVideoWf, alignStep);
           }
         }
 
@@ -5464,24 +5985,17 @@
 
         if (customSizeEnabled) {
           const refBtnHtml = refImgSlot ? `
-            <button type="button" class="easy-ratio-btn ${followRef ? "active" : ""}" data-dim-ratio="ref">
+            <button type="button" class="easy-ratio-btn ${followRef ? "active" : ""}" data-dim-ratio="ref" aria-pressed="${followRef}">
               <span class="easy-ratio-shape" style="width:12px;height:12px;border-style:dashed"></span>
               <span class="easy-ratio-name">${isZh() ? "原图比例" : "Image Ratio"}</span>
               <span class="easy-ratio-code">${isZh() ? "不裁剪" : "no crop"}</span>
             </button>
           ` : "";
           const ratioBtnsHtml = refBtnHtml + EASY_RATIO_SPECS.map((sp) => `
-            <button type="button" class="easy-ratio-btn ${!followRef && det.matchedRatio === sp.id ? "active" : ""}" data-dim-ratio="${sp.id}">
+            <button type="button" class="easy-ratio-btn ${!followRef && det.matchedRatio === sp.id ? "active" : ""}" data-dim-ratio="${sp.id}" aria-pressed="${!followRef && det.matchedRatio === sp.id}">
               <span class="easy-ratio-shape" style="width:${sp.wBox}px;height:${sp.hBox}px"></span>
               <span class="easy-ratio-name">${esc(isZh() ? sp.nameZh : sp.nameEn)}</span>
               <span class="easy-ratio-code">${sp.id}</span>
-            </button>
-          `).join("");
-
-          const clarityCardsHtml = tiers.map((t) => `
-            <button type="button" class="easy-clarity-card ${det.matchedTier === t.id ? "active" : ""}" data-dim-clarity="${t.id}">
-              <div class="easy-card-title">${esc(t.title)}</div>
-              <div class="easy-card-sub">${esc(t.sub)}</div>
             </button>
           `).join("");
 
@@ -5505,10 +6019,7 @@
               <div class="easy-ratio-grid" style="grid-template-columns:repeat(${refImgSlot ? 6 : 5},minmax(0,1fr))">${ratioBtnsHtml}</div>
               ${cropWarn}
             </div>
-            <div class="easy-field">
-              <span class="easy-lbl">${isZh() ? "画面清晰度" : "Quality & Resolution"}</span>
-              <div class="easy-clarity-grid ${tiers.length >= 3 ? "cols-3" : ""}">${clarityCardsHtml}</div>
-            </div>
+            ${clarityHtml(tiers, det.matchedTier)}
           `);
 
           advParts.push(`
@@ -5637,16 +6148,16 @@
       // 3e. Video Duration (Seconds OR Frame Count unified into Seconds Pills!)
       if (isDurationSecondsWidget(w, isVideoWf) || isFrameLengthWidget(w, isVideoWf)) {
         const isFrames = isFrameLengthWidget(w, isVideoWf);
-        const fps = isFrames ? resolveWorkflowFps(prof, curWf, st.widgets) : 24;
-        const curSec = isFrames
+        const fps = hySpec ? Number(hySpec.fps) : isFrames ? resolveWorkflowFps(prof, curWf, st.widgets) : 24;
+        const curSec = hySpec ? (fps > 0 ? Number(((w.value - 1) / fps).toFixed(2)) : null) : isFrames
           ? framesToDisplaySeconds(w.value ?? 81, fps)
           : Math.max(1, Number(w.value ?? 5));
         const nativeSec = nativeVideoSeconds(prof, curWf);
         const pillSecs = nativeSec <= 5 ? [3, 5] : [3, 5, 8];
-        const pillsHtml = pillSecs.map((sec) => {
-          const active = Math.abs(curSec - sec) <= 0.35;
+        const pillsHtml = curSec == null ? "" : pillSecs.map((sec) => {
+          const active = hySpec ? w.value === Math.round(sec * fps / 4) * 4 + 1 : Math.abs(curSec - sec) <= 0.35;
           const lblTxt = isZh() ? `${sec} 秒${sec === 5 ? "（推荐）" : ""}` : `${sec}s${sec === 5 ? " (Best)" : ""}`;
-          return `<button type="button" class="easy-choice-pill ${active ? "active" : ""}" data-dur-key="${esc(wkey)}" data-dur-sec="${sec}" data-dur-frames="${isFrames ? "1" : "0"}" data-dur-fps="${fps}">${esc(lblTxt)}</button>`;
+          return `<button type="button" class="easy-choice-pill ${active ? "active" : ""}" data-dur-key="${esc(wkey)}" data-dur-sec="${sec}" aria-pressed="${active}" data-dur-frames="${isFrames ? "1" : "0"}" data-dur-fps="${fps}">${esc(lblTxt)}</button>`;
         }).join("");
         const overSafe = curSec > nativeSec + 0.2;
         const durWarnTxt = isZh()
@@ -5656,7 +6167,7 @@
           <div class="easy-field">
             <div class="easy-field-head">
               <span class="easy-lbl">${isZh() ? "视频时长" : "Video Duration"}</span>
-              <span style="font:600 11.5px var(--mono);color:var(--y)">${esc(isZh() ? `${curSec} 秒` : `${curSec}s`)}</span>
+              <span style="font:600 11.5px var(--mono);color:var(--y)">${curSec == null ? (isZh() ? "由高级视图控制" : "Set in Pro") : esc(isZh() ? `${curSec} 秒` : `${curSec}s`)}</span>
             </div>
             <div class="easy-pill-choices">${pillsHtml}</div>
             ${overSafe ? `<div class="easy-mp-warn">${esc(durWarnTxt)}</div>` : ""}
@@ -5665,8 +6176,8 @@
         if (isFrames) {
           advParts.push(`
             <div class="easy-field">
-              <label class="easy-lbl">${isZh() ? `自定义视频总帧数（约 ${fps} 帧/秒）` : `Custom Frame Count (~${fps} fps)`}</label>
-              <input type="number" class="easy-input" data-wkey="${esc(wkey)}" data-rerender-change="1" value="${esc(w.value ?? 81)}" step="${w.options.step || 4}" min="${w.options.min ?? 9}" max="${w.options.max ?? 481}">
+              <label class="easy-lbl">${curSec == null ? (isZh() ? "总帧数" : "Frame count") : isZh() ? `自定义视频总帧数（约 ${fps} 帧/秒）` : `Custom Frame Count (~${fps} fps)`}</label>
+              <input type="number" class="easy-input" data-wkey="${esc(wkey)}" data-rerender-change="1" value="${esc(w.value ?? 81)}" step="${hySpec ? 4 : w.options.step || 4}" min="${w.options.min ?? (hySpec ? 1 : 9)}" max="${w.options.max ?? 481}">
             </div>
           `);
         } else {
@@ -5784,7 +6295,7 @@
         targetBucket.push(`
           <div class="easy-field">
             <div class="easy-field-head">
-              <label class="easy-lbl">${esc(cleanLbl || (isZh() ? "固定画面编号" : "Seed"))}</label>
+              <label class="easy-lbl">${esc(seedSequence || cleanLbl || (isZh() ? "固定画面编号" : "Seed"))}</label>
               <label class="ntf-chk-lbl" style="font-size:12px">
                 <input type="checkbox" data-seed-lock="${esc(wkey)}" ${locked ? "" : "checked"}>
                 <span>${isZh() ? "每次随机" : "Randomize"}</span>
@@ -5821,11 +6332,15 @@
       }
     }
 
+    if (hySpec) {
+      const frames = st.widgets.find((w) => isFrameLengthWidget(w, true));
+      htmlParts.push(hy15ModeHtml(prof, curWf, hySpec, widthW?.value, heightW?.value, frames?.value));
+    }
     if (advParts.length > 0) {
       const anySeedLocked = st.widgets.some((w) => w.kind === "seed" && st.seedLocked[`${w.nodeId}:${w.widgetName}`]);
       const advSummary = isZh()
-        ? `${anySeedLocked ? "已固定画面编号" : "每次随机画面"} · ${st.easyAdvOpen ? "收起 ▴" : "展开微调 ▾"}`
-        : `${anySeedLocked ? "Fixed seed" : "Random seed"} · ${st.easyAdvOpen ? "Hide ▴" : "More ▾"}`;
+        ? `${seedSequence || (anySeedLocked ? "已固定画面编号" : "每次随机画面")} · ${st.easyAdvOpen ? "收起 ▴" : "展开微调 ▾"}`
+        : `${seedSequence || (anySeedLocked ? "Fixed seed" : "Random seed")} · ${st.easyAdvOpen ? "Hide ▴" : "More ▾"}`;
       htmlParts.push(`
         <div class="easy-adv-box">
           <button type="button" class="easy-adv-toggle" id="easy-adv-toggle-btn" aria-expanded="${Boolean(st.easyAdvOpen)}">
@@ -5841,6 +6356,25 @@
 
     // Bind events
     const findByKey = (k) => st.widgets.find((w) => `${w.nodeId}:${w.widgetName}` === k);
+
+    if (hySpec) {
+      formEl.querySelectorAll("[data-dim-clarity]").forEach((btn) => {
+        btn.onclick = () => {
+          const tier = btn.dataset.dimClarity;
+          if (tier === hyTier) return;
+          const mode = tier === "sd" ? "preview" : hy.hdMode;
+          return selectEasyWorkflow(hy15Workflow(prof, hySpec.task, mode).id);
+        };
+      });
+      formEl.querySelectorAll("[data-hy15-mode]").forEach((btn) => {
+        btn.onclick = () => selectEasyWorkflow(btn.dataset.hy15Mode);
+      });
+      $("hy15-details-toggle").onclick = () => {
+        hy.details = !hy.details;
+        renderEasyControls();
+        renderOnDemandFetchUi();
+      };
+    }
 
     const advToggleBtn = $("easy-adv-toggle-btn");
     if (advToggleBtn) {
@@ -5913,6 +6447,7 @@
         const mw = mediaWidgets[idx];
         if (!mw) return;
         const wkey = `${mw.nodeId}:${mw.widgetName}`;
+        if (hy) hy.imageRequest = null;
         clearSlotUploadedThumb(wkey);
         if (st.openAssetSlotIdx === idx) st.openAssetSlotIdx = -1;
         if (st.mobilePickerSlotIdx === idx) st.mobilePickerSlotIdx = -1;
@@ -5920,6 +6455,7 @@
         st.missingReqSlotKey = "";
         if (mw.kind === "audio") stopEasyAudio();
         setWidgetVal(mw, "", true);
+        if (hy) renderOnDemandFetchUi();
       };
     });
 
@@ -6046,9 +6582,13 @@
     }
 
     if (widthW && heightW) {
-      const alignStep = Math.max(16, Number(widthW.options?.step) || 16, Number(heightW.options?.step) || 16);
+      const alignStep = hySpec ? 16 : Math.max(16, Number(widthW.options?.step) || 16, Number(heightW.options?.step) || 16);
       const applyDimPreset = (nextRatio, nextTier) => {
         const wfKey = curWf?.id || st.activeWorkflowId || "";
+        if (hySpec) {
+          hy.ratio = nextRatio;
+          hy.custom = {};
+        }
         if (nextRatio === "ref") {
           st.dimFollowRef[wfKey] = true;
           renderEasyControls();
@@ -6058,15 +6598,16 @@
         const curW = Number(widthW.value ?? (isVideoWf ? 832 : 1024));
         const curH = Number(heightW.value ?? (isVideoWf ? 480 : 1024));
         const det = detectRatioAndClarity(curW, curH, isVideoWf, alignStep);
-        const tiers = getDimensionClarityTiers(isVideoWf, alignStep);
-        const tId = nextTier || det.matchedTier || det.fallbackTier || tiers[0].id;
+        const tiers = getDimensionClarityTiers(isVideoWf, alignStep, hySpec);
+        const tId = hySpec ? (hySpec.resolution === "480p" ? "sd" : "hd")
+          : nextTier || det.matchedTier || det.fallbackTier || tiers[0].id;
         const tierObj = tiers.find((t) => t.id === tId) || tiers[0];
         const refSlot = mediaWidgets.find((m) => m.kind === "image") || null;
         const followNow = !nextRatio && refSlot && !otherWidgets.some(isCustomSizeSwitchWidget) && st.dimFollowRef[wfKey] !== false;
         const refDims = followNow ? getRefImageDims(refSlot) : null;
         let pair;
         if (refDims) {
-          pair = computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW);
+          pair = computeRefFollowDims(refDims, tierObj, alignStep, widthW, heightW, Boolean(hySpec));
         } else {
           const rId = nextRatio || det.matchedRatio || det.fallbackRatio || "16:9";
           pair = tierObj.dims[rId] || tierObj.dims["1:1"];
@@ -6079,7 +6620,7 @@
       formEl.querySelectorAll("[data-dim-ratio]").forEach((btn) => {
         btn.onclick = () => applyDimPreset(btn.dataset.dimRatio, "");
       });
-      formEl.querySelectorAll("[data-dim-clarity]").forEach((btn) => {
+      if (!hySpec) formEl.querySelectorAll("[data-dim-clarity]").forEach((btn) => {
         btn.onclick = () => applyDimPreset("", btn.dataset.dimClarity);
       });
     }
@@ -6092,7 +6633,7 @@
         if (!Number.isFinite(sec)) return;
         if (pill.dataset.durFrames === "1") {
           const fps = Number(pill.dataset.durFps) || 24;
-          setWidgetVal(w, secondsToAlignedFrames(sec, fps), true);
+          setWidgetVal(w, hySpec ? Math.round(sec * fps / 4) * 4 + 1 : secondsToAlignedFrames(sec, fps), true);
         } else {
           setWidgetVal(w, sec, true);
         }
@@ -6165,6 +6706,13 @@
     formEl.querySelectorAll("[data-seed-lock]").forEach((chk) => {
       chk.onchange = () => {
         st.seedLocked[chk.dataset.seedLock] = !chk.checked;
+        if (hySpec) {
+          hy.seedMode = chk.checked ? "randomize" : "fixed";
+          const bridge = getBridge();
+          if (hy15CanWrite(bridge, curWf.id)) {
+            bridge.writeWidgetValue(findByKey(chk.dataset.seedLock).nodeId, "control_after_generate", hy.seedMode);
+          }
+        }
         renderEasyControls();
       };
     });
@@ -6190,10 +6738,17 @@
         const w = findByKey(inp.dataset.wkey);
         if (!w) return;
         const n = Number(inp.value);
+        if (hySpec && (inp.value === "" || (inp.checkValidity && !inp.checkValidity()))) {
+          inp.value = String(w.value);
+          return;
+        }
         if (!Number.isNaN(n)) {
           syncMpUi(n);
           if (inp.dataset.dimCustom === "1") {
             st.dimFollowRef[curWf?.id || st.activeWorkflowId || ""] = false;
+            if (hySpec) {
+              hy.custom[hySpec.resolution] = [w === widthW ? n : widthW.value, w === heightW ? n : heightW.value];
+            }
           }
           setWidgetVal(w, n, inp.dataset.rerenderChange === "1");
         }
@@ -6247,6 +6802,7 @@
 
   async function handleDirectFileUploadForSlot(mw, file) {
     if (!mw || !file) return;
+    if (st.hy15) return setHy15Reference(mw, { file });
     const wkey = `${mw.nodeId}:${mw.widgetName}`;
     try {
       const uploadedName = await uploadFileToComfy(file);
@@ -6324,6 +6880,7 @@
         e.stopPropagation();
         const item = filteredItems[Number(b.dataset.pickIdx)];
         if (!item || !mw) return;
+        if (st.hy15) return setHy15Reference(mw, { asset: item });
         if (item.src === "comfy") {
           clearSlotUploadedThumb(`${mw.nodeId}:${mw.widgetName}`);
           st.openAssetSlotIdx = -1;
@@ -6401,6 +6958,13 @@
     if (st.mode === "easy") renderEasyControls();
     const profPre = activeProfileObj();
     const curWfPre = profPre?.workflows?.find((w) => w.id === st.activeWorkflowId) || profPre?.workflows?.[0] || null;
+    const h = st.hy15;
+    const bridge = getBridge();
+    const isCurrentWorkflow = () => h === st.hy15 && hy15CanWrite(bridge, curWfPre.id) && bridge === getBridge();
+    if (h && (!isCurrentWorkflow() || (h.imageRequest && h.spec.task === "i2v"))) {
+      renderOnDemandFetchUi();
+      return;
+    }
     const mediaWidgetsPre = st.widgets.filter(isMediaWidget);
     for (let i = 0; i < mediaWidgetsPre.length; i += 1) {
       const mw = mediaWidgetsPre[i];
@@ -6415,13 +6979,19 @@
         return;
       }
     }
+    const prompt = st.widgets.find(isPrimaryPromptWidget);
+    if (h && prompt && !String(prompt.value || "").trim()) {
+      st.easyFormWarn = isZh() ? "请先填写提示词，视频尚未生成。" : "Enter a prompt before generating the video.";
+      syncEasyFormWarnBanner();
+      window.showToast?.(st.easyFormWarn);
+      return;
+    }
     if (st.easyFormWarn || st.missingReqSlotKey) {
       st.easyFormWarn = "";
       st.missingReqSlotKey = "";
       syncEasyFormWarnBanner();
     }
 
-    const bridge = getBridge();
     if (!bridge || !bridge.isReady()) {
       alert(isZh() ? "ComfyUI 引擎正在完成初始化，请稍候 1~2 秒再试" : "ComfyUI engine is still initializing, please retry in a moment.");
       return;
@@ -6449,9 +7019,14 @@
       const unlockedSeedKeys = new Set(seedTargets.map((t) => `${t.nodeId}:${t.widgetName}`));
 
       const widgetValues = [];
+      let sequencedSeed;
       for (const w of st.widgets) {
         const wkey = `${w.nodeId}:${w.widgetName}`;
         if (w.kind === "seed" && unlockedSeedKeys.has(wkey)) continue;
+        if (w.kind === "seed" && (h?.seedMode === "increment" || h?.seedMode === "decrement")) {
+          sequencedSeed = { nodeId: w.nodeId, widgetName: w.widgetName, mode: h.seedMode };
+          continue;
+        }
         if (isMediaWidget(w) && bypassNodeSet.has(String(w.nodeId))) continue;
         let effectiveVal = w.value;
         let restoreVal;
@@ -6480,6 +7055,7 @@
 
       const isEnhOff = Boolean(enhancerWidget && !enhancerWidget.value);
       const res = await bridge.compileAndSubmit({
+        ...(h ? { isCurrentWorkflow, sequencedSeed } : {}),
         widgetValues,
         bypassNodeIds,
         disableEnhancer: isEnhOff,
@@ -6487,6 +7063,7 @@
         randomizeEnhancerSeed: !isEnhOff,
         seedTargets,
       });
+      if (h && !isCurrentWorkflow()) return;
       if (res?.compiled_prompt && typeof res.compiled_prompt === "object") {
         const plan = buildPipelinePlanFromPrompt(res.compiled_prompt, {
           disableEnhancer: isEnhOff,
@@ -6502,6 +7079,7 @@
             (w) => String(w.nodeId) === String(s.nodeId) && (w.widgetName === s.widgetName || w.requestedName === s.widgetName)
           );
           if (targetW) {
+            if (h) h.values.seed = s.value;
             targetW.value = s.value;
             const inp = document.querySelector(`[data-wkey="${targetW.nodeId}:${targetW.widgetName}"]`);
             if (inp) inp.value = String(s.value);
@@ -6527,6 +7105,7 @@
       // runEasyGeneration() guards fetching/on_demand on click and renderOnDemandFetchUi() resyncs on next event.
       if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
       if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "运行" : "Run"; }
+      if (st.hy15) renderOnDemandFetchUi();
     }
   }
 
@@ -6565,11 +7144,21 @@
     const optimisticName = computeOptimisticStagedName(asset);
 
     const isVidAsset = isVideoMimeOrName(asset.mime, asset.filename);
+    if (st.hy15) {
+      if (isVidAsset) {
+        window.showToast?.(isZh() ? "请选择一张图片作为视频首帧。" : "Choose an image for the first frame.");
+        return;
+      }
+      const { task, mode } = st.hy15.spec;
+      if (task === "t2v") {
+        await selectEasyWorkflow(hy15Workflow(activeProfileObj(), "i2v", ["lora", "native"].includes(mode) ? "fast" : mode).id);
+      }
+    }
     const wantKind = isVidAsset ? "video" : "image";
     const compatSlots = st.widgets.filter((w) => w.kind === wantKind || (!isVidAsset && w.kind === "video"));
     if (compatSlots.length > 0) {
       const mw = compatSlots.find((w) => !String(w.value || "").trim()) || compatSlots[0];
-      await applyArchivedAssetToWidget(mw, asset);
+      if (await applyArchivedAssetToWidget(mw, asset) === false) return;
     } else {
       const prof = activeProfileObj();
       const editWf = (prof?.workflows || []).find((w) =>
@@ -8901,6 +9490,8 @@
       const d = ev.data;
       if (!d || d.source !== "kit-comfy-bridge") return;
       if (d.type === "bridge_ready" || d.type === "workflow_loaded") {
+        if (st.hy15 && d.type === "workflow_loaded") return; // The awaited loader applies the latest draft once.
+        if (st.hy15 && d.type === "bridge_ready") st.hy15.loading = "";
         if (d.detail?.workflowId && !st.activeWorkflowId) {
           st.activeWorkflowId = d.detail.workflowId;
         }
@@ -8908,6 +9499,9 @@
         refreshEasyJobs();
       } else if (d.type === "graph_workflow_opened") {
         const openedWf = String(d.detail?.workflowId || "").trim();
+        if (st.mode === "pro" && !st.hy15?.loading && getBridge()?.getActiveWorkflowId() === openedWf) {
+          adoptHy15Workflow(openedWf);
+        }
         const sNow = currentStatus();
         const onDemand = sNow?.models?.on_demand || [];
         const fetching = sNow?.models?.fetching || [];
@@ -9107,6 +9701,13 @@
           closeCascadeMenu();
           return;
         }
+        if (st.hy15 && st.mode === "easy" && st.openAssetSlotIdx >= 0 && !isMobileViewport()) {
+          const idx = st.openAssetSlotIdx;
+          st.openAssetSlotIdx = -1;
+          renderEasyControls();
+          document.querySelector(`[data-open-library="${idx}"]`)?.focus();
+          return;
+        }
         if (st.sessOpen) {
           st.sessOpen = false;
           st.sessStopConfirm = false;
@@ -9214,6 +9815,8 @@
 
   function resetProfileStudioState() {
     cancelPendingBridgeWrites();
+    st.hy15 = null;
+    st.dimFollowRef = {};
     st._jobsReqSeq = (st._jobsReqSeq || 0) + 1;
     st._libReqSeq = (st._libReqSeq || 0) + 1;
     st._pipelineReqEpoch = (st._pipelineReqEpoch || 0) + 1;
@@ -9389,17 +9992,19 @@
           && st._prevBgFilesDone !== null
           && curBgDone !== null
           && curBgDone > st._prevBgFilesDone;
-        const modelsNewlyReady = onDemandSucceeded || bgPrefetchFinished;
+        const selectedNowReady = st.hy15?.waiting && !curFetchingList.includes(st.activeWorkflowId)
+          && !s.models?.on_demand?.includes(st.activeWorkflowId);
+        const modelsNewlyReady = onDemandSucceeded || bgPrefetchFinished || selectedNowReady;
         st._prevFetchingCount = curFetching;
         if (dlProg && typeof dlProg.files_done === "number") {
           st._prevBgFilesDone = dlProg.files_done;
         }
         if (fetchJustEnded && fetchErr) {
-          st._lastFailedFetchWf = st._activeFetchingWf || st._pendingLoadWfAfterFetch || st.activeWorkflowId || "";
+          st._lastFailedFetchWf = st._activeFetchingWf || st._pendingLoadWfAfterFetch || (!st.hy15 && st.activeWorkflowId) || "";
           st._activeFetchingWf = "";
           renderWorkflowTabs();
           renderOnDemandFetchUi();
-          if (typeof window.showToast === "function") {
+          if (typeof window.showToast === "function" && (!st.hy15 || st._lastFailedFetchWf === st.activeWorkflowId)) {
             window.showToast(isZh() ? `补充模型下载失败：${fetchErr}` : `Model download failed: ${fetchErr}`);
           }
         } else if (modelsNewlyReady) {
@@ -9411,12 +10016,20 @@
             st._pendingLoadWfAfterFetch = "";
           }
           const bridge = getBridge();
+          const h = st.hy15;
+          if (selectedNowReady) h.waiting = false;
           const loadTarget = (st.mode === "easy" && st.activeWorkflowId && !onDemandNow.includes(st.activeWorkflowId))
             ? st.activeWorkflowId
             : "";
           (async () => {
             if (bridge && typeof bridge.refreshNodeDefs === "function") {
               await bridge.refreshNodeDefs().catch(() => {});
+            }
+            if (h) {
+              if (h === st.hy15 && st.mode === "easy" && loadTarget === st.activeWorkflowId && h.readyId !== loadTarget) {
+                syncEasyFormFromBridge();
+              }
+              return;
             }
             if (loadTarget && st.mode === "easy" && st.activeWorkflowId === loadTarget && bridge && bridge.isReady() && bridge.getActiveWorkflowId() !== loadTarget) {
               await bridge.loadWorkflow(loadTarget).catch(() => {});
@@ -9425,8 +10038,9 @@
           })();
           renderWorkflowTabs();
           renderOnDemandFetchUi();
-          if (typeof window.showToast === "function") {
-            window.showToast(isZh() ? "补充模型已下载就绪，节点列表已自动刷新" : "Additional models ready; node list refreshed");
+          if (typeof window.showToast === "function" && (!h || selectedNowReady)) {
+            window.showToast(h ? (isZh() ? "模型已下载，点击「运行」生成视频。" : "Model downloaded. Click Run to generate.")
+              : (isZh() ? "补充模型已下载就绪，节点列表已自动刷新" : "Additional models ready; node list refreshed"));
           }
         }
         renderOnDemandFetchUi();
@@ -9479,13 +10093,35 @@
       st._heroRunningJobId = "";
       st._heroStagesSig = "";
       st.libraryAssets = [];
-      for (const w of st.widgets) {
-        if (isMediaWidget(w)) {
-          setWidgetVal(w, "", false);
+      if (st.hy15 && st.hy15.project !== currentActiveProjectId()) {
+        cancelPendingBridgeWrites();
+        st.preBridgeEdits = {};
+        st.seedLocked = {};
+        st.refDimsCache = {};
+        st.widgets = [];
+        st.hy15 = null;
+        renderWorkflowTabs();
+        if (st.hy15) {
+          // Old project inputs must not remain accessible through the native
+          // Run button while a replacement graph is loading, even in Pro.
+          st.hy15.isolating = true;
+          st.hy15.reload = true;
+          const models = currentStatus()?.models;
+          if (models?.on_demand?.includes(st.activeWorkflowId) || models?.fetching?.includes(st.activeWorkflowId)) {
+            st.mode = "easy";
+          }
+          syncHeaderAndViewport();
+          syncEasyFormFromBridge();
         }
-      }
-      if (st.mode === "easy" && st.widgets.length) {
-        renderEasyControls();
+      } else {
+        for (const w of st.widgets) {
+          if (isMediaWidget(w)) {
+            setWidgetVal(w, "", false);
+          }
+        }
+        if (st.mode === "easy" && st.widgets.length) {
+          renderEasyControls();
+        }
       }
       renderStageAndFilmstrip(false);
       if (currentStatus()?.state === "ready") {

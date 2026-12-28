@@ -1,6 +1,7 @@
 """Turn a validated Profile + Settings into the JSON plan executed by colab/setup.py."""
 from __future__ import annotations
 
+from . import hunyuan
 from .config import Settings
 from .profiles import Profile, hf_to_https
 
@@ -14,9 +15,8 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
     unknown = [w for w in wf_ids if w not in profile.workflows]
     if unknown:
         raise ValueError(f"unknown workflows {unknown}")
-    # Only the default workflow's (and the smoke test's) models are downloaded on wake, as core. Other installed
-    # workflows' models are opt-in: explicitly requested workflows and `prefetch: true` ones download in the
-    # background; everything else is fetched on demand (POST /_gate/fetch -> build_fetch_plan).
+    # Plain wakes download the default and smoke models. Additional models are
+    # fetched on demand unless the workflow is requested or marked for prefetch.
     requested = set(workflow_ids or [])
     eager = [w for w in wf_ids if w in requested or profile.workflows[w].prefetch]
     default_models = profile.models_for([profile.app_default], accelerator=actual_accelerator) if profile.app_default else []
@@ -36,6 +36,10 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
             if n not in node_ids:
                 node_ids.append(n)
     default_core = {m.id for m in default_models}
+    hy15 = hunyuan.catalog(profile, actual_accelerator)
+    for wid in requested & hy15.keys():
+        # Fast start must await the selected mode's weights before reporting it ready.
+        default_core.update(m.id for m in profile.models_for([wid], actual_accelerator))
     effective_aliases = profile.effective_model_aliases(actual_accelerator)
     return {
         "profile": profile.id,
@@ -62,7 +66,8 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
             {"id": w.id, "title": w.title, "url": hf_to_https(w.url) if w.url else None,
              "inline": (profile.path / w.file).read_text() if w.file else None, "format": w.format,
              "loras": [hf_to_https(u) for u in w.loras],
-             "app_inputs": [list(x) for x in w.app_inputs], "app_outputs": list(w.app_outputs),
+             **w.app_fields(hy15.get(w.id)),
+             **({"model_aliases": {}} if w.fixed_models else {}),
              "overrides": w.effective_overrides(actual_accelerator), "default": w.id == profile.app_default}
             for w in (profile.workflows[i] for i in wf_ids)
         ],

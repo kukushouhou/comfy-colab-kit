@@ -325,6 +325,11 @@
             "type": "boolean",
             "description": "Download this workflow's models in the background on every wake. Default false: they are fetched on demand (POST /_gate/fetch)."
           },
+          "fixed_models": {
+            "type": "boolean",
+            "default": false,
+            "description": "Keep this workflow's declared models across profile variants and GPUs. Skip profile-wide loader filename aliases for this workflow."
+          },
           "models": {
             "type": "array",
             "items": {

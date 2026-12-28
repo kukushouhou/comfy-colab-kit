@@ -7,6 +7,7 @@
   const comfyApi = () => window.api || window.comfyAPI?.api?.api || comfy()?.api;
 
   let activeWorkflowId = "";
+  let activeHy15Id = "";
   let defaultOpened = false;
   let workflowReady = false;
   let apiBound = false;
@@ -767,6 +768,46 @@
     getActiveWorkflowId() {
       return activeWorkflowId;
     },
+    getHy15WorkflowId() {
+      return activeHy15Id;
+    },
+    // Read a named pass, not every node of the same type (a graph can contain
+    // duplicates, bypassed branches and disconnected copies). A wired socket
+    // is controlled upstream. Its old widget value no longer describes the run.
+    readActiveNodeWidgets(ids) {
+      const graph = comfy()?.graph;
+      const result = {};
+      // A Pro edit may route the guider around an enabled cache or LoRA.
+      // Follow only its MODEL input; bypassed nodes still pass that input on.
+      const guider = findNode(graph, ids.CFGGuider);
+      const modelSlot = (n) => n.inputs?.findIndex((s) => s?.name === "model" || s?.type === "MODEL") ?? -1;
+      const chain = new Map();
+      const trace = guider && modelSlot(guider) >= 0 && (guider.getInputNode || graph.links || graph._links);
+      if (trace) {
+        const seen = new Set();
+        let current = guider;
+        while (current && !seen.has(current.id)) {
+          seen.add(current.id);
+          const slot = modelSlot(current);
+          if (slot < 0) break;
+          const link = current.inputs[slot].link;
+          current = current.getInputNode?.(slot) ||
+            findNode(graph, lookupSubgraphLink(graph.links || graph._links, link)?.origin_id);
+          if (!current || current.mode === 2) break;
+          if (current.mode !== 4) chain.set(current.type, current);
+        }
+      }
+      for (const [type, id] of Object.entries(ids)) {
+        // Some minimal runtimes expose widgets without any link metadata.
+        // In that case retain the declared first-pass node IDs.
+        const modelNode = ["UNETLoader", "ModelSamplingSD3", "LoraLoaderModelOnly", "EasyCache"].includes(type);
+        const n = trace && modelNode ? chain.get(type) : findNode(graph, id);
+        if (!n || n.type !== type || n.mode === 2 || n.mode === 4) continue;
+        result[type] = Object.fromEntries((n.widgets || []).filter((w) =>
+          w && !isWidgetSlotLinked(n, w, w.name)).map((w) => [w.name, w.value]));
+      }
+      return result;
+    },
     async setProGraphMode() {
       await setLinearMode(false);
     },
@@ -790,17 +831,24 @@
       }
       return false;
     },
-    async loadWorkflow(wfId) {
+    async loadWorkflow(wfId, options = {}) {
       const a = comfy();
       if (!a || !a.loadGraphData) throw new Error("ComfyUI 引擎尚未初始化完成");
       bindApiEvents();
       let wf = await fetchWorkflowJson(wfId);
       if (!wf) throw new Error(`未找到工作流文件: ${wfId}`);
+      // Older VM installers can save the unconfigured upstream file under the
+      // new name. Check the installer marker, not user-editable sampling values.
+      if (options.requireHy15 && wf.extra?.kit_hy15 !== wfId) {
+        throw new Error("当前显卡会话尚未安装此模式，请重新启动显卡会话。");
+      }
       await waitForFrontendNodesReady(a, wf);
+      if (options.isCurrentWorkflow && !options.isCurrentWorkflow()) return false;
       wf = sanitizeWorkflowJson(wf);
       const fname = wfId.endsWith(".json") ? wfId : `${wfId}.json`;
       await a.loadGraphData(wf, true, true, fname);
       activeWorkflowId = wfId.replace(/\.json$/i, "");
+      activeHy15Id = wf.extra?.kit_hy15 || "";
       workflowReady = true;
       window.__kitLoadedWf = fname;
       sessionStorage.setItem("kit.loaded_wf", fname);
@@ -838,7 +886,7 @@
       }
       return files;
     },
-    readPromotedInputs(appInputs) {
+    readPromotedInputs(appInputs, { explicitOnly = false } = {}) {
       const a = comfy();
       if (!a || !a.graph) return [];
       const items = Array.isArray(appInputs) ? appInputs : [];
@@ -869,7 +917,7 @@
         String(r.widgetName || "").endsWith(".megapixels")
       );
 
-      if (!hasClarityOrSize) {
+      if (!hasClarityOrSize && !explicitOnly) {
         const nodes = a.graph._nodes || a.graph.nodes || [];
         const resNode = nodes.find((n) => n && n.type === "ResolutionSelector" && Array.isArray(n.widgets));
         if (resNode) {
@@ -980,6 +1028,13 @@
         return lo + Math.floor(Math.random() * span);
       };
       const appliedSeeds = [];
+      // Increment/decrement belong to ComfyUI's value control. Let it choose
+      // before/after queue timing, including its first-queue behavior.
+      const sequence = options.sequencedSeed;
+      const seedNode = sequence && findNode(a.graph, sequence.nodeId);
+      const control = seedNode && findWidget(seedNode, "control_after_generate");
+      const seedWidget = seedNode && findWidget(seedNode, sequence.widgetName);
+      if (seedWidget) control?.beforeQueued?.();
       if (options.randomizeSeeds !== false && Array.isArray(options.seedTargets)) {
         for (const t of options.seedTargets) {
           const node = findNode(a.graph, t.nodeId);
@@ -1070,6 +1125,9 @@
           bridge.writeWidgetValue(r.nodeId, r.widgetName, r.value);
         }
       }
+      if (options.isCurrentWorkflow && !options.isCurrentWorkflow()) {
+        throw new Error("已切换工作流，未提交本次生成。");
+      }
       enforceOverridesOnCompiledOutput(a.graph, compiled?.output, effectiveOverrides);
       pruneBypassedSourceNodes(compiled?.output, bypassNodeIds);
       stripOrphanedNullClassNodes(compiled?.output);
@@ -1105,6 +1163,18 @@
       if (!resp.ok) {
         const msg = data?.error?.message || data?.message || (typeof data?.error === "string" ? data.error : "") || `提交失败 (${resp.status})`;
         throw new Error(msg);
+      }
+      if (seedWidget && options.isCurrentWorkflow?.()) {
+        if (control?.beforeQueued || control?.afterQueued) {
+          control.afterQueued?.();
+        } else {
+          // Legacy frontends without queue hooks still advance after success.
+          const step = seedWidget.options?.step2 || 1;
+          const next = Number(seedWidget.value) + (sequence.mode === "increment" ? step : -step);
+          const max = Math.min(Number.MAX_SAFE_INTEGER, seedWidget.options?.max ?? Number.MAX_SAFE_INTEGER);
+          bridge.writeWidgetValue(seedNode.id, sequence.widgetName, Math.min(max, Math.max(seedWidget.options?.min ?? 0, next)));
+        }
+        appliedSeeds.push({ nodeId: seedNode.id, widgetName: sequence.widgetName, value: seedWidget.value });
       }
       return { ...data, applied_seeds: appliedSeeds, compiled_prompt: compiled?.output || null };
     },
@@ -1152,6 +1222,7 @@
           window.__kitLoadedWf = info.default_workflow;
         }
         activeWorkflowId = wfId;
+        activeHy15Id = wf?.extra?.kit_hy15 || "";
       }
     } catch (e) {
       console.warn("[kit] default workflow", e);
@@ -1167,14 +1238,18 @@
           : (wfArg && typeof wfArg === "object"
             ? String(wfArg.filename || wfArg.path || wfArg.key || "")
             : "");
+        // Wait for native widgets to be installed before the parent reads them.
+        const installedId = args[0]?.extra?.kit_hy15 || "";
+        const result = await origLoad(...args);
+        activeHy15Id = installedId;
         if (rawName.trim()) {
           const baseId = rawName.trim().replace(/^.*[/\\]/, "").replace(/\.json$/i, "");
-          if (baseId && baseId !== activeWorkflowId) {
+          if (baseId && (baseId !== activeWorkflowId || baseId.startsWith("hy15-"))) {
             activeWorkflowId = baseId;
             notifyParent("graph_workflow_opened", { workflowId: baseId });
           }
         }
-        return origLoad(...args);
+        return result;
       };
     }
     notifyParent("bridge_ready", { workflowId: activeWorkflowId });

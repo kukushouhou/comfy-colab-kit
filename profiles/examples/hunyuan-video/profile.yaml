@@ -1,5 +1,5 @@
 # HunyuanVideo 1.5 (8.3B) profile for Colab A100 / G4 (primary) & L4 fallback.
-# Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Comfy-Org (Tencent HunyuanVideo 1.5).
+# Official templates are vendored unchanged (MIT). Community LoRA graphs and weights are URL-only.
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: hunyuan-video
 family: HunyuanVideo 1.5
@@ -86,8 +86,21 @@ models:
   license: Tencent Hunyuan Community License
   sha256: ee7680ea04685d72b1030cc00178954e11062ad558f66acce3ffe26454dc29c2
   size_gb: 7.76
+- id: hy15-480p-i2v-fp8
+  dest: diffusion_models/hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/diffusion_models/hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors
+  license: Tencent Hunyuan Community License
+  sha256: 302636263ad01e2659a18b78e96e95f44433b92def7cae1dab29b5105eeb63b1
+  size_gb: 7.76
+- id: hy15-lightx2v-4step
+  dest: loras/hunyuanvideo1.5_t2v_480p_lightx2v_4step_lora_rank_32_bf16.safetensors
+  url: hf://Comfy-Org/Hunyuan-Video-1.5/split_files/loras/hunyuanvideo1.5_t2v_480p_lightx2v_4step_lora_rank_32_bf16.safetensors
+  license: Tencent Hunyuan Community License
+  sha256: 8fef6f9b9f2f6aa5259166e78b10a022485391dababc6a8c68585fddd31d5d62
+  size_gb: 0.32
 workflows:
-- id: hy15-720p-t2v
+- &t2v
+  id: hy15-720p-t2v
   title: 720p 文生视频（HunyuanVideo 1.5 8.3B · 官方模板）
   short_title: 文生视频
   source: https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5
@@ -100,7 +113,7 @@ workflows:
   - qwen25-vl-7b-fp8
   - byt5-small-fp16
   - hy15-vae-fp16
-  app:
+  app: &t2v_app
     inputs:
     - - 44
       - text
@@ -122,7 +135,8 @@ workflows:
       - 固定画面编号
     outputs:
     - 102
-- id: hy15-720p-i2v
+- &i2v
+  id: hy15-720p-i2v
   title: 720p 首帧图生视频（HunyuanVideo 1.5 8.3B · 官方模板）
   short_title: 首帧图生视频
   source: https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5
@@ -136,7 +150,7 @@ workflows:
   - qwen25-vl-7b-fp8
   - byt5-small-fp16
   - hy15-vae-fp16
-  app:
+  app: &i2v_app
     inputs:
     - - 80
       - image
@@ -161,6 +175,59 @@ workflows:
       - 固定画面编号
     outputs:
     - 102
+# Explicit modes keep their declared weights on every GPU and profile variant.
+- &t2v_lora
+  id: hy15-480p-t2v-fast
+  title: 480p 文生视频 · 快速试片
+  short_title: 文生视频 · 快速试片
+  source: https://github.com/kyuz0/amd-strix-halo-comfyui-toolboxes/tree/7e77f04c2926153fdb7265752192a1029503149f/workflows
+  license: No separate workflow license published (URL only)
+  url: https://cdn.jsdelivr.net/gh/kyuz0/amd-strix-halo-comfyui-toolboxes@7e77f04c2926153fdb7265752192a1029503149f/workflows/Hunyuan-Video-1.5_720p_t2v-4-step-lora.json
+  upstream_sha256: f170242545e72cfd49d090eb665ac7c4a7f40716aaa9ef91387cd7a420571ca7
+  fixed_models: true
+  optional: true
+  models: [hy15-480p-t2v-fp8, hy15-lightx2v-4step, qwen25-vl-7b-fp8, byt5-small-fp16, hy15-vae-fp16]
+  app: *t2v_app
+- <<: *i2v
+  id: hy15-480p-i2v-fast
+  title: 480p 首帧图生视频 · 快速试片
+  short_title: 首帧图生视频 · 快速试片
+  fixed_models: true
+  models: [hy15-480p-i2v-fp8, sigclip-vision-384, qwen25-vl-7b-fp8, byt5-small-fp16, hy15-vae-fp16]
+- <<: *t2v
+  id: hy15-720p-t2v-fast
+  title: 720p 文生视频 · 快速生成
+  short_title: 文生视频 · 快速生成
+  fixed_models: true
+- <<: *i2v
+  id: hy15-720p-i2v-fast
+  title: 720p 首帧图生视频 · 快速生成
+  short_title: 首帧图生视频 · 快速生成
+  fixed_models: true
+- <<: *t2v
+  id: hy15-720p-t2v-fine
+  title: 720p 文生视频 · 精细生成
+  short_title: 文生视频 · 精细生成
+  fixed_models: true
+- <<: *i2v
+  id: hy15-720p-i2v-fine
+  title: 720p 首帧图生视频 · 精细生成
+  short_title: 首帧图生视频 · 精细生成
+  fixed_models: true
+# The two experimental HD graphs reference the same 480p LightX2V LoRA upstream.
+- <<: *t2v_lora
+  id: hy15-720p-t2v-lora
+  title: 720p 文生视频 · 4 步候选
+  short_title: 文生视频 · 4 步候选
+  models: [hy15-720p-t2v-fp16, hy15-lightx2v-4step, qwen25-vl-7b-fp8, byt5-small-fp16, hy15-vae-fp16]
+- <<: *t2v_lora
+  id: hy15-720p-i2v-lora
+  title: 720p 首帧图生视频 · 4 步候选
+  short_title: 首帧图生视频 · 4 步候选
+  url: https://cdn.jsdelivr.net/gh/kyuz0/amd-strix-halo-comfyui-toolboxes@7e77f04c2926153fdb7265752192a1029503149f/workflows/Hunyuan-Video-1.5_720p_i2v-4-step-lora.json
+  upstream_sha256: 706257b7c656d5b08a8204c574b4331fc50f35941a9c94780e36ec4e1e2b646b
+  models: [hy15-720p-i2v-fp16, hy15-lightx2v-4step, sigclip-vision-384, qwen25-vl-7b-fp8, byt5-small-fp16, hy15-vae-fp16]
+  app: *i2v_app
 app_default: hy15-720p-t2v
 variants:
 - id: hunyuan-video-fp8

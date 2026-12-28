@@ -1125,7 +1125,7 @@ def decorate_app_nodes(g, wf):
                 })
 
 
-def _bypass_uninstalled_loras(g, wf):
+def _bypass_uninstalled_loras(g, wf, aliases):
     """Bypass LoraLoaderModelOnly nodes whose LoRA is absent from the active plan (e.g. baked turbo weights)."""
     if not PLAN.get("models"):
         return
@@ -1135,7 +1135,10 @@ def _bypass_uninstalled_loras(g, wf):
         if str(m.get("dest", "")).startswith("loras/")
     }
     planned_loras |= {u.rsplit("/", 1)[-1] for u in (wf.get("loras") or [])}
-    planned_loras |= set((PLAN.get("model_aliases") or {}).values())
+    planned_loras.update(aliases.values())
+    # The four-step Hunyuan sampler requires its LoRA even if the graph arrives before its weights.
+    if (wf.get("hy15") or {}).get("lora"):
+        planned_loras.add(wf["hy15"]["lora"])
 
     def _scan(nodes_list):
         for n in nodes_list:
@@ -1502,10 +1505,139 @@ def _promote_trim_audio_start(g):
     return patched
 
 
+def _apply_hunyuan_video(g, nodes, wf):
+    """Configure the primary pass of the HunyuanVideo 1.5 templates from the resolved plan."""
+    spec = wf["hy15"]
+    t2v = spec["task"] == "t2v"
+    links = {link[0]: link for link in g["links"]}
+
+    def node(nid, kind):
+        n = nodes.get(nid)
+        if not n or n.get("type") != kind:
+            raise RuntimeError(f"{wf['id']}: expected {kind} at #{nid} (upstream workflow changed?)")
+        return n
+
+    def model_link(target, *sources):
+        # Each model input here is slot zero. Check the actual edge before changing its source.
+        lid = target["inputs"][0]["link"]
+        link = links.get(lid)
+        if not link or link[1] not in sources or link[2:6] != [0, target["id"], 0, "MODEL"]:
+            raise RuntimeError(f"{wf['id']}: unexpected model input at #{target['id']} (upstream workflow changed?)")
+        return link
+
+    loader = node(12, "UNETLoader")
+    cache = node(105, "EasyCache")
+    shift = node(132 if t2v else 130, "ModelSamplingSD3")
+    guider = node(131 if t2v else 129, "CFGGuider")
+    scheduler = node(128 if t2v else 126, "BasicScheduler")
+    sampler = node(130 if t2v else 128, "KSamplerSelect")
+    latent = node(124, "EmptyHunyuanVideo15Latent") if t2v else node(78, "HunyuanVideo15ImageToVideo")
+    video = node(101, "CreateVideo")
+    if spec["mode"] != "legacy":
+        node(129 if t2v else 127, "RandomNoise")["widgets_values"][1] = "randomize"
+    source = loader
+    if spec["lora"]:
+        source = node(148 if t2v else 142, "LoraLoaderModelOnly")
+        model_link(source, loader["id"])
+        source["mode"] = 0
+        source["widgets_values"] = [spec["lora"], spec["lora_strength"]]
+        # Tencent-Hunyuan/HunyuanVideo-1.5 (ComfyUI/README.md) recommends temporal_size=4096
+        # to avoid artifacts. That's the third widget, followed by temporal_overlap.
+        node(120, "VAEDecodeTiled")["widgets_values"][2:4] = [4096, 8]
+        if not t2v:
+            # The author's local example is absent from the official template asset directory.
+            image = node(80, "LoadImage")["widgets_values"]
+            if image[0] == "ai-server-2.png":
+                image[0] = "video_hunyuan_video_1.5_720p_i2v_input_image.png"
+    model_link(cache, source["id"])
+    model_link(shift, cache["id"])
+    model_link(guider, shift["id"])
+
+    # BasicScheduler computes sigmas from its own model input. Route it through the same
+    # sampling patch as CFGGuider, preserving the link ID and its destination socket.
+    edge = model_link(scheduler, cache["id"], shift["id"])
+    if edge[1] == cache["id"]:
+        cache["outputs"][0]["links"].remove(edge[0])
+        shift["outputs"][0]["links"].append(edge[0])
+        edge[1] = shift["id"]
+
+    loader["widgets_values"][0] = spec["model"]
+    cache["mode"] = 0 if spec["cache"] else 4  # LiteGraph bypass; the last widget only controls logging.
+    cache["widgets_values"] = [spec["cache_threshold"], spec["cache_start"], spec["cache_end"], False]
+    shift["widgets_values"][0] = spec["shift"]
+    guider["widgets_values"][0] = spec["cfg"]
+    scheduler["widgets_values"][:2] = [spec["scheduler"], spec["steps"]]
+    sampler["widgets_values"][0] = spec["sampler"]
+    latent["widgets_values"][:3] = [spec["width"], spec["height"], spec["frames"]]
+    video["widgets_values"][0] = spec["fps"]
+
+
+def _hunyuan_model_note(text, task, name, url, size_gb):
+    """Update only the original main checkpoint lines, leaving SR and custom links intact."""
+    original = f"hunyuanvideo1.5_720p_{task}_fp16.safetensors"
+    if name == original:
+        return text
+    base = "https://huggingface.co/Comfy-Org/HunyuanVideo_1.5_repackaged/resolve/main/split_files/diffusion_models"
+    old_link = f"- [{original}]({base}/{original})"
+    new_link = f"- [{name}]({url})" if url else f"- `{name}`"
+    # Only the Comfy-Org template includes the weight size. The LoRA templates omit it.
+    replacements = {
+        old_link: new_link,
+        old_link + " (15.51 GB)": new_link + (f" ({size_gb} GB)" if size_gb else ""),
+        f"│   │      ├── {original}": f"│   │      ├── {name}",
+        f"│   │      └── {original}": f"│   │      └── {name}",
+    }
+    return "\n".join(replacements.get(line, line) for line in text.split("\n"))
+
+
+def _sync_hunyuan_metadata(g, nodes, wf):
+    """Describe the installed graph after all workflow and GPU overrides."""
+    g.setdefault("extra", {})["kit_hy15"] = wf["id"]
+    loader = nodes[12]
+    name = loader["widgets_values"][0]
+    # Deferred and custom weights can lack a download URL. Omit the stale FP16 hint
+    # instead of offering an unrelated checkpoint in ComfyUI's missing-model dialog.
+    model = next((m for m in PLAN.get("models", []) if m.get("dest") == f"diffusion_models/{name}"), {})
+    url = model.get("url") or ""
+    if not re.fullmatch(r"https://[^\s()<>?#]+", url):
+        url = ""
+    loader.setdefault("properties", {})["models"] = (
+        [{"name": name, "directory": "diffusion_models", "url": url}] if url else []
+    )
+
+    # Notes are optional. Match the original text too: custom templates can reuse the same IDs.
+    custom = {o["node"] for o in wf.get("overrides", []) if o["widget_index"] == 0}
+    for nid, kind in ((104, "MarkdownNote"), (121, "Note"), (122, "MarkdownNote")):
+        note = nodes.get(nid, {})
+        values = note.get("widgets_values")
+        if nid in custom or note.get("type") != kind:
+            continue
+        if not isinstance(values, list) or not values or not isinstance(values[0], str):
+            continue
+        if nid == 104:
+            values[0] = _hunyuan_model_note(values[0], wf["hy15"]["task"], name, url, model.get("size_gb"))
+        elif nid == 121 and values[0] == (
+            "EasyCache can speed up this workflow, but it will also sacrifice the video quality. "
+            "If you need it, use Ctrl+B to enable."
+        ):
+            values[0] = ("默认开启 EasyCache。相近步骤会复用计算结果，快速运动时可能丢失细节。"
+                         if nodes[105]["mode"] == 0 else "默认关闭 EasyCache。每一步都会重新计算。")
+        elif nid == 122:
+            intro, separator, reference = values[0].partition("\n\n")
+            if intro != ("50 inference steps just take too long to get the final video, so by default we set "
+                         "the step to 20 steps. If you want a better quality, please try the original settings below"):
+                continue
+            steps = nodes[128 if wf["hy15"]["task"] == "t2v" else 126]["widgets_values"][1]
+            values[0] = f"此工作流默认采样 {steps} 步。{separator}{reference}"
+
+
 def prepare_workflow(wf, data, default_view):
-    """Apply declared filename overrides and ComfyUI App-mode metadata; graph otherwise untouched."""
+    """Apply workflow overrides and runtime settings, then expose the same graph in App mode."""
     g = png_workflow(data) if wf["format"] == "png" else json.loads(data)
     nodes = {n["id"]: n for n in g.get("nodes", [])}
+    # The preset supplies defaults. Explicit profile and GPU widget overrides take precedence.
+    if wf.get("hy15"):
+        _apply_hunyuan_video(g, nodes, wf)
     for o in wf.get("overrides", []):
         n = nodes.get(o["node"])
         if not n:
@@ -1521,8 +1653,12 @@ def prepare_workflow(wf, data, default_view):
             wvals.append(o["value"])
         elif not _apply_proxy_widget_override(g, n, o["widget_index"], o["value"]):
             raise RuntimeError(f"{wf['id']}: override target {o} not found (upstream workflow changed?)")
-    remap_models(g, PLAN.get("model_aliases") or {})
-    _bypass_uninstalled_loras(g, wf)
+    # An explicit empty mapping keeps a selected workflow independent of GPU aliases.
+    aliases = wf.get("model_aliases", PLAN.get("model_aliases")) or {}
+    remap_models(g, aliases)
+    if wf.get("hy15"):
+        _sync_hunyuan_metadata(g, nodes, wf)
+    _bypass_uninstalled_loras(g, wf, aliases)
     _link_turbo_shift_switch(g)
     _promote_trim_audio_start(g)
     wf = _attach_controlnet_ref_image(g, wf)

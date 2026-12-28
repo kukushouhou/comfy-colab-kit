@@ -1746,6 +1746,108 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
+
+/* HunyuanVideo uses the existing form, with two tasks and explicit quality modes. */
+.hy15-tabs {
+  margin: 12px 14px;
+  padding: 4px;
+  gap: 4px;
+  border: 0;
+  border-radius: 10px;
+  background: rgba(127, 127, 127, .12);
+}
+.hy15-tabs .easy-wf-tab {
+  flex: 1 1 0;
+  height: auto;
+  padding: 6px 2px;
+  font-size: 13px;
+  border: 0;
+  white-space: normal;
+}
+.hy15-tabs .easy-wf-tab:not(.active) { background: transparent; }
+.hy15-ref-pick {
+  flex: none;
+  width: auto;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+}
+.hy15-form {
+  container-type: inline-size;
+  padding-top: 0;
+  --hy15-highlight: #fbbf24;
+}
+:root[data-theme=light] .hy15-form { --hy15-highlight: #a85206; }
+.hy15-form > * { min-width: 0; flex-shrink: 0; }
+.hy15-form .easy-pill-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.hy15-form .easy-choice-pill { font: 600 12px system-ui, sans-serif; height: auto; padding: 8px 4px; }
+.hy15-form .easy-ratio-btn { padding-inline: 1px; min-width: 0; }
+.hy15-form .easy-ratio-name { font-weight: 600; }
+.hy15-form .easy-ratio-btn.active .easy-ratio-name { color: var(--hy15-highlight); }
+.hy15-form .easy-adv-body .easy-textarea { min-height: 60px; }
+.hy15-form .easy-mode-card { padding: 10px; gap: 4px; }
+.hy15-form .easy-card-title { font-size: 12.5px; }
+.hy15-form .easy-mode-card .easy-card-title { width: 100%; }
+.hy15-form .easy-card-sub { line-height: 1.5; }
+.hy15-form .active > .easy-card-title::after,
+.hy15-form .easy-choice-pill.active::after {
+  content: "✓";
+  margin-left: 5px;
+  color: var(--hy15-highlight);
+}
+.hy15-form .easy-mode-card.active > .easy-card-title::after { float: right; }
+.hy15-mode { gap: 8px; }
+.hy15-mode .easy-lbl { display: flex; flex-wrap: wrap; gap: 3px 8px; align-items: baseline; }
+.hy15-tech,
+.hy15-details-toggle {
+  color: var(--hy15-highlight);
+  font: 600 12px/1.4 system-ui, sans-serif;
+}
+.hy15-details-toggle {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.hy15-details-toggle:hover { text-decoration: underline; }
+#hy15-details {
+  border: 1px solid var(--line2);
+  border-radius: 10px;
+  background: rgba(127, 127, 127, .06);
+  padding: 11px;
+  font: 12px/1.45 system-ui, sans-serif;
+}
+#hy15-plan-state:not(:empty) {
+  font-weight: 600;
+  color: var(--hy15-highlight);
+  padding-bottom: 7px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+#hy15-details dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#hy15-details .wide { grid-column: 1 / -1; }
+#hy15-details dt { color: var(--muted); }
+#hy15-details dd { margin: 2px 0 0; font-weight: 500; font-variant-numeric: tabular-nums; }
+@container (max-width: 355px) {
+  .hy15-form .easy-ratio-grid:has([data-dim-ratio="ref"]) { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+  .hy15-form .easy-mode-card, .hy15-form .easy-clarity-card { padding-inline: 7px; }
+}
+@container (max-width: 252px) {
+  .hy15-form .easy-mode-grid, #hy15-details dl { grid-template-columns: minmax(0, 1fr); }
+}
+@media (pointer: coarse) {
+  .hy15-form .easy-textarea, .hy15-form .easy-input { font-size: 16px; }
+  .hy15-tabs button, .hy15-form :is(.easy-choice-pill, .hy15-details-toggle, .easy-adv-toggle) { min-height: 44px; }
+  .hy15-form :is(.easy-ref-link, .easy-ref-clear-btn, .easy-asset-upload-btn) { min-height: 44px; min-width: 44px; }
+}
 .easy-range-slider {
   width: 100%;
   accent-color: var(--y);
@@ -3717,6 +3819,26 @@ dialog.notify-dialog::backdrop {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
 }
 .pro-fetch-banner[hidden] { display: none !important; }
+.pro-fetch-banner.hy15-banner {
+  position: relative;
+  inset: auto;
+  z-index: 6;
+  max-height: 35vh;
+  max-height: 35dvh;
+  overflow-y: auto;
+  flex: none;
+}
+.hy15-banner .pro-fetch-actions { flex-wrap: wrap; max-width: 100%; }
+.hy15-banner .pro-fetch-actions .kit-fetch-btn.ghost { width: auto; margin: 0; }
+.hy15-banner .pro-fetch-chip { overflow-wrap: anywhere; max-width: 100%; }
+/* Keep the hidden editor's canvas at full size, even with the drawer open. */
+.hy15-banner:not([hidden]) + #comfy-frame.frame-visible {
+  position: relative;
+  inset: auto;
+  height: auto;
+  min-height: 0;
+  flex: 1 1 0;
+}
 .pro-fetch-banner.error {
   border-bottom-color: rgba(239, 68, 68, 0.55);
 }
