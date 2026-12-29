@@ -640,7 +640,7 @@ html.page-enlarged :is(.lb-stage,.easy-hero-viewport.has-zoom-img,.easy-fs-body)
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.14">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.15">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -980,10 +980,16 @@ html.page-enlarged :is(.lb-stage,.easy-hero-viewport.has-zoom-img,.easy-fs-body)
     </div>
   </div>
 
-  <div class="easy-stage-col">
+  <div class="easy-stage-col" id="easy-stage-col">
+    <div id="studio-loading" role="status" hidden>
+      <span class="studio-spinner" aria-hidden="true"></span>
+      <strong id="studio-loading-title"></strong>
+      <span id="studio-loading-detail"></span>
+      <button type="button" class="kit-fetch-btn" id="studio-retry" hidden></button>
+    </div>
     <div class="easy-stage-top">
       <div class="easy-stage-info">
-        <span class="easy-stage-fname" id="easy-stage-fname">准备就绪</span>
+        <span class="easy-stage-fname" id="easy-stage-fname"></span>
         <span class="easy-stage-meta" id="easy-stage-meta"></span>
       </div>
       <div class="easy-stage-actions" id="easy-stage-actions"></div>
@@ -5417,7 +5423,7 @@ setInterval(()=>{
  if((archiveModal?.open&&getSelectedArchiveProject()?.mode!=="open")||(viewed&&viewed.mode!=="open"))refreshProjects(false);
 },10000);
 </script>
-<script src="/_gate/static/h3.js?v=0.10.13"></script>
-<script src="/_gate/static/studio.js?v=0.10.14"></script>
+<script src="/_gate/static/h3.js?v=0.10.15"></script>
+<script src="/_gate/static/studio.js?v=0.10.15"></script>
 </body>
 </html>

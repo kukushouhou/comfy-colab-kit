@@ -7,7 +7,35 @@ from aiohttp.test_utils import TestClient, TestServer
 import brotli
 import pytest
 
-from gate.proxy import OVERLAY_TAG, Proxy
+from gate.proxy import KIT_INIT_PATH, OVERLAY_TAG, Proxy
+
+
+async def test_reattached_vm_legacy_bootstrap_yields_to_the_embedded_studio():
+    from tests.test_setup_helpers import setup
+    current = setup.KIT_JS
+    legacy = "\n".join(s for s in current.splitlines() if "window.__kitBridge" not in s)
+    backend = web.Application()
+
+    async def script(request):
+        assert "If-None-Match" not in request.headers
+        return web.Response(text=current if "current" in request.query else legacy,
+                            content_type="application/javascript", headers={"ETag": "old"})
+
+    backend.router.add_get(KIT_INIT_PATH, script)
+    async with TestServer(backend) as server:
+        proxy = Proxy(str(server.make_url("/")).rstrip("/"), "", lambda: None, lambda: None, lambda: None)
+        gate = web.Application()
+        gate.router.add_get(KIT_INIT_PATH, proxy.handle)
+        try:
+            async with TestClient(TestServer(gate)) as client:
+                response = await client.get(KIT_INIT_PATH, headers={"If-None-Match": "old"})
+                text = await response.text()
+                assert text.index("window.__kitBridge") < text.index("await app.loadGraphData")
+                assert response.headers["Cache-Control"] == "no-store" and "ETag" not in response.headers
+                assert response.content_type == "application/javascript"
+                assert await (await client.get(KIT_INIT_PATH + "?current")).text() == current
+        finally:
+            await proxy.close()
 
 
 async def test_proxy_headers_rewrites_accept_encoding():

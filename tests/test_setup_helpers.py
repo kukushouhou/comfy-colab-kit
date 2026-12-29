@@ -1868,6 +1868,7 @@ def test_studio_upload_rollback_blob_revoke_and_reset_epoch_isolation():
       activeWorkflowId: "",
     }};
     let gateLocked = false;
+    const currentActiveProjectId = () => "default";
     const currentStatus = () => ({{ private_task_gate: {{ locked: gateLocked }} }});
     const currentProfiles = () => [];
     const activeProfileObj = () => null;
@@ -1899,6 +1900,7 @@ def test_studio_upload_rollback_blob_revoke_and_reset_epoch_isolation():
     (async () => {{
       // 1) Failed upload MUST NOT revoke existing slot thumb, MUST NOT create/leak a new blob:, and MUST keep mw.value intact
       const mw = {{ nodeId: 12, widgetName: "image", value: "existing_ok.png" }};
+      st.widgets = [mw];
       await handleDirectFileUploadForSlot(mw, {{ name: "fail.png" }});
       if (mw.value !== "existing_ok.png" || st.uploadedThumbs["12:image"] !== "blob:http://localhost/old-valid") {{
         throw new Error("Failed upload corrupted existing slot state: " + JSON.stringify({{ mw, thumbs: st.uploadedThumbs }}));
@@ -1969,6 +1971,8 @@ def test_easy_mode_beginner_controls_optional_media_bypass_and_validation():
     st_lbl_end = studio_src.index("function renderEasyControls(")
     st_run_start = studio_src.index("async function runEasyGeneration(")
     st_run_end = studio_src.index("// ── Easy Mode: Hero Preview Stage")
+    loading_start = studio_src.index("function isolatingCanvas(")
+    loading_end = studio_src.index("function renderStudioLoading(")
 
     harness = f"""
     const isZh = () => true;
@@ -1988,13 +1992,16 @@ def test_easy_mode_beginner_controls_optional_media_bypass_and_validation():
     let renderCalls = 0;
     const renderEasyControls = () => {{ renderCalls += 1; }};
     let submittedPayload = null;
-    const getBridge = () => ({{
+    const bridge = {{
+      getActiveWorkflowId: () => "qwen21-edit",
       isReady: () => true,
       compileAndSubmit: async (opts) => {{
         submittedPayload = opts;
         return {{ job_id: "j-1", prompt_id: "p-1", compiled_prompt: {{}} }};
       }},
-    }});
+    }};
+    const getBridge = () => bridge;
+    {studio_src[loading_start:loading_end]}
     const window = {{ showToast: () => {{}} }};
     const st = {{
       submitting: false,
@@ -2094,6 +2101,12 @@ def test_easy_mode_beginner_controls_optional_media_bypass_and_validation():
     }}
 
     (async () => {{
+      // The server can be ready while the form is still disconnected.
+      m1.value = "portrait.png";
+      await runEasyGeneration();
+      if (submittedPayload || renderCalls) throw new Error("Submitted before the first form was ready");
+      st.preparedBridge = bridge;
+      m1.value = "";
       // 5a) Empty required Slot 1 blocks submission with friendly warning
       await runEasyGeneration();
       if (submittedPayload !== null) throw new Error("Should not submit when required reference image is empty");

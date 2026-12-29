@@ -25,7 +25,8 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 #: never forward the user's Access credentials to the backend
 STRIP_REQ = {"cf-access-jwt-assertion", "cf-access-authenticated-user-email", "cookie", "authorization",
              "cf-connecting-ip", "x-forwarded-for", "cf-ray", "cf-ipcountry", "cf-visitor"}
-OVERLAY_TAG = f'<script src="/_gate/static/overlay.js?v={__version__}-h3" defer></script>'
+OVERLAY_TAG = f'<script src="/_gate/static/overlay.js?v={__version__}-studio-load" defer></script>'
+KIT_INIT_PATH = "/extensions/kit_heartbeat/kit.js"
 
 
 DEFAULT_BACKEND_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -98,8 +99,8 @@ class Proxy:
             pass
 
     def _headers(self, req: web.Request) -> dict[str, str]:
-        is_root_doc = req.rel_url.path in ("/", "/index.html")
-        cond_hdrs = {"if-none-match", "if-modified-since"} if is_root_doc else set()
+        boot_asset = req.rel_url.path in ("/", "/index.html", KIT_INIT_PATH)
+        cond_hdrs = {"if-none-match", "if-modified-since"} if boot_asset else set()
         h = {k: v for k, v in req.headers.items() if k.lower() not in (HOP_BY_HOP | STRIP_REQ | cond_hdrs)}
         backend_host = self.backend.split("://", 1)[1]
         h["Host"] = backend_host
@@ -209,15 +210,29 @@ class Proxy:
         async with c.request(req.method, url, headers=self._headers(req), data=body, allow_redirects=False) as r:
             ctype = r.headers.get("Content-Type", "")
             headers = self._clean_resp_headers(r.headers, req.host)
-            if req.rel_url.path in ("/", "/index.html") and "text/html" in ctype:
-                html = inject_overlay(await r.text())
+            if req.rel_url.path == KIT_INIT_PATH and r.status == 200 and req.method == "GET":
+                # A reused VM keeps the earlier kit.init even after a gate upgrade.
+                # Patch only our own legacy bootstrap response, never the VM file
+                # or the native editor's manual open action.
+                body = await r.read()
+                if b'name: "kit.init"' in body and b"window.__kitBridge" not in body:
+                    body = body.replace(
+                        b"await app.loadGraphData(wf, true, true, info.default_workflow);",
+                        b"if (window.self !== window.top && window.__kitBridge) return;\n"
+                        b"          await app.loadGraphData(wf, true, true, info.default_workflow);", 1,
+                    )
+            elif req.rel_url.path in ("/", "/index.html") and "text/html" in ctype:
+                body = inject_overlay(await r.text()).encode("utf-8")
+            else:
+                body = None
+            if body is not None:
                 out_hdrs = {
                     k: v
                     for k, v in headers.items()
-                    if k.lower() not in ("content-type", "etag", "last-modified", "cache-control")
+                    if k.lower() not in ("etag", "last-modified", "cache-control")
                 }
                 out_hdrs["Cache-Control"] = "no-store"
-                return web.Response(status=r.status, text=html, content_type="text/html", headers=out_hdrs)
+                return web.Response(status=r.status, body=body, headers=out_hdrs)
             if direct:
                 # Only the small direct receipt is needed to match the current run's outputs.
                 return web.Response(status=r.status, body=await r.read(), headers=headers)

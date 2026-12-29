@@ -83,6 +83,12 @@
     _sessStopTimer: null,
     _sessToastTimer: null,
     activeWorkflowId: "",
+    preparedBridge: null,
+    formProject: "",
+    plainIsolating: false,
+    frameError: false,
+    plainLoading: null,
+    plainError: false,
     hy15: null,
     h3: null,
     h3Session: null,
@@ -1913,26 +1919,25 @@
   // ── Header Mode Switch, Timer & Stop Controls ────────────────────────────
   function setMode(nextMode) {
     flushPendingBridgeWrites(false);
-    if (nextMode === "pro" && (st.hy15?.isolating || st.h3?.isolating)) {
-      window.showToast?.(isZh() ? "请先准备好当前项目的模型，再打开高级视图。" : "Prepare the current project before opening Pro.");
-      return;
-    }
     const previous = st.mode;
     st.mode = nextMode === "pro" ? "pro" : "easy";
     if (st.mode === "pro" && typeof stopEasyAudio === "function") stopEasyAudio();
     try { localStorage.setItem("kit.view_mode", st.mode); } catch (_) { /* ignore */ }
     syncHeaderAndViewport();
     if (st.mode === "easy") {
-      if (previous === "pro" && st.h3Session && !st.h3Session.loading) {
+      if (previous === "pro" && st.h3Session && !st.h3Session.loading && !st.h3Session.isolating) {
         const bridge = getBridge();
         const opened = bridge?.getActiveWorkflowId();
         const target = activeProfileObj()?.workflows?.find((w) => w.id === opened);
         if (target && (opened !== st.h3Session.proStart || opened === st.activeWorkflowId)) {
           st.activeWorkflowId = opened;
-          st.h3Session.fromPro = Boolean(target.h3_enhancer && bridge.getH3Workflow?.()?.id === opened);
+          const marker = bridge.getH3Workflow?.();
+          st.h3Session.fromPro = Boolean(!preparingStudio() && target.h3_enhancer && marker?.id === opened &&
+            marker.enhancer?.filename === target.h3_enhancer.filename);
+          if (st.h3Session.fromPro) st.h3Session.loadError = st.h3Session.reload = false;
         }
       }
-      if (previous === "pro" && st.hy15 && !st.hy15.loading) {
+      if (previous === "pro" && st.hy15 && !st.hy15.loading && !st.hy15.isolating) {
         const bridge = getBridge();
         const opened = bridge?.getActiveWorkflowId();
         if (opened && (opened !== st.hy15.proStart ||
@@ -1946,13 +1951,15 @@
       const bridge = getBridge();
       if (st.hy15 && previous !== "pro") st.hy15.proStart = bridge?.getActiveWorkflowId();
       if (st.h3Session && previous !== "pro") st.h3Session.proStart = bridge?.getActiveWorkflowId();
-      if (bridge && typeof bridge.setProGraphMode === "function") bridge.setProGraphMode();
+      if (isolatingCanvas()) syncEasyFormFromBridge();
+      else if (bridge?.isReady()) bridge.setProGraphMode?.();
     }
     renderOnDemandFetchUi();
   }
 
   function syncHeaderAndViewport() {
     const s = currentStatus();
+    renderStudioLoading();
     const isReady = Boolean(s && s.state === "ready");
     const modeSeg = $("mode-seg");
     const btnEasy = $("mode-easy-btn");
@@ -2012,8 +2019,10 @@
     if (isReady) {
       if (frame) {
         frame.classList.add("frame-mounted");
-        const visible = st.mode === "pro" && !st.hy15?.isolating && !st.h3?.isolating;
-        frame.inert = Boolean(st.hy15?.isolating || st.h3?.isolating);
+        const visible = st.mode === "pro" && !isolatingCanvas();
+        // In Pro the native startup remains visible, but its temporary default
+        // graph can still be replaced. Never expose a previous project's graph.
+        frame.inert = preparingStudio() && !emptyEditorReady(getBridge());
         frame.classList.toggle("frame-visible", visible);
         frame.classList.toggle("frame-hidden", !visible);
       }
@@ -2326,21 +2335,20 @@
     const dialog = $("shutdown-dialog");
     if (!bar || !dialog) return;
     const plan = s?.state === "ready" && !s.private_task_gate?.locked ? s.shutdown : null;
-    if (!plan || plan.phase === "busy") {
+    // The full idle allowance is a deadline for the gate, not a warning at startup.
+    const left = plan?.at == null ? null : Math.max(0, Math.ceil(plan.at - Date.now() / 1000 - _serverClockOffset));
+    if (!plan || plan.phase === "busy" || left > 60) {
       bar.hidden = true;
       foldedDeadline = null;
       if (dialog.open) dialog.close();
       return;
     }
     const zh = isZh();
-    // Use the effective deadline for shutdown and keep the separate session cap in the GPU panel.
-    const left = plan.at == null ? null : Math.max(0, Math.ceil(plan.at - Date.now() / 1000 - _serverClockOffset));
     const timed = left != null && left > 0;
     const message = left === 0 ? (zh ? "正在确认是否可以关机" : "Checking whether it is safe to shut down") : shutdownMessage(plan);
     const extend = plan.reason === "max_session";
     const showAction = timed && plan.reason !== "unconfirmed" && !plan.restricted && s.can_extend_any !== false;
-    const showDialog = timed && left <= 60 && foldedDeadline !== plan.at;
-    if (left > 60) foldedDeadline = null;
+    const showDialog = timed && foldedDeadline !== plan.at;
     for (const id of ["shutdown-clock", "shutdown-countdown"]) {
       const el = $(id);
       el.hidden = !timed;
@@ -3671,10 +3679,147 @@
   function getBridge() {
     const frame = $("comfy-frame");
     try {
-      return frame?.contentWindow?.__kitBridge || null;
+      const bridge = frame?.contentWindow?.__kitBridge;
+      return bridge && bridge !== st.replacedBridge ? bridge : null;
     } catch (_) {
       return null;
     }
+  }
+
+  function isolatingCanvas() {
+    return Boolean(st.h3?.isolating || st.hy15?.isolating || st.plainIsolating);
+  }
+
+  function emptyEditorReady(bridge) {
+    // A scaffold with an explicitly empty catalog has no workflow to wait
+    // for. Pro is the only place to open one. Keep Easy read-only.
+    return !isolatingCanvas() && activeProfileObj()?.workflows?.length === 0 && bridge?.canLoadWorkflow?.();
+  }
+
+  // The server is ready before the browser has even started loading ComfyUI.
+  // Unlock the first form only after reading this canvas and applying its draft.
+  // Later workflow switches on that same canvas retain their editable drafts.
+  function preparingStudio() {
+    const bridge = getBridge();
+    return !bridge || st.preparedBridge !== bridge || isolatingCanvas();
+  }
+
+  function renderStudioLoading() {
+    const panel = $("studio-loading");
+    if (!panel) return;
+    const s = currentStatus();
+    const h = st.h3 || st.hy15;
+    const busy = s?.state === "ready" && !s.private_task_gate?.locked && preparingStudio();
+    const download = s?.models?.on_demand?.includes(st.activeWorkflowId) || s?.models?.fetching?.includes(st.activeWorkflowId);
+    // An on-demand download must remain reachable even on the very first tab.
+    for (const id of ["easy-controls-col", "easy-mobile-bar"]) {
+      const el = $(id);
+      if (el) el.inert = busy && !download;
+    }
+    for (const id of ["easy-form-scroll", "easy-mobile-enh-wrap", "easy-mobile-prompt"]) {
+      const el = $(id);
+      if (el) el.inert = Boolean(busy && download);
+    }
+    const pro = st.mode === "pro";
+    const failed = st.frameError || Boolean(h ? h.loadError : st.plainError);
+    panel.hidden = !busy || (pro && !failed && !isolatingCanvas() && !h?.loading && !st.plainLoading);
+    if (panel.hidden) return;
+    const bridge = getBridge();
+    const editor = bridge?.hasEditor?.() || bridge?.isReady();
+    const empty = emptyEditorReady(bridge);
+    const wf = activeProfileObj()?.workflows?.find(w => w.id === st.activeWorkflowId);
+    const opening = h?.loading || st.plainLoading || bridge?.getActiveWorkflowId?.() === wf?.id;
+    const label = opening && wf ? wfShortTitle(wf) : "";
+    const zh = isZh();
+    const host = pro ? document.body : $("easy-stage-col");
+    if (host && panel.parentElement !== host) host.prepend(panel);
+    panel.classList.toggle("pro", pro);
+    panel.classList.toggle("failed", Boolean(failed || empty));
+    panel.classList.toggle("compact", !pro && st.jobs.some(j => ["running","queued","archiving"].includes(j.status)));
+    $("studio-loading-title").textContent = empty ? (zh ? "此预设没有内置工作流" : "No preset workflow")
+      : download ? (zh ? "正在准备模型" : "Preparing models")
+      : st.frameError ? (zh ? "ComfyUI 未能加载" : "Could not load ComfyUI")
+      : failed ? (zh ? "工作流未能打开" : "Could not open workflow")
+      : !editor ? (zh ? "正在加载 ComfyUI" : "Loading ComfyUI")
+      : (zh ? `正在打开${label}工作流` : `Opening ${label || "workflow"}`);
+    $("studio-loading-detail").textContent = empty ? (zh ? "请在高级视图中打开工作流。" : "Open a workflow in Pro.")
+      : download
+      ? (s.models.fetching?.includes(st.activeWorkflowId)
+        ? (zh ? "模型下载完成后会自动打开工作流。" : "The workflow will open after the download.")
+        : (zh ? "请先下载当前工作流需要的模型。" : "Download the required models to open this workflow."))
+      : h?.loadError === "not_installed"
+      ? (zh ? "当前显卡上没有匹配的工作流，请重新启动显卡会话。" : "The installed workflow does not match. Restart the GPU session.")
+      : failed
+      ? (zh ? "已保留当前输入，请重试。" : "Your entries have been kept. Try again.")
+      : (zh ? "加载完成后即可编辑参数。" : "You can edit settings once loading finishes.");
+    const retry = $("studio-retry");
+    retry.textContent = zh ? "重试" : "Retry";
+    // A slow startup alone is not a failure.
+    retry.hidden = Boolean(download) || !failed;
+    if (st.mobileDrawerOpen && !download) {
+      st.mobileDrawerOpen = false;
+      $("easy-studio")?.classList.remove("drawer-open");
+    }
+  }
+
+  function studioPrepared(bridge) {
+    if (bridge !== getBridge() || !bridge?.isReady()) return;
+    const first = st.preparedBridge !== bridge;
+    st.preparedBridge = bridge;
+    st.frameError = false;
+    st.replacedBridge = null;
+    st.plainError = false;
+    // Clear inert on the real frame even when the form finished in Easy mode.
+    if (first) syncHeaderAndViewport();
+    else renderStudioLoading();
+    if (first && st.mode === "pro") bridge.setProGraphMode?.();
+  }
+
+  function checkStudioLoading() {
+    const s = currentStatus();
+    if (s?.state !== "ready" || s.private_task_gate?.locked || !preparingStudio()) return;
+    const bridge = getBridge();
+    const h = st.h3 || st.hy15;
+    if (bridge) st.frameError = Boolean(bridge.editorFailed?.());
+    if (emptyEditorReady(bridge)) {
+      const frame = $("comfy-frame");
+      if (frame) frame.inert = false;
+      renderStudioLoading();
+      return;
+    }
+    if (h?.loading && h.loadingBridge !== bridge) {
+      h.loading = "";
+      h.loadingBridge = null;
+    }
+    // A bridge notification can precede widget registration or the host listener.
+    // Inspect live readiness on the existing UI clock, without network polling.
+    if ((bridge?.canLoadWorkflow?.() ?? bridge?.isReady()) && !h?.loading && !h?.loadError &&
+        !st.plainError && !st.plainLoading && !s.models?.on_demand?.includes(st.activeWorkflowId) &&
+        !s.models?.fetching?.includes(st.activeWorkflowId)) {
+      syncEasyFormFromBridge();
+    }
+    renderStudioLoading();
+  }
+
+  function retryStudioLoading() {
+    const h = st.h3 || st.hy15;
+    const bridge = getBridge();
+    st.frameError = false;
+    st.plainError = false;
+    if (h) {
+      h.loadError = false;
+      h.reload = true;
+    }
+    if (bridge?.canLoadWorkflow?.() && !h?.loading && !st.plainLoading) {
+      syncEasyFormFromBridge();
+    } else {
+      // Only replace the embedded editor. The gate and current project stay open.
+      const frame = $("comfy-frame");
+      st.replacedBridge = bridge;
+      st.plainLoading = null;
+      if (frame) frame.src = frame.src;
+    }
+    renderStudioLoading();
   }
 
   function activeProfileObj() {
@@ -4244,7 +4389,7 @@
           if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "重试下载模型" : "Retry Download"; }
           if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "重试" : "Retry"; }
         } else if (curIsPending) {
-          if (runBtn) { runBtn.disabled = false; runBtn.textContent = st.h3 ? (isZh() ? "下载模型" : "Download model") : (isZh() ? "下载模型并运行" : "Download & Run"); }
+          if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "下载模型" : "Download model"; }
           if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "下载" : "Fetch"; }
         } else {
           if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
@@ -4363,11 +4508,14 @@
     // Filenames alone do not identify configured modes. Preserve a manually
     // opened legacy graph or an old same-name file as the user's native graph.
     const native = !wf.hy15 || getBridge()?.getHy15WorkflowId?.() !== id;
+    // Simply returning from Pro cannot validate the same rejected default.
+    if (native && preparingStudio()) return;
     if (!st.hy15) renderWorkflowTabs();
     st.hy15.nativeId = native ? id : "";
     st.activeWorkflowId = id;
     renderWorkflowTabs();
     st.hy15.opened = id;
+    st.hy15.loadError = false;
     st.hy15.reload = false;
     st.easyFormWarn = "";
     st.missingReqSlotKey = "";
@@ -4433,8 +4581,8 @@
     const id = wf.id;
     const native = h.nativeId === id;
     const plan = native ? { task: id.includes("-i2v") ? "i2v" : "t2v", mode: "native" } : wf.hy15;
-    const canLoad = !waiting && !h.loading && bridge?.isReady();
-    const live = canLoad && !h.reload && hy15GraphMatches(bridge, id);
+    const canLoad = !waiting && !h.loading && !h.loadError && (bridge?.canLoadWorkflow?.() ?? bridge?.isReady());
+    const live = canLoad && !h.reload && bridge.isReady() && hy15GraphMatches(bridge, id);
     const readBack = live && (h.readyId === id || h.opened === id);
     const spec = live ? hy15LiveSettings(plan, bridge) : plan;
     const inputs = wf.app_inputs.slice();
@@ -4491,44 +4639,40 @@
     // supplies their values and can be submitted without reloading anything.
     h.readyId = live ? id : "";
     if (live) h.opened = "";
-    h.loadError = false;
     st.widgets = widgets;
-    if (h.isolating && live) {
-      h.isolating = false;
-      syncHeaderAndViewport();
-      if (st.mode === "pro") bridge.setProGraphMode();
-    }
-    if (canLoad && !live && (st.mode === "easy" || h.isolating)) {
+    if (h.isolating && live) h.isolating = false;
+    if (canLoad && !live && (st.mode === "easy" || h.isolating || preparingStudio())) {
       // There is only one Comfy canvas. Finish the current load before loading
       // the latest selection, never applying the draft to an intermediate graph.
       h.loading = id;
-      h.reload = false;
+      h.loadingBridge = bridge;
       bridge.loadWorkflow(id, {
         requireHy15: !native,
         isCurrentWorkflow: () => h === st.hy15 && st.activeWorkflowId === id && getBridge() === bridge,
       }).then((loaded) => {
-        if (h !== st.hy15) return;
+        if (h !== st.hy15 || bridge !== getBridge()) return;
         h.loading = "";
-        if (loaded !== false && bridge === getBridge() && !hy15GraphMatches(bridge, id) && st.activeWorkflowId === id) {
+        if (st.activeWorkflowId === id && (!loaded || !bridge.isReady() || !hy15GraphMatches(bridge, id))) {
           h.loadError = true;
           renderOnDemandFetchUi();
+          renderStudioLoading();
         } else {
+          if (st.activeWorkflowId === id) h.reload = false;
           syncEasyFormFromBridge();
         }
-      }).catch(() => {
-        if (h !== st.hy15) return;
+      }).catch((err) => {
+        if (h !== st.hy15 || bridge !== getBridge()) return;
         h.loading = "";
         if (st.activeWorkflowId !== id) return syncEasyFormFromBridge();
-        h.loadError = true;
-        if (h.isolating) {
-          st.mode = "easy";
-          syncHeaderAndViewport();
-        }
+        h.loadError = err?.code === "not_installed" ? "not_installed" : true;
         renderOnDemandFetchUi();
+        renderStudioLoading();
       });
     }
     renderEasyControls();
     renderOnDemandFetchUi();
+    if (live) studioPrepared(bridge);
+    else renderStudioLoading();
   }
 
   function renderWorkflowTabs() {
@@ -4631,6 +4775,7 @@
     if (st.hy15) {
       st.hy15.opened = "";
       st.hy15.reload = Boolean(st.hy15.loadError || st.hy15.isolating);
+      st.hy15.loadError = false;
       syncEasyFormFromBridge();
       return;
     }
@@ -4641,19 +4786,36 @@
       return;
     }
 
-    const bridge = getBridge();
-    if (bridge && bridge.isReady()) {
-      try {
-        await bridge.loadWorkflow(wfId);
-      } catch (e) {
-        if (pendingUpload && st.pendingRefUpload === pendingUpload) {
-          st.pendingRefUpload = null;
-          throw e;
-        }
-        console.warn("[studio] loadWorkflow:", e);
+    st.plainError = false;
+    await syncEasyFormFromBridge();
+    if (st.plainError && pendingUpload && st.pendingRefUpload === pendingUpload) {
+      st.pendingRefUpload = null;
+      throw new Error(isZh() ? "工作流未能打开，请重试。" : "Could not open workflow. Please retry.");
+    }
+  }
+
+  async function openPlainWorkflow(bridge, id) {
+    const project = currentActiveProjectId();
+    // GPU/profile changes reset their specialised sessions. Never install a
+    // plain graph over an active H3 or Hunyuan selection.
+    const current = () => getBridge() === bridge && project === currentActiveProjectId()
+      && st.activeWorkflowId === id && !st.hy15 && !st.h3;
+    const load = bridge.loadWorkflow(id, { isCurrentWorkflow: current });
+    st.plainLoading = load;
+    try {
+      const loaded = await load;
+      if (current()) {
+        st.plainError = !loaded || !bridge.isReady() || bridge.getActiveWorkflowId() !== id;
+        if (!st.plainError) st.plainIsolating = false;
+      }
+    } catch (_) {
+      if (current()) st.plainError = true;
+    } finally {
+      if (st.plainLoading === load) {
+        st.plainLoading = null;
+        if (currentStatus()?.state === "ready" && !currentStatus()?.private_task_gate?.locked) syncEasyFormFromBridge();
       }
     }
-    syncEasyFormFromBridge();
   }
 
   function syncEasyFormFromBridge() {
@@ -4663,6 +4825,7 @@
     const wf = prof?.workflows?.find((w) => w.id === st.activeWorkflowId) || prof?.workflows?.[0];
     if (!wf) return;
 
+    st.formProject = currentActiveProjectId();
     const s = currentStatus();
     const onDemand = s?.models?.on_demand || [];
     const fetching = s?.models?.fetching || [];
@@ -4674,17 +4837,21 @@
       return;
     }
     const h3 = st.h3?.sync(wf, bridge, wfWaitingModels);
-    const isBridgeReady = h3 ? h3.live : Boolean(bridge && bridge.isReady());
+    const isBridgeReady = h3 ? h3.live : Boolean(bridge?.isReady() && !wfWaitingModels && !st.plainIsolating &&
+      bridge.getActiveWorkflowId() === wf.id && !st.plainLoading && !st.plainError);
     if (h3) {
       st.widgets = h3.inputs;
-    } else if (isBridgeReady && !wfWaitingModels) {
-      const bridgeWf = bridge.getActiveWorkflowId();
-      if (bridgeWf && bridgeWf !== wf.id) {
-        bridge.loadWorkflow(wf.id).then(() => syncEasyFormFromBridge()).catch(() => {});
-        return;
-      }
+    } else if (isBridgeReady) {
       const liveInputs = bridge.readPromotedInputs(wf.app_inputs);
-      st.widgets = liveInputs.length ? liveInputs : fallbackInputsFromProfile(wf);
+      // Preserve a pending slot selection when returning from Pro to the
+      // same graph. A project change clears the old widget objects instead.
+      st.widgets = liveInputs.length ? liveInputs.map(input => {
+        const pending = st.widgets.find(w => w._assetRequest && w._assetWorkflow === wf.id &&
+          w.nodeId === input.nodeId && w.widgetName === input.widgetName && w.value === input.value);
+        return pending ? Object.assign(pending, input) : input;
+      }) : fallbackInputsFromProfile(wf);
+    } else if (!wfWaitingModels && !st.plainLoading && !st.plainError && (bridge?.canLoadWorkflow?.() ?? bridge?.isReady())) {
+      return openPlainWorkflow(bridge, wf.id);
     } else {
       st.widgets = fallbackInputsFromProfile(wf);
     }
@@ -4739,6 +4906,8 @@
     }
 
     renderEasyControls();
+    if (isBridgeReady) studioPrepared(bridge);
+    else renderStudioLoading();
     if (h3) {
       renderOnDemandFetchUi();
       if (st.mode === "pro") syncHeaderAndViewport();
@@ -4824,7 +4993,7 @@
     }
     st._pendingTextWrites.delete(editKey);
     const bridge = getBridge();
-    if (bridge && bridge.isReady() && writeWidgetToBridge(bridge, w, val, st.mode === "easy")) {
+    if (bridge?.isReady() && bridge.getActiveWorkflowId() === wfId && writeWidgetToBridge(bridge, w, val, st.mode === "easy")) {
       delete st.preBridgeEdits[editKey];
     } else {
       st.preBridgeEdits[editKey] = val;
@@ -4948,13 +5117,14 @@
   }
 
   async function uploadFileToComfy(file, overwrite = true) {
+    const project = currentActiveProjectId();
     const fd = new FormData();
     fd.append("image", file, file.name);
     fd.append("overwrite", String(overwrite));
     const r = await fetch("/upload/image", { method: "POST", body: fd });
     const j = await r.json().catch(() => ({}));
-    if (r.status === 423 && window.kitProjects?.handleLockedError) {
-      window.kitProjects.handleLockedError(j.project_id || currentActiveProjectId());
+    if (r.status === 423 && project === currentActiveProjectId() && window.kitProjects?.handleLockedError) {
+      window.kitProjects.handleLockedError(j.project_id || project);
     }
     if (!r.ok) throw new Error(j.message || j.error || `上传失败 (${r.status})`);
     return j.name || file.name;
@@ -5138,6 +5308,7 @@
     const project = currentActiveProjectId();
     const previous = mw.value;
     const request = gateApi(`/_gate/archive/assets/${encodeURIComponent(aid)}/stage_input`, { method: "POST" });
+    mw._assetWorkflow = st.activeWorkflowId;
     mw._assetRequest = request;
     try {
       const res = await request;
@@ -7052,8 +7223,15 @@
     if (st.h3) return st.h3.selectMedia(mw, { file });
     if (st.hy15) return setHy15Reference(mw, { file });
     const wkey = `${mw.nodeId}:${mw.widgetName}`;
+    const project = currentActiveProjectId(), workflow = st.activeWorkflowId, previous = mw.value;
+    const request = uploadFileToComfy(file, false).then(name => ({name}));
+    mw._assetWorkflow = workflow;
+    mw._assetRequest = request;
+    const current = () => mw._assetRequest === request && project === currentActiveProjectId() &&
+      workflow === st.activeWorkflowId && st.widgets.includes(mw) && mw.value === previous;
     try {
-      const uploadedName = await uploadFileToComfy(file);
+      const {name: uploadedName} = await request;
+      if (!current()) return;
       const localUrl = URL.createObjectURL(file);
       setSlotUploadedThumb(wkey, localUrl);
       st.openAssetSlotIdx = -1;
@@ -7063,7 +7241,9 @@
       setWidgetVal(mw, uploadedName, true);
       refreshAssetLibrary();
     } catch (err) {
-      alert(err.message);
+      if (current()) alert(err.message);
+    } finally {
+      if (mw._assetRequest === request) delete mw._assetRequest;
     }
   }
 
@@ -7194,7 +7374,9 @@
   }
 
   async function runEasyGeneration() {
-    if (st.submitting) return;
+    // Downloads have their own progress and disabled buttons. Only the
+    // on-demand action needs to work before initial editing is enabled.
+    if (st.submitting || (preparingStudio() && !currentStatus()?.models?.on_demand?.includes(st.activeWorkflowId))) return;
     const picking = st.widgets.filter(w => w._assetRequest);
     if (picking.length) {
       // Do not submit the old picture while the last selected one is being staged.
@@ -7230,8 +7412,12 @@
     const h = st.hy15;
     const h3 = st.h3;
     const bridge = getBridge();
+    const project = currentActiveProjectId();
     const isCurrentWorkflow = () => h3 ? h3 === st.h3 && h3.canWrite(bridge, curWfPre.id)
-      : h === st.hy15 && hy15CanWrite(bridge, curWfPre.id) && bridge === getBridge();
+      : h ? h === st.hy15 && hy15CanWrite(bridge, curWfPre.id) && bridge === getBridge()
+      : bridge === getBridge() && bridge?.isReady() && !st.plainLoading && !st.plainError &&
+        project === currentActiveProjectId() && st.activeWorkflowId === curWfPre?.id &&
+        bridge.getActiveWorkflowId() === curWfPre.id;
     if (h3 && (!isCurrentWorkflow() || h3.issue())) {
       renderOnDemandFetchUi();
       window.showToast?.(h3.issue());
@@ -7269,8 +7455,8 @@
       syncEasyFormWarnBanner();
     }
 
-    if (!bridge || !bridge.isReady()) {
-      alert(isZh() ? "ComfyUI 引擎正在完成初始化，请稍候 1~2 秒再试" : "ComfyUI engine is still initializing, please retry in a moment.");
+    if (!isCurrentWorkflow()) {
+      window.showToast?.(isZh() ? "工作流尚未准备好，未开始生成。" : "Waiting for the workflow. Nothing was submitted.");
       return;
     }
     st.submitting = true;
@@ -7333,7 +7519,7 @@
 
       const isEnhOff = Boolean(enhancerWidget && !enhancerWidget.value);
       const res = await bridge.compileAndSubmit({
-        ...(h || h3 ? { isCurrentWorkflow, sequencedSeed } : {}),
+        isCurrentWorkflow, sequencedSeed,
         widgetValues,
         bypassNodeIds,
         disableEnhancer: isEnhOff,
@@ -7341,7 +7527,7 @@
         randomizeEnhancerSeed: !isEnhOff,
         seedTargets,
       });
-      if ((h || h3) && !isCurrentWorkflow()) return;
+      if (!isCurrentWorkflow()) return;
       h3?.submitted(res?.compiled_prompt?.["115"]?.inputs?.aspect_ratio);
       if (res?.compiled_prompt && typeof res.compiled_prompt === "object") {
         const plan = buildPipelinePlanFromPrompt(res.compiled_prompt, {
@@ -7374,8 +7560,9 @@
       if (res?.job_id || res?.prompt_id) st.selectedJobId = res.job_id || res.prompt_id;
       await refreshEasyJobs();
     } catch (err) {
+      if (project !== currentActiveProjectId()) return;
       if (/已锁定|locked/i.test(err?.message || "") && window.kitProjects?.handleLockedError) {
-        window.kitProjects.handleLockedError(currentActiveProjectId());
+        window.kitProjects.handleLockedError(project);
       } else {
         alert(err.message);
       }
@@ -7430,6 +7617,10 @@
 
   async function useCurrentOutputAsReference(asset) {
     if (!asset || !asset.id) return;
+    if (preparingStudio()) {
+      window.showToast?.(isZh() ? "工作流正在加载，请稍后再选择参考素材。" : "Wait for the workflow before choosing a reference.");
+      return;
+    }
     const previewUrl = asset.thumb_url || asset.url || `/_gate/archive/assets/${encodeURIComponent(asset.id)}`;
     const isVidAsset = isVideoMimeOrName(asset.mime, asset.filename);
     if (st.h3 || isVidAsset && canContinueVideo()) {
@@ -9686,6 +9877,17 @@
   // ── Initialization & Event Wiring ────────────────────────────────────────
   function initStudio() {
     initShutdown();
+    const editorFrame = $("comfy-frame");
+    editorFrame?.addEventListener("load", () => {
+      if (currentStatus()?.state !== "ready" || currentStatus()?.private_task_gate?.locked ||
+          !editorFrame.src.includes("embed=1")) return;
+      // The deferred bridge is present by the frame's load event, including
+      // when ComfyUI itself still needs time to initialise.
+      st.frameError = !getBridge();
+      checkStudioLoading();
+    });
+    const retryStudio = $("studio-retry");
+    if (retryStudio) retryStudio.onclick = retryStudioLoading;
     const btnEasy = $("mode-easy-btn");
     const btnPro = $("mode-pro-btn");
     if (btnEasy) btnEasy.onclick = () => setMode("easy");
@@ -9793,19 +9995,18 @@
       const d = ev.data;
       if (!d || d.source !== "kit-comfy-bridge") return;
       if (d.type === "bridge_ready" || d.type === "workflow_loaded") {
-        if ((st.hy15 || st.h3) && d.type === "workflow_loaded") return; // The awaited loader applies the latest draft once.
-        if (st.hy15 && d.type === "bridge_ready") st.hy15.loading = "";
-        if (st.h3 && d.type === "bridge_ready") {
-          st.h3.loading = "";
-          st.h3.loadError = false;
-        }
+        if (currentStatus()?.state !== "ready" || currentStatus()?.private_task_gate?.locked) return;
+        // The awaited loader applies the selected workflow exactly once, including
+        // when the default graph notification was queued behind a manual switch.
+        if (d.type === "workflow_loaded" || !preparingStudio()) return;
         if (d.detail?.workflowId && !st.activeWorkflowId) {
           st.activeWorkflowId = d.detail.workflowId;
         }
-        syncEasyFormFromBridge();
+        checkStudioLoading();
         refreshEasyJobs();
       } else if (d.type === "graph_workflow_opened") {
         const openedWf = String(d.detail?.workflowId || "").trim();
+        if (st.h3?.isolating || st.hy15?.isolating) return;
         if (st.mode === "pro" && !st.hy15?.loading && getBridge()?.getActiveWorkflowId() === openedWf) {
           adoptHy15Workflow(openedWf);
         }
@@ -10036,7 +10237,7 @@
     });
 
     document.addEventListener("paste", async (ev) => {
-      if (st.mode !== "easy" || currentStatus()?.state !== "ready") return;
+      if (st.mode !== "easy" || currentStatus()?.state !== "ready" || preparingStudio()) return;
       const activeTag = document.activeElement?.tagName;
       if (activeTag === "TEXTAREA" || activeTag === "INPUT") return;
       const mediaWidgets = st.widgets.filter((w) => w.kind === "image" || w.kind === "video");
@@ -10071,6 +10272,7 @@
       renderShutdown(s);
       if (s?.private_task_gate?.locked) return;
       if (s?.state === "ready") {
+        checkStudioLoading();
         const hGpu = $("h-gpu");
         if (hGpu) updateSessionHeaderPill(hGpu, s);
         const sPop = $("sess-popover");
@@ -10122,6 +10324,13 @@
   }
 
   function resetProfileStudioState() {
+    st.preparedBridge = st.replacedBridge = st.plainLoading = null;
+    st.formProject = "";
+    st.plainIsolating = false;
+    st.frameError = false;
+    st.plainError = false;
+    const loading = $("studio-loading");
+    if (loading) loading.hidden = true;
     const hero = $("easy-hero-viewport");
     const video = hero?.querySelector("video");
     if (video) {
@@ -10363,8 +10572,8 @@
               }
               return;
             }
-            if (loadTarget && st.mode === "easy" && st.activeWorkflowId === loadTarget && bridge && bridge.isReady() && bridge.getActiveWorkflowId() !== loadTarget) {
-              await bridge.loadWorkflow(loadTarget).catch(() => {});
+            if (loadTarget && st.mode === "easy" && st.activeWorkflowId === loadTarget && bridge === getBridge()) {
+              st.plainError = false;
               syncEasyFormFromBridge();
             }
           })();
@@ -10377,7 +10586,7 @@
         }
         renderOnDemandFetchUi();
         if (st.mode === "easy") {
-          if (!st.widgets.length) syncEasyFormFromBridge();
+          if (!st.widgets.length && preparingStudio()) syncEasyFormFromBridge();
           else if (curFetching > 0 || fetchJustEnded || modelsNewlyReady) renderWorkflowTabs();
           if (!st.jobs.length && !st._initialJobsFetched) {
             st._initialJobsFetched = true;
@@ -10433,12 +10642,22 @@
         st.h3Session.dispose();
         st.h3Session = null;
       }
-      if ((st.hy15 || st.h3) && (st.hy15 || st.h3).project !== currentActiveProjectId()) {
+      const previousProject = (st.hy15 || st.h3)?.project || st.formProject;
+      if (previousProject && previousProject !== currentActiveProjectId()) {
+        st.preparedBridge = null;
+        st.frameError = false;
+        st.plainLoading = null;
+        st.plainIsolating = false;
+        st.plainError = false;
         cancelPendingBridgeWrites();
         st.preBridgeEdits = {};
         st.seedLocked = {};
         st.refDimsCache = {};
         st.widgets = [];
+        const form = $("easy-form-scroll");
+        if (form) form.innerHTML = "";
+        const prompt = $("easy-mobile-prompt");
+        if (prompt) prompt.value = "";
         st.hy15 = null;
         st.h3Session?.dispose();
         st.h3 = st.h3Session = null;
@@ -10449,13 +10668,15 @@
           const session = st.hy15 || st.h3;
           session.isolating = true;
           session.reload = true;
-          const models = currentStatus()?.models;
-          if (models?.on_demand?.includes(st.activeWorkflowId) || models?.fetching?.includes(st.activeWorkflowId)) {
-            st.mode = "easy";
-          }
-          syncHeaderAndViewport();
-          syncEasyFormFromBridge();
+        } else {
+          st.plainIsolating = Boolean(st.activeWorkflowId);
         }
+        const models = currentStatus()?.models;
+        if (models?.on_demand?.includes(st.activeWorkflowId) || models?.fetching?.includes(st.activeWorkflowId)) {
+          st.mode = "easy";
+        }
+        syncHeaderAndViewport();
+        syncEasyFormFromBridge();
       } else {
         for (const w of st.widgets) {
           if (isMediaWidget(w)) {

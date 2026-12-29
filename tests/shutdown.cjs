@@ -34,10 +34,13 @@ function show(at, phase="countdown", reason="idle", restricted=false) {
 }
 async function main() {
 initShutdown();
-show(161);
-assert.equal(ids["shutdown-clock"].textContent, "01:01");
+for (const deadline of [1300, 161, 161.01]) {
+  show(deadline);
+  assert.ok(!dialog.open && bar.hidden);
+}
 show(160);
 assert.ok(dialog.open && bar.hidden);
+assert.equal(ids["shutdown-countdown"].textContent, "01:00");
 ids["shutdown-fold"].onclick({preventDefault() {}});
 show(160);
 assert.ok(!dialog.open && !bar.hidden);
@@ -48,7 +51,7 @@ assert.ok(dialog.open && ids["shutdown-countdown"].classList.urgent);
 ids["shutdown-keep"].onclick();
 await new Promise(resolve => setImmediate(resolve));
 assert.deepEqual(requests[0], ["/_gate/extend", {idle_only:true}]);
-assert.ok(!dialog.open && ids["shutdown-clock"].textContent === "30:00");
+assert.ok(!dialog.open && bar.hidden);
 applyGateStatus({server_time:95, shutdown:{phase:"countdown",at:120}});
 assert.equal(S.shutdown.at, 1900);
 show(135, "countdown", "max_session");
@@ -59,6 +62,7 @@ assert.equal(ids["shutdown-keep"].textContent, "加时 30 分钟");
 ids["shutdown-keep"].onclick();
 await new Promise(resolve => setImmediate(resolve));
 assert.deepEqual(requests[1], ["/_gate/extend", {minutes:30}]);
+assert.ok(!dialog.open && bar.hidden);
 S.can_extend_any = false;
 show(139);
 assert.ok(ids["shutdown-keep"].hidden);

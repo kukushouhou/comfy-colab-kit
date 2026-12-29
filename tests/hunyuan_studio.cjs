@@ -241,6 +241,16 @@ const active = (id) => {
   await submit(); assert.equal(submissions.length, 1);
   corrupt = false; await select(fast); await tick();
   active(fast);
+  // A valid workflow opened manually after an error becomes the source on return.
+  corrupt = true; await select(fine); await tick();
+  assert.ok(st.hy15.loadError);
+  corrupt = false;
+  harness.setMode("pro"); await bridge.loadWorkflow(fine);
+  write(44, "text", "native recovery");
+  harness.setMode("easy"); await tick();
+  active(fine);
+  assert.equal(widget(44, "text").value, "native recovery");
+  await select(fast); await tick();
   pausedLoad = new Promise((r) => { release = r; });
   await select(fine); await select(image(fast)); text(44, "latest");
   await submit(); assert.equal(submissions.length, 1);

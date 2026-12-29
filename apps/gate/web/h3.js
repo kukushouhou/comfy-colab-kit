@@ -100,16 +100,22 @@
 
     function load(bridge, id) {
       api.loading = id;
+      api.loadingBridge = bridge;
+      const selected = () => current() && st.activeWorkflowId === id && bridge === getBridge();
       bridge.loadWorkflow(id, {
         requireH3: wf.h3_enhancer.filename,
-        isCurrentWorkflow: () => current() && st.activeWorkflowId === id && bridge === getBridge(),
+        isCurrentWorkflow: selected,
       }).then((loaded) => {
-        if (loaded && current() && st.activeWorkflowId === id && !matches(bridge)) api.loadError = true;
-      }).catch(() => {
-        if (current() && st.activeWorkflowId === id) api.loadError = true;
+        if (!selected()) return;
+        api.loadError = !loaded || !bridge.isReady() || !matches(bridge);
+        // A same-name graph from the previous project is not proof of a successful load.
+        if (!api.loadError) api.reload = false;
+      }).catch((err) => {
+        if (selected()) api.loadError = err?.code === "not_installed" ? "not_installed" : true;
       }).finally(() => {
-        if (getBridge() !== bridge) return;
+        if (api.loadingBridge !== bridge) return;
         api.loading = "";
+        api.loadingBridge = null;
         if (current()) syncEasyFormFromBridge();
       });
     }
@@ -118,13 +124,12 @@
       wf = next;
       if (!drafts.has(wf.id)) drafts.set(wf.id, { values: new Map(), refs: new Map(), pending: new Map() });
       draft = drafts.get(wf.id);
-      const connected = bridge?.isReady() && !waiting && !api.loading;
-      const live = connected && !api.reload && matches(bridge);
+      const connected = (bridge?.canLoadWorkflow?.() ?? bridge?.isReady()) && !waiting && !api.loading;
+      const live = connected && !api.reload && !api.loadError && bridge.isReady() && matches(bridge);
       const readBack = live && (api.readyId === wf.id || api.fromPro) && canvas === bridge;
       api.waiting = waiting;
       api.readyId = live ? wf.id : "";
       if (connected && !live && !api.loadError) {
-        api.reload = false;
         if (bridge.getH3Workflow) load(bridge, wf.id);
         else api.loadError = true;
       }
@@ -408,7 +413,9 @@
       const needsDownload = videos && enhancer?.value && (!Array.isArray(models?.on_demand) ||
         models.on_demand.includes(fetchId) || models.fetching?.includes(fetchId) || api.fetchRequest === fetchId);
       const unavailable = !canWrite(getBridge(), wf.id);
-      const reason = api.loadError ? t("此模式尚未就绪，请重新启动显卡会话。", "Restart the GPU session to use this mode.")
+      const reason = api.loadError === "not_installed"
+        ? t("当前显卡上没有匹配的工作流，请重新启动显卡会话。", "The installed workflow does not match. Restart the GPU session.")
+        : api.loadError ? t("工作流未能打开，请重试。", "The workflow could not open. Please retry.")
         : unavailable ? t("正在准备工作流…", "Preparing workflow…")
         : busy ? t("正在读取素材…", "Reading media…")
         : missing ? (cont ? t("请先选择要续接的视频", "Choose a video to continue") : t("请先选择必填素材", "Choose the required media"))

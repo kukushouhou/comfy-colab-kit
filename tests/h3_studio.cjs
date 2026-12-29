@@ -11,7 +11,9 @@ function element() {
 }
 for (const id of ["easy-wf-tabs", "easy-form-scroll", "easy-fetch-card", "easy-run-btn", "easy-mobile-run",
   "comfy-frame", "easy-adv-toggle-btn", "easy-main-prompt", "easy-enh-btn", "h3-enhancement", "h3-length",
-  "h3-download", "h3-duration", "h3-context", "h3-seconds", "pro-fetch-banner", "pro-fetch-toggle-btn"]) elements[id] = element();
+  "h3-download", "h3-duration", "h3-context", "h3-seconds", "pro-fetch-banner", "pro-fetch-toggle-btn",
+  "studio-loading", "studio-loading-title", "studio-loading-detail", "studio-retry",
+  "easy-controls-col", "easy-mobile-bar"]) elements[id] = element();
 const form = elements["easy-form-scroll"], run = elements["easy-run-btn"], info = elements["h3-enhancement"];
 const length = elements["h3-length"];
 const click = (key, value) => controls.get(`${key}:${value}`).onclick({stopPropagation() {}});
@@ -135,13 +137,15 @@ global.fetch = async (url, opts) => {
   }
   return ok({});
 };
-eval(source("overlay").replace("setTimeout(openDefault, 800);", "workflowReady = true;"));
+// Drive the real default-loader callback, including the initially empty graph.
+eval(source("overlay").replace("setTimeout(openDefault, 800);", "global.openDefault = openDefault;"));
 elements["comfy-frame"].contentWindow = window;
 const bridge = window.__kitBridge;
 eval(source("studio").replace("window.kitStudio = {", `
   global.harness = { st, activeProfileObj, syncEasyFormFromBridge, selectEasyWorkflow, runEasyGeneration, setWidgetVal, setMode,
     useCurrentOutputAsReference, renderOnDemandFetchUi, resetProfileStudioState, buildPipelinePlanFromPrompt,
-    computeOptimisticStagedName, renderStageAndFilmstrip, triggerOnDemandFetch, collectUnifiedAssetItems };
+    checkStudioLoading, retryStudioLoading, handleDirectFileUploadForSlot, computeOptimisticStagedName, renderStageAndFilmstrip,
+    triggerOnDemandFetch, collectUnifiedAssetItems };
   window.kitStudio = {`));
 const { st, runEasyGeneration: runNow, syncEasyFormFromBridge: sync, renderOnDemandFetchUi: update, setMode } = harness;
 const widget = (nodeId, name) => st.widgets.find((w) => w.nodeId == nodeId && w.requestedName === name);
@@ -154,6 +158,143 @@ const type = (txt) => harness.setWidgetVal(widget(9101, "text"), txt, false, tru
 const duration = (s) => { elements["h3-seconds"].value = String(s); elements["h3-seconds"].oninput(); };
 const toggle = () => elements["easy-enh-btn"].onclick();
 const result = () => submissions.at(-1).prompt;
+
+async function checkColdStart() {
+  const loading = elements["studio-loading"], controls = elements["easy-controls-col"];
+  const mobile = elements["easy-mobile-bar"], frame = elements["comfy-frame"];
+  const app = window.app;
+  S.accelerator = "G4";
+  st.activeWorkflowId = "h3-i2v";
+  window.app = null;
+  sync();
+  assert.ok(controls.inert && mobile.inert && !loading.hidden);
+  assert.match(elements["studio-loading-title"].textContent, /正在加载 ComfyUI/);
+  assert.ok(elements["studio-retry"].hidden);
+  setMode("pro");
+  assert.ok(frame.inert);  // The native loader is visible but not editable.
+  setMode("easy");
+  await runNow();
+  assert.equal(submissions.length, 0);
+
+  // A project can be restored during startup, before the default file is ready.
+  project = "vault";
+  window.kitStudio.onProjectChanged();
+  setMode("pro");
+  assert.equal(st.mode, "pro");
+  assert.ok(frame.inert && !loading.hidden);
+  setMode("easy");
+  app.graph = {nodes: []};
+  window.app = app;
+  await global.openDefault();
+  assert.equal(bridge.isReady(), false);
+  assert.equal(bridge.canLoadWorkflow(), true);
+  // No bridge_ready message is delivered in this stand-in. The existing
+  // Studio clock must recover even with a non-empty fallback form.
+  assert.ok(st.widgets.length);
+  harness.checkStudioLoading();
+  assert.match(elements["studio-loading-title"].textContent, /正在打开/);
+  await tick();
+  assert.ok(loading.hidden && !controls.inert && !mobile.inert && !frame.inert);
+  assert.equal(st.h3.readyId, "h3-i2v");
+  type("雨后的花园");
+  click("h3-ratio", RATIOS[5]);
+  await image(114, "tall");
+  setMode("pro");
+  assert.equal((await app.graphToPrompt()).output[9101].inputs.text, "雨后的花园");
+  setMode("easy");
+  await runNow();
+  assert.equal(result()[9101].inputs.text, "雨后的花园");
+  assert.equal(result()[115].inputs.aspect_ratio, RATIOS[5]);
+  assert.equal(result()[114].inputs.image, "staged-tall");
+
+  // A matching filename after a failed replacement still belongs to the old project.
+  corrupt = true;
+  project = "another";
+  window.kitStudio.onProjectChanged();
+  await tick();
+  setMode("pro");
+  await tick();
+  assert.ok(st.h3.isolating && frame.inert && !elements["studio-retry"].hidden);
+  assert.match(elements["studio-loading-detail"].textContent, /没有匹配的工作流/);
+  corrupt = false;
+  harness.retryStudioLoading();
+  await tick();
+  assert.ok(!st.h3.isolating && !frame.inert && loading.hidden);
+  assert.equal(value(9101, "text"), "");
+  assert.equal(value(114, "image"), "");
+  setMode("easy");
+  harness.resetProfileStudioState();
+  project = "alpha";
+  S.accelerator = "A100";
+  for (const list of [submissions, stages, filesRead, tabScrolls, toasts]) list.length = 0;
+}
+
+async function checkPlainHandoff() {
+  const generic = {id:"plain", title:"Test", app_inputs:[[25,"image"], [26,"seed"], [27,"text"]]};
+  profiles[0].workflows.push(generic);
+  await select(generic.id);
+  const pic = widget(25, "image");
+  const oldFetch = global.fetch;
+  let respond;
+  global.fetch = async (url, opts) => {
+    if (url === "/upload/image") return new Promise(resolve => {
+      assert.equal(opts.body.get("overwrite"), "false");
+      respond = (name="previous.png") => resolve({ok:true, json:async () => ({name})});
+    });
+    return oldFetch(url, opts);
+  };
+  const file = new File(["test"],"ref.png");
+  const sameProject = harness.handleDirectFileUploadForSlot(pic, file);
+  setMode("pro");
+  setMode("easy");
+  assert.ok(widget(25,"image")._assetRequest);
+  respond("first.png");
+  await sameProject;
+  assert.equal(value(25,"image"), "first.png");
+  const upload = harness.handleDirectFileUploadForSlot(widget(25,"image"), file);
+  harness.setWidgetVal(widget(27,"text"),"private",false,true);
+  project = "new-project";
+  window.kitStudio.onProjectChanged();
+  assert.ok(elements["comfy-frame"].inert);
+  respond();
+  await upload;
+  await tick();
+  assert.equal(value(25,"image"), "");
+  assert.equal(value(27,"text"), "");
+  assert.equal(st._pendingTextWrites.size,0);
+  assert.equal(elements["comfy-frame"].inert,false);
+  assert.equal(st.uploadedThumbs["25:image"], undefined);
+  global.fetch = oldFetch;
+
+  const compile = bridge.compileAndSubmit;
+  bridge.compileAndSubmit = () => new Promise(resolve => {
+    respond = () => resolve({prompt_id:"previous", applied_seeds:[{nodeId:26, widgetName:"seed", value:999}]});
+  });
+  harness.setWidgetVal(widget(25,"image"),"new.png");
+  const submitted = runNow();
+  await tick();
+  project = "third-project";
+  window.kitStudio.onProjectChanged();
+  await tick();
+  st.mobileDrawerOpen = true;
+  respond();
+  await submitted;
+  assert.notEqual(value(26,"seed"), 999);
+  assert.notEqual(st.selectedJobId, "previous");
+  assert.equal(st.mobileDrawerOpen, true);
+  st.mobileDrawerOpen = false;
+  bridge.compileAndSubmit = compile;
+  profiles[0].workflows.pop();
+  harness.resetProfileStudioState();
+  const original = profiles[0].workflows;
+  profiles[0].workflows = [];
+  window.app.graph = {nodes:[]};
+  setMode("pro");
+  assert.equal(elements["comfy-frame"].inert,false);
+  setMode("easy");
+  assert.equal(elements["easy-controls-col"].inert,true);
+  profiles[0].workflows = original;
+}
 
 async function checkDetails() {
   const index = fs.readFileSync("apps/gate/web/index.html", "utf8");
@@ -242,6 +383,7 @@ async function checkResultAndReuse() {
 
 (async () => {
   await checkDetails();
+  await checkColdStart();
   assert.deepEqual([3, 5, 8, 10, 15].map((s) => frameCount(s, false)), [73, 124, 192, 243, 362]);
   assert.equal(frameCount(5, true), 119);
   assert.equal(frameCount(5.1875, false), 124);
@@ -571,6 +713,7 @@ async function checkResultAndReuse() {
   assert.equal(st.activeWorkflowId, generic.id);
   assert.equal(value(25, "image"), "staged-wide");
   profiles[0].workflows = originalList;
+  await checkPlainHandoff();
   harness.resetProfileStudioState(); S.profile = profiles[1].id;
   sync(); await tick();
   assert.equal(value(23, "switch"), true);

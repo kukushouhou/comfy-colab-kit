@@ -11,6 +11,12 @@
   let activeH3 = null;
   let defaultOpened = false;
   let workflowReady = false;
+  let editorFailed = false;
+  // Resource errors don't bubble. A slow but healthy startup should keep waiting.
+  window.addEventListener?.("error", (event) => {
+    if (event.target?.tagName === "SCRIPT" || event.error) editorFailed = true;
+  }, true);
+  let graphInstall = Promise.resolve();
   let apiBound = false;
   let currentExecNodeId = "";
   let currentPromptId = "";
@@ -804,18 +810,33 @@
   }
 
   const bridge = {
+    editorFailed() {
+      if (bridge.hasEditor()) return false;
+      // The entry bundle may have failed before this deferred script ran.
+      if (!editorFailed && window.performance?.getEntriesByName) {
+        for (const script of document.querySelectorAll("script[type=module][src]")) {
+          if (window.performance.getEntriesByName(script.src).some(entry => entry.responseStatus >= 400)) {
+            editorFailed = true;
+            break;
+          }
+        }
+      }
+      return editorFailed;
+    },
+    hasEditor() {
+      const a = comfy();
+      return Boolean(a?.graph && a.canvas && typeof a.loadGraphData === "function");
+    },
+    canLoadWorkflow() {
+      // A failed default file can leave a completely empty but usable editor.
+      return workflowReady && bridge.hasEditor() && typeof comfy().graphToPrompt === "function";
+    },
     isReady() {
       const a = comfy();
       bindApiEvents();
       const liveNodes = a?.graph?._nodes || a?.graph?.nodes || [];
-      return Boolean(
-        workflowReady &&
-        a &&
-        typeof a.loadGraphData === "function" &&
-        a.graph &&
-        liveNodes.length > 0 &&
-        typeof a.graphToPrompt === "function"
-      );
+      // An empty editor can load a file but has no live controls to edit.
+      return bridge.canLoadWorkflow() && liveNodes.length > 0;
     },
     getActiveWorkflowId() {
       return activeWorkflowId;
@@ -899,17 +920,25 @@
       if (!wf) throw new Error(`未找到工作流文件: ${wfId}`);
       // Older VM installers can save the unconfigured upstream file under the
       // new name. Check the installer marker, not user-editable sampling values.
-      if (options.requireHy15 && wf.extra?.kit_hy15 !== wfId) {
-        throw new Error("当前显卡会话尚未安装此模式，请重新启动显卡会话。");
-      }
-      if (options.requireH3 && (wf.extra?.kit_h3?.id !== wfId || wf.extra.kit_h3.enhancer?.filename !== options.requireH3)) {
-        throw new Error("当前显卡会话尚未安装此模式，请重新启动显卡会话。");
+      if ((options.requireHy15 && wf.extra?.kit_hy15 !== wfId) ||
+          (options.requireH3 && (wf.extra?.kit_h3?.id !== wfId || wf.extra.kit_h3.enhancer?.filename !== options.requireH3))) {
+        const error = new Error("当前显卡会话尚未安装此模式，请重新启动显卡会话。");
+        error.code = "not_installed";
+        throw error;
       }
       await waitForFrontendNodesReady(a, wf);
       if (options.isCurrentWorkflow && !options.isCurrentWorkflow()) return false;
       wf = sanitizeWorkflowJson(wf);
       const fname = wfId.endsWith(".json") ? wfId : `${wfId}.json`;
-      await a.loadGraphData(wf, true, true, fname);
+      // Loads can overlap across a project change. Only serialize installation
+      // on the shared canvas, and recheck the selection after every await.
+      const install = graphInstall.then(async () => {
+        if (options.isCurrentWorkflow && !options.isCurrentWorkflow()) return false;
+        await a.loadGraphData(wf, true, true, fname);
+        return !options.isCurrentWorkflow || options.isCurrentWorkflow();
+      });
+      graphInstall = install.catch(() => {}); // A failed load must not prevent retry.
+      if (!await install) return false;
       activeWorkflowId = wfId.replace(/\.json$/i, "");
       activeHy15Id = wf.extra?.kit_hy15 || "";
       trackH3Graph(a, wf);
@@ -1293,7 +1322,7 @@
         } else if (wf) {
           window.__kitLoadedWf = info.default_workflow;
         }
-        activeWorkflowId = wfId;
+        activeWorkflowId = wf ? wfId : "";
         activeHy15Id = wf?.extra?.kit_hy15 || "";
         trackH3Graph(a, wf);
       }

@@ -76,7 +76,7 @@ The gate evaluates inactivity using two complementary rules:
 
 If the HTTP queue check fails, the gate asks the Colab kernel to check ComfyUI locally. Once the normal deadline has passed and both checks have been inconclusive for 20 continuous minutes, the gate starts a 60-second countdown. A positive work signal cancels shutdown. The gate checks again before requesting release. An undetectable job can still be interrupted in this case.
 
-The banner shows the earliest effective deadline. The last minute also opens a dialog. Minimize it to keep the countdown visible, or use **Keep using** to restart the idle timer. Extending an expired session adds time from now. A new runnable job dismisses an ordinary countdown.
+The studio shows a shutdown countdown only in the final minute. The dialog appears first. Minimize it to keep a countdown banner visible, or use **Keep using** to restart the idle timer. Extending an expired session adds time from now. A new runnable job dismisses an ordinary countdown. You can check the deadline in the GPU panel at any time.
 
 At a usage limit or during quiet hours, extensions are unavailable. The active job finishes and the waiting jobs remain in the durable queue for the next permitted wake. With queue interception disabled, ComfyUI keeps its own queue on the VM. Already submitted prompts finish before release and further direct submissions are refused. Manual shutdown still takes effect immediately.
 

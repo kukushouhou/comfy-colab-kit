@@ -2150,6 +2150,9 @@ app.registerExtension({
     // Defer execution so ComfyUI can finish constructing LGraphCanvas and mounting the DOM
     setTimeout(async () => {
       try {
+        // The embedded studio bootstraps its own graph. Do not race it with
+        // a second default load that can replace the user's first edits.
+        if (window.self !== window.top && window.__kitBridge) return;
         const info = await (await fetch("/kit/info")).json();
         if (!info.default_workflow) return;
         const curNodes = app.graph?._nodes || app.graph?.nodes || [];
@@ -2176,6 +2179,7 @@ app.registerExtension({
             if (reg && Object.keys(reg).length > 0 && (!hasMdNote || reg.MarkdownNote)) break;
             await new Promise(r => setTimeout(r, 150));
           }
+          if (window.self !== window.top && window.__kitBridge) return;
           await app.loadGraphData(wf, true, true, info.default_workflow);
           window.__kitLoadedWf = info.default_workflow;
           sessionStorage.setItem("kit.loaded_wf", info.default_workflow);
