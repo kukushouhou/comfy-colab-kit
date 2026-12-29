@@ -18,11 +18,32 @@ from pathlib import Path
 from typing import Any, Iterator
 from aiohttp import web
 
+from .storage import is_video
+
 DB_KEY = web.AppKey("db", object)
 
 ACTIVE_JOB_STATUSES = ("queued", "running", "archiving", "interrupted")
 TERMINAL_JOB_STATUSES = ("completed", "failed", "canceled")
 ALL_JOB_STATUSES = ACTIVE_JOB_STATUSES + TERMINAL_JOB_STATUSES
+
+# A failed job can be retried. An interrupted one only needs a copy for a possible
+# automatic recovery or a result still awaiting archival.
+_NEEDS_INPUT = """(j.status IN ('queued','running','archiving','failed')
+    OR (j.status='interrupted' AND ((? AND j.retries < j.max_retries)
+    OR j.error_message='gate restarted' OR j.error_message LIKE 'archive interrupted:%')))"""
+
+
+def media_file_type(mime: str | None, filename: str | None) -> str:
+    mime, filename = (mime or "").lower(), (filename or "").lower()
+    if is_video(mime, filename):
+        return "video"
+    if mime.startswith("image/") or filename.endswith((".png", ".webp", ".jpg", ".jpeg", ".gif", ".avif", ".bmp")):
+        return "image"
+    return ""
+
+
+def is_upload_image(asset: dict[str, Any]) -> bool:
+    return asset["kind"] == "input" and media_file_type(asset["mime"], asset["filename"]) == "image"
 
 
 def _random_user_code() -> str:
@@ -124,6 +145,7 @@ class GateDB:
                         storage_key TEXT NOT NULL,
                         remote_id TEXT NOT NULL DEFAULT '',
                         thumb_relpath TEXT NOT NULL DEFAULT '',
+                        pinned INTEGER NOT NULL DEFAULT 0,
                         created_at REAL NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS idx_assets_sha_kind ON assets(sha256, kind);
@@ -232,6 +254,8 @@ class GateDB:
                     conn.execute("ALTER TABLE assets ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;")
                 except Exception:
                     pass
+                if "pinned" not in {r["name"] for r in conn.execute("PRAGMA table_info(assets)")}:
+                    conn.execute("ALTER TABLE assets ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_project_created ON jobs(project_id, created_at DESC);")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_project_created ON assets(project_id, created_at DESC);")
                 now_ts = time.time()
@@ -509,6 +533,19 @@ class GateDB:
             row = conn.execute("SELECT * FROM projects WHERE id = ?", (pid,)).fetchone()
             return self._project_row_to_dict(row, include_secrets=include_secrets) if row else None
 
+    def project_media_counts(self) -> dict[str, int]:
+        with self._get_conn() as conn:
+            conn.create_function("media_type", 2, media_file_type, deterministic=True)
+            rows = conn.execute("""
+                SELECT project_id, COUNT(*) FROM (
+                    SELECT project_id FROM jobs j WHERE status='completed' OR EXISTS(
+                        SELECT 1 FROM job_assets WHERE job_id=j.id AND role='output')
+                    UNION ALL
+                    SELECT project_id FROM assets WHERE kind='input' AND media_type(mime,filename)='image'
+                ) GROUP BY project_id
+            """)
+            return dict(rows)
+
     def list_projects(self, *, include_secrets: bool = False) -> list[dict[str, Any]]:
         with self._get_conn() as conn:
             rows = conn.execute(
@@ -623,7 +660,7 @@ class GateDB:
         projects = self.list_projects(include_secrets=False)
         return next((p for p in projects if p["id"] == pid), None)
 
-    def delete_project(self, project_id: str) -> dict[str, Any] | None:
+    def delete_project(self, project_id: str, *, auto_retry: bool = True) -> dict[str, Any] | None:
         """Delete a non-system project and its jobs/assets safely without touching other projects' assets."""
         pid = (project_id or "").strip()
         if not pid or pid == "default":
@@ -641,6 +678,13 @@ class GateDB:
             if active and int(active["cnt"] or 0) > 0:
                 raise RuntimeError("project_has_active_jobs")
 
+            # Another project's pending job cannot recover once its source key is gone.
+            if conn.execute(f"""
+                SELECT 1 FROM assets a JOIN job_assets ja ON a.id=ja.asset_id JOIN jobs j ON j.id=ja.job_id
+                WHERE a.project_id=? AND j.project_id!=? AND ja.role='input'
+                  AND {_NEEDS_INPUT} LIMIT 1
+            """, (pid, pid, auto_retry)).fetchone():
+                raise RuntimeError("project_input_in_use")
             job_rows = conn.execute(
                 "SELECT id, profile_id, created_at, started_at FROM jobs WHERE project_id = ?",
                 (pid,),
@@ -653,41 +697,16 @@ class GateDB:
                 }
                 for r in job_rows
             ]
-            owned_assets = conn.execute("SELECT * FROM assets WHERE project_id = ?", (pid,)).fetchall()
-
-            # Remove job_assets links belonging to deleted jobs OR referencing this project's own assets
             conn.execute("DELETE FROM job_assets WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?)", (pid,))
             conn.execute("DELETE FROM job_assets WHERE asset_id IN (SELECT id FROM assets WHERE project_id = ?)", (pid,))
             conn.execute("DELETE FROM jobs WHERE project_id = ?", (pid,))
-            conn.execute("DELETE FROM assets WHERE project_id = ?", (pid,))
+            # Let the same reference-aware cleanup handle pending uploads and interrupted deletes.
+            conn.execute("UPDATE assets SET kind='job_input', pinned=0 WHERE project_id=?", (pid,))
             conn.execute("DELETE FROM projects WHERE id = ?", (pid,))
-
-            unshared: list[dict[str, Any]] = []
-            for a_row in owned_assets:
-                ad = self._asset_dict(a_row)
-                if ad["storage_key"]:
-                    still_key = conn.execute(
-                        "SELECT 1 FROM assets WHERE storage_key = ? LIMIT 1",
-                        (ad["storage_key"],),
-                    ).fetchone()
-                    if still_key:
-                        ad["storage_key"] = ""
-                        ad["remote_id"] = ""
-                if ad["thumb_relpath"]:
-                    still_thumb = conn.execute(
-                        "SELECT 1 FROM assets WHERE thumb_relpath = ? LIMIT 1",
-                        (ad["thumb_relpath"],),
-                    ).fetchone()
-                    if still_thumb:
-                        ad["thumb_relpath"] = ""
-                if ad["storage_key"] or ad["thumb_relpath"]:
-                    unshared.append(ad)
-
             return {
                 "deleted": True,
                 "id": pid,
                 "deleted_jobs": len(job_rows),
-                "unshared_assets": unshared,
                 "deleted_manifests": deleted_manifests,
             }
 
@@ -714,9 +733,10 @@ class GateDB:
             "remote_id": row["remote_id"] or "",
             "thumb_relpath": thumb_rel,
             "created_at": float(row["created_at"]),
+            "pinned": bool(row["pinned"]),
             "has_thumb": bool(thumb_rel),
             "url": f"/_gate/archive/assets/{aid}",
-            "thumb_url": f"/_gate/archive/thumbs/{aid}" if (thumb_rel or is_raster_img) else "",
+            "thumb_url": f"/_gate/archive/thumbs/{aid}" if (thumb_rel or is_raster_img or is_video(mime_low, row["filename"])) else "",
         }
         if extra:
             d.update(extra)
@@ -916,7 +936,7 @@ class GateDB:
             proj_args = tuple(allowed_project_ids)
         with self._get_conn() as conn:
             row = conn.execute(
-                f"SELECT * FROM assets WHERE sha256 LIKE ?{proj_clause} ORDER BY created_at DESC LIMIT 1",
+                f"SELECT * FROM assets WHERE kind != 'job_input' AND sha256 LIKE ?{proj_clause} ORDER BY created_at DESC LIMIT 1",
                 (f"{pref}%", *proj_args),
             ).fetchone()
             return self._asset_dict(row) if row else None
@@ -932,7 +952,7 @@ class GateDB:
         if allowed_project_ids is not None and not allowed_project_ids:
             return []
         cap = max(1, min(200, int(limit)))
-        clauses = ["(mime LIKE 'image/%' OR mime LIKE 'video/%' OR mime LIKE 'audio/%')"]
+        clauses = ["kind != 'job_input'", "(mime LIKE 'image/%' OR mime LIKE 'video/%' OR mime LIKE 'audio/%')"]
         args: list[Any] = []
         if project_id:
             if allowed_project_ids is not None and project_id not in allowed_project_ids:
@@ -996,8 +1016,42 @@ class GateDB:
 
     def get_asset(self, asset_id: str) -> dict[str, Any] | None:
         with self._get_conn() as conn:
-            row = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM assets WHERE id = ? AND kind != 'job_input'", (asset_id,)
+            ).fetchone()
             return self._asset_dict(row) if row else None
+
+    def pin_upload(self, asset_id: str, project_id: str, pinned: bool) -> bool:
+        with self._get_conn() as conn:
+            return bool(conn.execute(
+                "UPDATE assets SET pinned=? WHERE id=? AND project_id=? AND kind='input'",
+                (int(pinned), asset_id, project_id),
+            ).rowcount)
+
+    def retire_upload(self, asset_id: str, project_id: str) -> bool:
+        # The library no longer owns this file. Only a job still using it can read it.
+        with self._get_conn() as conn:
+            return bool(conn.execute(
+                "UPDATE assets SET kind='job_input', pinned=0 WHERE id=? AND project_id=? AND kind='input'",
+                (asset_id, project_id),
+            ).rowcount)
+
+    def disposable_inputs(self, auto_retry: bool) -> list[dict[str, Any]]:
+        """A failed job still has a retry button. Completed and canceled jobs do not."""
+        with self._get_conn() as conn:
+            rows = conn.execute(f"""
+                SELECT a.* FROM assets a WHERE a.kind='job_input' AND NOT EXISTS(
+                    SELECT 1 FROM job_assets ja JOIN jobs j ON j.id=ja.job_id
+                    WHERE ja.asset_id=a.id AND {_NEEDS_INPUT}
+                )
+            """, (auto_retry,)).fetchall()
+            return [dict(row) for row in rows]
+
+    def forget_job_input(self, asset_id: str) -> None:
+        with self._get_conn() as conn:
+            deleted = conn.execute("DELETE FROM assets WHERE id=? AND kind='job_input'", (asset_id,))
+            if deleted.rowcount:
+                conn.execute("DELETE FROM job_assets WHERE asset_id=?", (asset_id,))
 
     def update_asset_thumb(self, asset_id: str, thumb_relpath: str) -> None:
         if not asset_id or not thumb_relpath:
@@ -1075,25 +1129,43 @@ class GateDB:
                 ).fetchone()
             return int(row["cnt"] or 0) if row else 0
 
-    def has_asset_storage_key(self, storage_key: str) -> bool:
+    def has_asset_storage_key(self, storage_key: str, *, exclude: str = "") -> bool:
         if not storage_key:
             return False
         with self._get_conn() as conn:
             row = conn.execute(
-                "SELECT 1 FROM assets WHERE storage_key = ? LIMIT 1",
-                (storage_key,),
+                "SELECT 1 FROM assets WHERE storage_key = ? AND id != ? LIMIT 1",
+                (storage_key, exclude),
             ).fetchone()
             return row is not None
 
-    def has_asset_thumb_relpath(self, thumb_relpath: str) -> bool:
+    def has_remote_object(self, remote_id: str, exclude: str) -> bool:
+        with self._get_conn() as conn:
+            return bool(conn.execute(
+                "SELECT 1 FROM assets WHERE remote_id=? AND id!=? LIMIT 1", (remote_id, exclude)
+            ).fetchone())
+
+    def has_asset_thumb_relpath(self, thumb_relpath: str, *, exclude: str = "") -> bool:
         if not thumb_relpath:
             return False
         with self._get_conn() as conn:
             row = conn.execute(
-                "SELECT 1 FROM assets WHERE thumb_relpath = ? LIMIT 1",
-                (thumb_relpath,),
+                "SELECT 1 FROM assets WHERE thumb_relpath = ? AND id != ? LIMIT 1",
+                (thumb_relpath, exclude),
             ).fetchone()
             return row is not None
+
+    @staticmethod
+    def _defer_file_cleanup(conn, pid, key, remote="", thumb="", digest="") -> None:
+        """Keep the old storage pointers until their deletion succeeds, including across restarts."""
+        if key or thumb:
+            conn.execute(
+                """INSERT INTO assets
+                   (id,project_id,kind,filename,mime,size_bytes,sha256,storage_backend,
+                    storage_key,remote_id,thumb_relpath,created_at)
+                   VALUES (?,?,'job_input','','',0,?,'',?,?,?,?)""",
+                ("ast_" + secrets.token_hex(8), pid, digest, key, remote, thumb, time.time()),
+            )
 
     def commit_jobs_move_transaction(
         self,
@@ -1101,20 +1173,72 @@ class GateDB:
         dest_pid: str,
         dest_is_vault: bool,
         job_migrations: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Atomically commit all asset storage updates/clones and job project/prompt updates in one SQLite transaction."""
-        old_files_to_delete: list[dict[str, Any]] = []
+    ) -> None:
+        """Commit storage pointers and job links together, including recoverable old-file cleanup."""
         migrated_asset_ids: set[str] = set()
         enc_int = 1 if dest_is_vault else 0
         now = time.time()
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             for mig in job_migrations:
                 job = mig["job"]
+                standalone = job.get("media_kind") == "reference"
+                if not standalone:
+                    row = conn.execute("SELECT status,project_id FROM jobs WHERE id=?", (job["id"],)).fetchone()
+                    if not row or row["status"] != job["status"] or row["project_id"] != job["project_id"]:
+                        raise RuntimeError("任务状态已变化，请刷新后再试")
+                    # A round-trip may have just reused an old manifest path. It has no normal asset row.
+                    if mig.get("manifest"):
+                        conn.execute(
+                            "DELETE FROM assets WHERE kind='job_input' AND filename='' AND storage_key=?",
+                            (mig["manifest"],),
+                        )
                 for au in mig["asset_updates"]:
-                    old_a = au["old_asset"]
+                    source = au["old_asset"]
                     nb = au["new_blob"]
-                    akind = str(au.get("kind") or old_a.get("kind") or "output")
-                    if au["shared_outside"]:
+                    # Copy can take minutes. Check ownership, cover, pin and actual links at commit.
+                    current = conn.execute("SELECT * FROM assets WHERE id=?", (source["id"],)).fetchone()
+                    if not current or any(current[k] != source[k] for k in ("project_id", "kind", "storage_key")):
+                        raise RuntimeError("媒体已变更，请刷新后再试")
+                    old_a = dict(current)
+                    akind = au["kind"]
+                    transfer_upload = is_upload_image(old_a) and (
+                        standalone or (dest_is_vault and old_a["project_id"] == job["project_id"])
+                    )
+                    if transfer_upload:
+                        conn.execute(
+                            """DELETE FROM job_assets WHERE asset_id=? AND job_id!=? AND role='input'
+                               AND job_id IN (SELECT id FROM jobs WHERE status IN ('completed','canceled'))""",
+                            (old_a["id"], job["id"]),
+                        )
+                    shared = old_a["project_id"] != job["project_id"] or bool(conn.execute(
+                        "SELECT 1 FROM job_assets WHERE asset_id=? AND job_id!=? LIMIT 1",
+                        (old_a["id"], job["id"]),
+                    ).fetchone())
+                    if shared and akind == "output":
+                        # Preserve the ID in the new manifest. Only pending consumers keep
+                        # an internal copy of the old file, not a public source library card.
+                        conn.execute(
+                            """DELETE FROM job_assets WHERE asset_id=? AND role='input'
+                               AND job_id IN (SELECT id FROM jobs WHERE status IN ('completed','canceled'))""",
+                            (old_a["id"],),
+                        )
+                        if conn.execute("SELECT 1 FROM job_assets WHERE asset_id=? AND role='input'", (old_a["id"],)).fetchone():
+                            retained = f"ast_{secrets.token_hex(8)}"
+                            conn.execute("""
+                               INSERT INTO assets (id,project_id,encrypted,sha256,kind,filename,mime,size_bytes,
+                                                   storage_backend,storage_key,remote_id,thumb_relpath,created_at)
+                               SELECT ?,project_id,encrypted,sha256,'job_input',filename,mime,size_bytes,
+                                      storage_backend,storage_key,remote_id,thumb_relpath,created_at FROM assets WHERE id=?
+                            """, (retained, old_a["id"]))
+                            conn.execute("UPDATE job_assets SET asset_id=? WHERE asset_id=? AND role='input'",
+                                         (retained, old_a["id"]))
+                        shared = False
+                    if akind == "job_input" and old_a["kind"] != "job_input":
+                        shared = True  # Preserve the owner's normal asset when a failed job needs a private copy.
+                    if shared and transfer_upload:
+                        conn.execute("UPDATE assets SET kind='job_input', pinned=0 WHERE id=?", (old_a["id"],))
+                    if shared:
                         aid = f"ast_{secrets.token_hex(8)}"
                         conn.execute(
                             """INSERT INTO assets
@@ -1136,38 +1260,21 @@ class GateDB:
                                 now,
                             ),
                         )
+                        if old_a.get("pinned") and akind != "job_input":
+                            conn.execute("UPDATE assets SET pinned=1 WHERE id=?", (aid,))
                         conn.execute(
                             "UPDATE job_assets SET asset_id = ? WHERE job_id = ? AND asset_id = ?",
                             (aid, job["id"], old_a["id"]),
                         )
                     elif old_a["id"] not in migrated_asset_ids:
                         migrated_asset_ids.add(old_a["id"])
-                        old_skey = str(old_a.get("storage_key") or "")
-                        old_trel = str(old_a.get("thumb_relpath") or "")
-                        del_skey = ""
-                        del_rid = ""
-                        del_trel = ""
-                        if old_skey and old_skey != nb.storage_key:
-                            shared_key = conn.execute(
-                                "SELECT 1 FROM assets WHERE storage_key = ? AND id != ? LIMIT 1",
-                                (old_skey, old_a["id"]),
-                            ).fetchone()
-                            if not shared_key:
-                                del_skey = old_skey
-                                del_rid = str(old_a.get("remote_id") or "")
-                        if old_trel and old_trel != (au["new_thumb"] or ""):
-                            shared_thumb = conn.execute(
-                                "SELECT 1 FROM assets WHERE thumb_relpath = ? AND id != ? LIMIT 1",
-                                (old_trel, old_a["id"]),
-                            ).fetchone()
-                            if not shared_thumb:
-                                del_trel = old_trel
-                        if del_skey or del_trel:
-                            old_files_to_delete.append({
-                                "storage_key": del_skey,
-                                "remote_id": del_rid,
-                                "thumb_relpath": del_trel,
-                            })
+                        self._defer_file_cleanup(
+                            conn, old_a["project_id"],
+                            old_a["storage_key"] if old_a["storage_key"] != nb.storage_key else "",
+                            old_a["remote_id"],
+                            old_a["thumb_relpath"] if old_a["thumb_relpath"] != au["new_thumb"] else "",
+                            old_a["sha256"],
+                        )
                         conn.execute(
                             """UPDATE assets
                                SET project_id = ?, encrypted = ?, storage_backend = ?, storage_key = ?,
@@ -1184,6 +1291,10 @@ class GateDB:
                             ),
                         )
 
+                if standalone:
+                    continue
+                for key in mig.get("old_manifests", ()):
+                    self._defer_file_cleanup(conn, job["project_id"], key)
                 p_raw = mig["new_pjson"]
                 p_str = json.dumps(p_raw) if not isinstance(p_raw, str) else p_raw
                 e_raw = mig.get("new_extra", job.get("extra_data") or {})
@@ -1194,7 +1305,6 @@ class GateDB:
                        WHERE id = ?""",
                     (dest_pid, p_str, e_str, mig["new_pt"], mig["new_enh"], job["id"]),
                 )
-        return old_files_to_delete
 
     def update_job_project_and_prompts(
         self,
@@ -1642,6 +1752,118 @@ class GateDB:
                 })
             return result
 
+    def media_page(
+        self, project_id: str, *, tab: str, media_type: str, profile: str, query: str,
+        before: tuple[float, str] | None, limit: int, decode: Any, model_titles: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """One ordered feed. Count matching cards before limiting, never expand a multi-output job."""
+        types = dict(all=0, image=0, video=0, reference=0)
+        counts = dict(all=0, pinned=0, queue=0)
+        profiles: dict[str, int] = {}
+        first, selected = [], []
+        needle = query.strip().casefold()
+        # Count once per card, including actual image uploads only. A model never owns an upload.
+        # Only the first page needs totals. Skip the prompt columns entirely unless searching.
+        search_cols = ("j.client_prompt_id, j.prompt_text, j.enhanced_prompt, j.seed, j.error_message, "
+                       "GROUP_CONCAT(a.filename, ' ')" if needle else "NULL,NULL,NULL,NULL,NULL,NULL")
+        boundary = "AND (j.created_at, j.id) < (?, ?)" if before else ""
+        args = (project_id, *(before or ()))
+        sql = f"""
+            SELECT j.id, j.created_at, j.status, j.profile_id, j.pinned,
+                   MAX(media_type(a.mime, a.filename) = 'image') AS image,
+                   MAX(media_type(a.mime, a.filename) = 'video') AS video,
+                   COUNT(a.id) AS outputs, {search_cols}
+              FROM jobs j LEFT JOIN job_assets ja ON ja.job_id=j.id AND ja.role='output'
+              LEFT JOIN assets a ON a.id=ja.asset_id AND a.project_id=j.project_id
+             WHERE j.project_id=? {boundary} GROUP BY j.id
+            UNION ALL
+            SELECT j.id, j.created_at, 'reference', '', j.pinned, 0, 0, 1,
+                   NULL,NULL,NULL,NULL,NULL,j.filename
+              FROM assets j WHERE j.project_id=? {boundary}
+               AND j.kind='input' AND media_type(j.mime, j.filename)='image'
+            ORDER BY 2 DESC, 1 DESC
+        """
+        with self._get_conn() as conn:
+            conn.create_function("media_type", 2, media_file_type, deterministic=True)
+            conn.execute("BEGIN")
+            for row in conn.execute(sql, args + args):
+                aid, created, status, model, pinned, image, video, outputs, *text = row
+                reference = status == "reference"
+                flags = dict(all=bool(outputs or status == "completed"), pinned=pinned,
+                             queue=not reference and status != "completed")
+                for key, enabled in flags.items():
+                    counts[key] += int(enabled)
+                if not flags[tab]:
+                    continue
+                if needle:
+                    cpid, prompt, enhanced, seed, error, names = text
+                    if cpid:
+                        view = decode(dict(client_prompt_id=cpid, prompt_text=prompt, enhanced_prompt=enhanced))
+                        prompt, enhanced = view["prompt_text"], view["enhanced_prompt"]
+                    if not any(needle in str(value).casefold() for value in
+                               (aid, prompt, enhanced, model, (model_titles or {}).get(model), seed, error, names)
+                               if value is not None):
+                        continue
+                matches = dict(all=True, image=image, video=video, reference=reference)
+                for key, ok in matches.items():
+                    types[key] += int(ok)
+                if not matches[media_type]:
+                    continue
+                if model:
+                    profiles[model] = profiles.get(model, 0) + 1
+                entry = (aid, created, reference)
+                if len(first) <= limit:
+                    first.append(entry)
+                if profile == model and len(selected) <= limit:
+                    selected.append(entry)
+                if before and len(selected if profile else first) > limit:
+                    break
+
+            if not before and profile not in profiles:
+                profile = ""
+            page = selected if profile else first
+            has_more = len(page) > limit
+            page = page[:limit]
+            jobs, refs = [], []
+            for aid, _, ref in page:
+                (refs if ref else jobs).append(aid)
+            by_id = {}
+            if jobs:
+                ph = ",".join("?" for _ in jobs)
+                # Never deserialize large workflow graphs or extension metadata for a thumbnail grid.
+                rows = conn.execute(
+                    f"""SELECT id,project_id,client_prompt_id,comfy_prompt_id,profile_id,workflow_id,status,
+                               submitted_by,accelerator,prompt_text,enhanced_prompt,warning_message,seed,
+                               error_message,error_node,retries,max_retries,pinned,created_at,started_at,
+                               finished_at,elapsed_s,est_cu,'{{}}' AS prompt_json,'{{}}' AS extra_data_json
+                          FROM jobs WHERE id IN ({ph}) AND project_id=?""", (*jobs, project_id)
+                )
+                items = [self._job_row_to_dict(row, include_prompt=False) for row in rows]
+                self._attach_job_assets(conn, items)
+                for item in items:
+                    # Gallery cards never need the input graph or another project's attachments.
+                    item.pop("inputs", None)
+                    item.pop("_raw_extra_data_json", None)
+                    item.pop("extra_data", None)
+                    item["outputs"] = [a for a in item["outputs"] if a["project_id"] == project_id]
+                    # Keep all files for the task-level delete confirmation, but preview the matching one.
+                    if media_type in ("image", "video"):
+                        item["outputs"].sort(key=lambda a: media_file_type(a["mime"], a["filename"]) != media_type)
+                    by_id[item["id"]] = decode(item)
+            if refs:
+                ph = ",".join("?" for _ in refs)
+                for row in conn.execute(f"SELECT * FROM assets WHERE id IN ({ph}) AND project_id=?", (*refs, project_id)):
+                    asset = self._asset_dict(row)
+                    by_id[asset["id"]] = dict(
+                        id=asset["id"], project_id=project_id, media_kind="reference", outputs=[asset],
+                        pinned=asset["pinned"], created_at=asset["created_at"], status="completed",
+                    )
+        result = dict(items=[by_id[x[0]] for x in page],
+                      next=[page[-1][1], page[-1][0]] if has_more else None)
+        if not before:
+            result.update(counts=counts, types=types, profile=profile, profiles=profiles)
+        return result
+
     def set_job_pinned(self, job_id: str, pinned: bool) -> dict[str, Any] | None:
         with self._get_conn() as conn:
             cur = conn.execute("UPDATE jobs SET pinned = ? WHERE id = ?", (1 if pinned else 0, job_id))
@@ -1709,7 +1931,8 @@ class GateDB:
                    FROM jobs j
                    JOIN job_assets ja ON ja.job_id = j.id
                    JOIN assets a ON a.id = ja.asset_id
-                   WHERE j.pinned = 1"""
+                   WHERE j.pinned = 1
+                   UNION SELECT storage_key FROM assets WHERE pinned = 1"""
             ).fetchall()
             return {r["storage_key"] for r in rows if r["storage_key"]}
 

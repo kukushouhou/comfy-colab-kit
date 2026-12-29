@@ -13,6 +13,22 @@
 })();
 </script>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<script>
+// The shorter screen side stays constant when a phone rotates. Keep desktop zoom unchanged.
+if (matchMedia("(any-pointer: coarse)").matches && Math.min(screen.width, screen.height) <= 860) {
+  const viewport = document.querySelector('meta[name="viewport"]');
+  viewport.content += ",maximum-scale=1,user-scalable=no";
+  const root = document.documentElement;
+  root.classList.add("touch-screen");
+  // Safari may override the viewport limit. Never trap an already enlarged page on the preview.
+  const syncZoom = () => root.classList.toggle("page-enlarged", window.visualViewport?.scale > 1.01);
+  window.visualViewport?.addEventListener("resize", syncZoom);
+  syncZoom();
+  document.addEventListener("gesturestart", event => {
+    if (!root.classList.contains("page-enlarged")) event.preventDefault();
+  }, {passive:false});
+}
+</script>
 <meta name="robots" content="noindex, nofollow, noarchive, nosnippet">
 <meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet">
 <title>Comfy Colab Gate — GPU Session Manager</title>
@@ -444,7 +460,29 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 .arch-mob-only{display:none !important}
 .arch-mob-drawer{display:none;flex-direction:column;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);background:rgba(127,127,127,.05);flex-shrink:0}
 .arch-mob-drawer.open{display:flex}
-.arch-mob-drawer-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.arch-kind-bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 16px 0;background:rgba(127,127,127,.03)}
+.arch-kind-bar[hidden],.arch-kind-bar [hidden],.arch-more[hidden]{display:none!important}
+.arch-kind-bar .hub-seg{border:0;padding:3px;gap:2px}
+.arch-kind-bar button{border-radius:6px;font-size:13px;height:30px}
+.arch-kind-bar small{margin-left:5px;font-size:12px;font-variant-numeric:tabular-nums}
+#arch-profile-select{width:200px;max-width:100%;margin-left:auto}
+.hub-bar-left{flex:1}
+#arch-search{flex:1;min-width:125px}
+.arch-more{padding:10px 0;text-align:center;color:var(--muted);font-size:13px}
+.arch-more button{margin-left:8px}
+.arch-body{overflow-anchor:none}
+@media (max-width:760px){
+ .arch-kind-bar{padding:6px 10px 0;gap:6px}
+ .arch-kind-bar .hub-seg{width:100%;gap:0}
+ .arch-kind-bar .arch-btn{flex:0 0 auto;height:34px;padding:0 10px}
+ .arch-kind-bar .hub-seg button{flex:auto;min-width:0;padding:0 2px;font-size:12px}
+ .arch-kind-bar small{margin-left:3px;font-size:11px}
+ #arch-profile-select{width:auto;flex:1;height:34px;margin-left:0}
+ #arch-search{width:100%;min-width:0}
+ .arch-head .hub-tab{padding:0 3px;gap:3px}
+ .arch-head .hub-cnt{padding:1px 4px}
+ .arch-mob-drawer-flex{flex-wrap:wrap}
+}
 .arch-mob-drawer-flex{display:flex;align-items:center;justify-content:space-between;gap:8px}
 @media (max-width:760px){
  .arch-head{padding:10px 12px 8px;flex-wrap:wrap}
@@ -461,8 +499,13 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 /* Gallery Body & Masonry/Grid */
 .arch-body{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 76px;position:relative}
 @media (max-width:760px){.arch-body{padding:10px 10px 84px}}
-.arch-grid.layout-masonry{display:block;column-gap:10px}
-.arch-grid.layout-masonry.d-sm{column-count:5}
+.arch-grid.layout-masonry{display:flex;align-items:flex-start;column-gap:10px}
+.arch-grid[hidden]{display:none}
+.arch-column{flex:1;min-width:0}
+.arch-grid .arch-empty{width:100%}
+.arch-grid.layout-masonry .arch-media{aspect-ratio:var(--cover-ratio,1)}
+.arch-grid .arch-media img{height:100%;object-fit:contain}
+.arch-grid.layout-masonry.d-sm{column-count:6}
 .arch-grid.layout-masonry.d-md{column-count:4}
 .arch-grid.layout-masonry.d-lg{column-count:3}
 @media (max-width:1024px){
@@ -500,6 +543,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 .arch-grid.layout-grid .arch-media img,.arch-grid.layout-grid .arch-media video{width:100%;height:100%;object-fit:contain}
 .arch-badge-tl{position:absolute;top:7px;left:7px;z-index:3;display:inline-flex;align-items:center;gap:4px;pointer-events:none}
 .arch-chk{width:21px;height:21px;border-radius:6px;border:1.5px solid rgba(255,255,255,.88);background:rgba(15,23,42,.58);color:#FFF;font:700 12px system-ui,sans-serif;display:inline-flex;align-items:center;justify-content:center}
+.arch-card .arch-chk:not([hidden])~.arch-pill.pin{display:none}
 .arch-card.selected .arch-chk{background:var(--y);border-color:var(--y);color:#0E0A12}
 .arch-pill{padding:2px 6px;border-radius:6px;background:rgba(14,10,18,.76);color:#F4F1F6;font:700 10.5px var(--mono);backdrop-filter:blur(6px)}
 .arch-pill.pin{background:rgba(217,119,6,.92);color:#FFF}
@@ -525,6 +569,12 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 /* Floating Batch Action Bar */
 .arch-batch-bar{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);z-index:25;display:none;align-items:center;gap:6px;padding:7px 11px;border-radius:12px;background:rgba(15,23,42,.94);color:#F8FAFC;border:1px solid rgba(255,255,255,.16);box-shadow:0 12px 32px rgba(0,0,0,.42);backdrop-filter:blur(10px);font-size:12px;max-width:calc(100% - 20px);white-space:nowrap}
 .arch-batch-bar.open{display:inline-flex}
+@media(max-width:420px){
+ .arch-batch-bar.open{flex-wrap:wrap;justify-content:center;width:calc(100% - 20px);gap:5px;padding:8px}
+ .arch-batch-bar .arch-b-btn{padding:0 7px;height:34px;flex:auto}
+ #arch-batch-txt{width:100%;text-align:center}
+ .arch-kind-bar .hub-seg button{font-size:12px;padding:0 2px}
+}
 .arch-b-btn{height:28px;padding:0 9px;border-radius:7px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.1);color:#F8FAFC;font:600 12px system-ui,-apple-system,sans-serif;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:4px;text-decoration:none}
 .arch-b-btn:hover{background:rgba(255,255,255,.2)}
 .arch-b-btn.active{border-color:var(--y);background:rgba(249,171,0,.22);color:#FCD34D}
@@ -536,6 +586,9 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
 .lb-main{flex:1;min-height:0;display:flex;overflow:hidden;position:relative}
 .lb-stage{flex:1;min-width:0;height:100%;background:#05070B;position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center;user-select:none;touch-action:none}
 .lb-stage.is-zoomed{cursor:grab}
+html.touch-screen:not(.page-enlarged){touch-action:pan-x pan-y}
+html.touch-screen :is(input,textarea){font-size:16px!important}
+html.page-enlarged :is(.lb-stage,.easy-hero-viewport.has-zoom-img,.easy-fs-body){touch-action:pinch-zoom}
 .lb-stage.is-dragging{cursor:grabbing}
 #lb-media{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden}
 #lb-media img,#lb-media video{max-width:96%;max-height:94%;object-fit:contain;display:block}
@@ -587,7 +640,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.13">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.14">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -1070,6 +1123,18 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
       <div class="arch-proj-list" id="arch-proj-list"></div>
     </aside>
     <div class="arch-main-col">
+      <div class="arch-kind-bar" id="arch-kind-bar">
+        <div class="hub-seg" id="arch-media-type">
+          <button type="button" data-arch-kind="all" class="active">全部</button>
+          <button type="button" data-arch-kind="image">生成图</button>
+          <button type="button" data-arch-kind="video">视频</button>
+          <button type="button" data-arch-kind="reference">参考图</button>
+        </div>
+        <select class="arch-select" id="arch-profile-select" aria-label="Filter by profile"></select>
+        <button type="button" class="arch-btn arch-mob-only" id="arch-mob-lock-btn" hidden>锁定</button>
+        <button type="button" class="arch-btn arch-mob-only" id="arch-mob-filter-btn">视图</button>
+        <button type="button" class="arch-btn arch-mob-only" id="arch-mob-select-btn">选择</button>
+      </div>
       <div class="arch-toolbar" id="arch-toolbar">
         <div class="hub-bar-left">
           <div class="arch-cur-proj-chip" id="arch-cur-proj-chip">
@@ -1078,17 +1143,6 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
             <span class="proj-mode-tag" id="arch-cur-proj-mode">开放存储</span>
           </div>
           <input type="search" class="arch-input arch-search" id="arch-search" placeholder="Search prompts or job IDs…" autocomplete="off">
-          <select class="arch-select arch-desk-only" id="arch-media-type" aria-label="Filter by media type">
-            <option value="all" id="arch-mt-all">全部类型</option>
-            <option value="image" id="arch-mt-img">仅图片</option>
-            <option value="video" id="arch-mt-vid">仅视频</option>
-          </select>
-          <select class="arch-select arch-desk-only" id="arch-profile-select" aria-label="Filter by profile">
-            <option value="">全部预设</option>
-          </select>
-          <button type="button" class="arch-btn arch-mob-only" id="arch-mob-lock-btn" hidden>锁定</button>
-          <button type="button" class="arch-btn arch-mob-only" id="arch-mob-filter-btn">筛选</button>
-          <button type="button" class="arch-btn arch-mob-only" id="arch-mob-select-btn">选择</button>
         </div>
         <div class="hub-bar-right">
           <button type="button" class="arch-btn" id="arch-proj-lock-btn" hidden>锁定</button>
@@ -1106,16 +1160,6 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
         </div>
       </div>
       <div class="arch-mob-drawer" id="arch-mob-drawer">
-        <div class="arch-mob-drawer-row">
-          <select class="arch-select" id="arch-mob-media-type" aria-label="Filter by media type">
-            <option value="all">全部类型</option>
-            <option value="image">仅图片</option>
-            <option value="video">仅视频</option>
-          </select>
-          <select class="arch-select" id="arch-mob-profile-select" aria-label="Filter by profile">
-            <option value="">全部预设</option>
-          </select>
-        </div>
         <div class="arch-mob-drawer-flex">
           <div class="hub-seg" id="arch-mob-layout-seg">
             <button type="button" data-arch-layout="masonry" class="active">瀑布流</button>
@@ -1150,6 +1194,7 @@ dialog.archive-dialog::backdrop,dialog.lightbox-dialog::backdrop{background:rgba
           </form>
         </div>
         <div class="arch-grid layout-masonry d-md" id="arch-grid"></div>
+        <div id="arch-more" class="arch-more" role="status" hidden></div>
       </div>
       <div class="arch-batch-bar" id="arch-batch-bar">
         <span id="arch-batch-txt">已选 0 项</span>
@@ -1356,7 +1401,7 @@ const I18N={
   archive_btn:"Media Center",archive_title:"Media Center",
   archive_storage_gdrive:"Google Drive",archive_storage_local:"Local Disk",
   archive_backup:"Backup DB",archive_backing_up:"Backing up…",archive_backup_ok:"Database snapshot backed up.",archive_backup_err:"Backup failed: {err}",
-  archive_refresh:"Refresh",archive_all_profiles:"All",
+  archive_refresh:"Refresh",archive_all_profiles:"All models",
   archive_queued:"Queued",archive_running:"Running",archive_interrupted:"Interrupted",archive_completed:"Completed",
   archive_search_ph:"Search prompts or job IDs…",
   archive_status_all:"All statuses",archive_status_completed:"Completed",archive_status_queued:"Queued",
@@ -1364,7 +1409,7 @@ const I18N={
   archive_status_canceled:"Canceled",
   archive_pinned_only:"Pinned only",archive_empty:"No jobs match the current filters.",archive_loading:"Loading jobs…",
   archive_no_prompt:"(No prompt text)",archive_pin:"Pin",archive_unpin:"Unpin",archive_retry:"Re-run",archive_cancel:"Cancel",archive_delete:"Delete",
-  archive_delete_confirm:"Delete this job and its archived output files?",
+  archive_delete_confirm:"Delete this media item?",
   archive_last_backup:"Last backup: {time}",archive_backup_never:"No DB backup yet",
   lb_title:"Output Viewer",lb_download:"Download",lb_prompt:"Prompt",lb_enhanced_prompt:"Enhanced Prompt",lb_copy:"Copy",lb_copied:"Copied!",
   lb_profile:"Profile",lb_gpu:"GPU",lb_seed:"Seed",lb_elapsed:"Elapsed",lb_cu:"Est. CU",lb_status:"Status",lb_no_media:"No output media recorded for this job."
@@ -1404,7 +1449,7 @@ const I18N={
   archive_btn:"媒体中心",archive_title:"媒体中心",
   archive_storage_gdrive:"Google Drive",archive_storage_local:"本地磁盘",
   archive_backup:"备份数据库",archive_backing_up:"正在备份…",archive_backup_ok:"数据库热快照备份成功。",archive_backup_err:"备份失败：{err}",
-  archive_refresh:"刷新",archive_all_profiles:"全部",
+  archive_refresh:"刷新",archive_all_profiles:"全部模型",
   archive_queued:"排队中",archive_running:"运行中",archive_interrupted:"已中断",archive_completed:"已完成",
   archive_search_ph:"搜索提示词或任务 ID…",
   archive_status_all:"全部状态",archive_status_completed:"已完成",archive_status_queued:"排队中",
@@ -1412,7 +1457,7 @@ const I18N={
   archive_status_canceled:"已取消",
   archive_pinned_only:"仅看置顶",archive_empty:"没有符合筛选条件的任务。",archive_loading:"正在加载任务…",
   archive_no_prompt:"(无提示词文本)",archive_pin:"置顶",archive_unpin:"取消置顶",archive_retry:"重试",archive_cancel:"取消",archive_delete:"删除",
-  archive_delete_confirm:"确定删除此任务及其归档输出文件吗？",
+  archive_delete_confirm:"确定删除这项媒体吗？",
   archive_last_backup:"最近备份：{time}",archive_backup_never:"暂无数据库备份",
   lb_title:"作品详情",lb_download:"下载原文件",lb_prompt:"提示词 (Prompt)",lb_enhanced_prompt:"增强后提示词",lb_copy:"复制",lb_copied:"已复制!",
   lb_profile:"预设",lb_gpu:"显卡",lb_seed:"种子",lb_elapsed:"耗时",lb_cu:"预估 CU",lb_status:"状态",lb_no_media:"该任务暂无输出媒体文件。"
@@ -1498,7 +1543,8 @@ const archiveModal=$("archive-modal");
 const lightboxModal=$("lightbox-modal");
 const archiveState={projectId:projectState.activeId||"default",loadedProjectId:"",tab:"all",profile:"",mediaType:"all",q:"",layout:localStorage.getItem("kit.hub_layout")||"masonry",density:localStorage.getItem("kit.hub_density")||"md",mobFilterOpen:false,selectMode:false,selected:new Set(),jobs:[],counts:null,profiles:[],storage:null,loading:false,lbJob:null,lbIndex:0,lbSlides:[],lbSlideIdx:-1,lbInfoOpen:window.innerWidth>760};
 const archiveProjectCache=new Map();
-let archiveJobsReqSeq=0,archiveProfilesReqSeq=0,archiveStorageReqSeq=0;
+let archiveJobsReqSeq=0,archiveStorageReqSeq=0;
+const archivePage={key:"",next:null,types:null,failed:false,retryAppend:false};
 const reducedMotionQuery=window.matchMedia?window.matchMedia("(prefers-reduced-motion: reduce)"):null;
 
 function isPrivateTaskGated(){
@@ -2896,9 +2942,14 @@ document.addEventListener("pointerdown",e=>{
 
 function applyGateStatus(fresh){
  if(!fresh||Number(fresh.server_time)<Number(S?.server_time))return;
+ const changed=fresh.state&&S?.state!==fresh.state;
  S=Object.assign({},S||{},fresh);
  render.lastSyncTime=Date.now();
  render();
+ if(changed&&archiveModal?.open){
+  renderArchiveGrid();
+  if(lightboxModal?.open)renderLightbox();
+ }
 }
 let activeEventSource=null;
 function connect(){
@@ -2913,16 +2964,11 @@ function connect(){
   if(j.state!==lastSt){
    api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{});
   }
+  // Keep lock expiry visible without reloading cards or rescanning storage on heartbeats.
   applyGateStatus(j);
-  if(typeof scheduleArchiveRefresh==="function")scheduleArchiveRefresh();
  });
  es.addEventListener("progress",e=>{if(S){S.progress=JSON.parse(e.data);render()}});
- es.addEventListener("job",()=>{
-  api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{});
-  if(typeof refreshProjects==="function")refreshProjects();
-  if(typeof scheduleArchiveRefresh==="function")scheduleArchiveRefresh();
-  if(window.kitStudio)window.kitStudio.onJobEvent();
- });
+ es.addEventListener("job",e=>scheduleArchiveRefresh(JSON.parse(e.data)));
  es.addEventListener("move",e=>{
   try{onMoveTaskUpdate(JSON.parse(e.data));}catch(_){}
  });
@@ -3059,7 +3105,7 @@ function renderArchiveProjectListUI(){
   const rows=(projectState.list||[]).filter(p=>!q||projectDisplayName(p).toLowerCase().includes(q));
   sideList.innerHTML=rows.map(p=>{
    const isSel=p.id===cur.id;
-   const rightHtml=!p.unlocked?`<span>🔒</span>`:`<span>${Number(p.total_jobs||0)}</span>`;
+   const rightHtml=!p.unlocked?`<span>🔒</span>`:`<span>${Number(p.media_count??p.total_jobs??0)}</span>`;
    return `
     <button type="button" class="proj-row-btn ${isSel?"active":""}" data-arch-proj="${escapeHtml(p.id)}">
       <span class="proj-row-left">
@@ -3092,8 +3138,8 @@ function renderArchiveProjectListUI(){
  }
 }
 
-function buildArchiveQueryKey(pinnedOnly,profileId,qStr){
- return `${pinnedOnly?"1":"0"}|${profileId||""}|${qStr||""}`;
+function buildArchiveQueryKey(profileId,qStr){
+ return JSON.stringify([archiveState.projectId,archiveState.tab,archiveState.mediaType,profileId,qStr]);
 }
 
 function upsertArchiveProjectCache(pid,patch){
@@ -3144,13 +3190,17 @@ function pruneLockedArchiveCaches(){
 
 function syncArchiveViewToProject(targetPid,resetProfileOnSwitch=true){
  ++archiveJobsReqSeq;
- ++archiveProfilesReqSeq;
+ archivePage.key="";
+ archivePage.next=null;
+ archivePage.types=null;
+ archivePage.failed=false;
  ++archiveStorageReqSeq;
  const p=findProjectById(targetPid)||getActiveProjectObj();
  const nextPid=p.id;
  const switched=archiveState.loadedProjectId!==nextPid;
  archiveState.projectId=nextPid;
- if(switched&&resetProfileOnSwitch)archiveState.profile="";
+ if(switched&&resetProfileOnSwitch)clearArchiveFilters();
+ archiveState.selectMode=false;
  clearArchiveSelectionUI();
  if(!p.unlocked){
   evictArchiveProjectCache(nextPid);
@@ -3163,7 +3213,7 @@ function syncArchiveViewToProject(targetPid,resetProfileOnSwitch=true){
   return p;
  }
  const cached=archiveProjectCache.get(nextPid);
- const curQKey=buildArchiveQueryKey(archiveState.tab==="pinned",archiveState.profile,archiveState.q);
+ const curQKey=currentArchiveKey();
  archiveState.loadedProjectId=nextPid;
  if(cached){
   archiveState.profiles=Array.isArray(cached.profiles)?cached.profiles.slice():[];
@@ -3171,6 +3221,7 @@ function syncArchiveViewToProject(targetPid,resetProfileOnSwitch=true){
   if(cached.hasJobs&&cached.queryKey===curQKey){
    archiveState.counts=cached.counts||null;
    archiveState.jobs=cached.jobs.slice();
+   Object.assign(archivePage,{key:curQKey,next:cached.next,types:cached.types});
    archiveState.loading=false;
   }else{
    const unfilteredCounts=(cached.storage&&(cached.storage.counts||cached.storage.queue))||null;
@@ -3188,19 +3239,29 @@ function syncArchiveViewToProject(targetPid,resetProfileOnSwitch=true){
  return p;
 }
 
-async function refreshProjects(){
+let projectListRequest=0;
+async function refreshProjects(includeMedia=Boolean(archiveModal?.open)){
  if(isPrivateTaskGated())return;
  try{
   const prevActive=projectState.activeId;
-  const res=await api("/_gate/projects");
-  if(Array.isArray(res.projects)&&res.projects.length)projectState.list=res.projects;
+  const seq=++projectListRequest;
+  const res=await api(includeMedia?"/_gate/projects?media=1":"/_gate/projects");
+  if(seq!==projectListRequest||prevActive!==projectState.activeId)return;
+  if(Array.isArray(res.projects)&&res.projects.length){
+   if(!includeMedia)for(const p of res.projects){
+    if(p.unlocked)p.media_count=findProjectById(p.id)?.media_count;
+   }
+   projectState.list=res.projects;
+  }
   if(res.active_project_id)projectState.activeId=res.active_project_id;
   pruneLockedArchiveCaches();
-  if(!findProjectById(archiveState.projectId))archiveState.projectId=projectState.activeId;
+  const removed=!findProjectById(archiveState.projectId);
+  if(removed)syncArchiveViewToProject(projectState.activeId);
   renderProjectSwitcherUI();
   syncStopLockButtons();
   if(archiveModal&&archiveModal.open){
    const curArch=getSelectedArchiveProject();
+   if(removed&&curArch?.unlocked)loadArchiveJobs();
    if(curArch&&!curArch.unlocked){
     syncArchiveViewToProject(curArch.id,false);
     renderArchiveSummary();
@@ -3230,6 +3291,7 @@ async function switchActiveProject(pid){
  try{
   const prevActive=projectState.activeId;
   const res=await api("/_gate/projects/active",{method:"POST",body:JSON.stringify({project_id:pid})});
+  ++projectListRequest;
   projectState.activeId=res.active_project_id||pid;
   syncArchiveViewToProject(projectState.activeId,true);
   renderProjectSwitcherUI();
@@ -3816,9 +3878,10 @@ function onMoveTaskUpdate(mv){
  renderMoveProgressUI();
  if(prevSt==="running"&&mv.status!=="running"){
   archiveProjectCache.clear();
-  refreshProjects();
-  if(archiveModal&&archiveModal.open)refreshArchiveAll();
-  if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+  archivePage.moved=true;
+  if(archiveModal?.open)refreshArchiveAll();
+  else refreshProjects();
+  window.kitStudio?.invalidateMedia?.();
  }
 }
 
@@ -3837,7 +3900,7 @@ if($("proj-move-submit")){
   const ids=pruneHiddenArchiveSelection();
   const targetId=projectState.moveTargetId;
   const sourcePid=archiveState.projectId||"default";
-  if(!ids.length||!targetId)return;
+  if(!ids.length||!targetId||mediaBatchBusy)return;
   const btn=$("proj-move-submit");
   const errBox=$("proj-move-err");
   if(errBox){errBox.style.display="none";errBox.textContent="";}
@@ -3845,7 +3908,8 @@ if($("proj-move-submit")){
   try{
    const res=await api("/_gate/jobs/move",{
     method:"POST",
-    body:JSON.stringify({job_ids:ids,target_project_id:targetId,background:true})
+    body:JSON.stringify({job_ids:ids.filter(id=>!isUpload(id)),asset_ids:ids.filter(isUpload),
+                         target_project_id:targetId,background:true})
    });
    archiveProjectCache.delete(sourcePid);
    archiveProjectCache.delete(targetId);
@@ -3858,11 +3922,11 @@ if($("proj-move-submit")){
     onMoveTaskUpdate(res.task);
     if(res.task.status!=="running"){
      await Promise.all([refreshProjects(),refreshArchiveAll()]);
-     if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+     window.kitStudio?.invalidateMedia?.();
     }
    }else{
     await Promise.all([refreshProjects(),refreshArchiveAll()]);
-    if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
+    window.kitStudio?.invalidateMedia?.();
    }
   }catch(err){
    if(errBox){errBox.textContent=err.message;errBox.style.display="block";}
@@ -3902,16 +3966,7 @@ function updateArchiveLanguageUI(){
  if($("arch-tab-all-lbl"))$("arch-tab-all-lbl").textContent=zh?"全部媒体":"All Media";
  if($("arch-tab-q-lbl"))$("arch-tab-q-lbl").textContent=zh?"任务队列":"Queue";
  if($("arch-tab-pin-lbl"))$("arch-tab-pin-lbl").textContent=zh?"已收藏":"Pinned";
- if($("arch-search"))$("arch-search").placeholder=zh?"搜索提示词、模型或种子…":"Search prompts, models or seed…";
- if($("arch-mt-all"))$("arch-mt-all").textContent=zh?"全部类型":"All types";
- if($("arch-mt-img"))$("arch-mt-img").textContent=zh?"仅图片":"Images";
- if($("arch-mt-vid"))$("arch-mt-vid").textContent=zh?"仅视频":"Videos";
- const mobMt=$("arch-mob-media-type");
- if(mobMt&&mobMt.options.length>=3){
-  mobMt.options[0].textContent=zh?"全部类型":"All types";
-  mobMt.options[1].textContent=zh?"仅图片":"Images";
-  mobMt.options[2].textContent=zh?"仅视频":"Videos";
- }
+ if($("arch-search"))$("arch-search").placeholder=zh?"搜索文件名、提示词、模型或种子…":"Search filenames, prompts, models or seed…";
  document.querySelectorAll('[data-arch-layout="masonry"]').forEach(b=>b.textContent=zh?"瀑布流":"Masonry");
  document.querySelectorAll('[data-arch-layout="grid"]').forEach(b=>b.textContent=zh?"网格":"Grid");
  if($("arch-dn-sm"))$("arch-dn-sm").textContent=zh?"小":"S";
@@ -3925,7 +3980,7 @@ function updateArchiveLanguageUI(){
   if(bs[2])bs[2].textContent=zh?"单列":"1-Col";
  }
  if($("arch-select-btn"))$("arch-select-btn").textContent=zh?"选择":"Select";
- if($("arch-mob-filter-btn"))$("arch-mob-filter-btn").textContent=zh?"筛选":"Filter";
+ if($("arch-mob-filter-btn"))$("arch-mob-filter-btn").textContent=zh?"视图":"View";
  if($("arch-mob-select-btn"))$("arch-mob-select-btn").textContent=zh?"选择":"Select";
  if($("arch-b-all"))$("arch-b-all").textContent=zh?"全选":"All";
  if($("arch-b-pin"))$("arch-b-pin").textContent=zh?"收藏":"Pin";
@@ -3934,7 +3989,7 @@ function updateArchiveLanguageUI(){
  if($("arch-b-exit"))$("arch-b-exit").textContent=zh?"退出":"Done";
  if($("lightbox-title"))$("lightbox-title").textContent=t("lb_title");
  if($("lb-download"))$("lb-download").textContent=t("lb_download");
- if($("lb-mob-dl"))$("lb-mob-dl").textContent=t("lb_download");
+ if($("lb-mob-dl"))$("lb-mob-dl").textContent=zh?"下载":"Download";
  if($("lb-info-toggle"))$("lb-info-toggle").textContent=zh?"详情面板":"Details";
  if($("lb-mob-info"))$("lb-mob-info").textContent=zh?"详情":"Info";
  if($("lb-close-btn"))$("lb-close-btn").textContent=zh?"关闭":"Close";
@@ -3986,11 +4041,11 @@ function isVideoOutput(out){
  if(!out)return false;
  const m=(out.mime||"").toLowerCase();
  if(m.startsWith("video/"))return true;
- return /\.(mp4|webm|mov|mkv)(\?|$)/i.test(out.filename||out.url||"");
+ return /\.(mp4|webm|mov|mkv|avi|m4v)(\?|$)/i.test(out.filename||out.url||"");
 }
 
 function isAudioOutput(out){
- if(!out)return false;
+ if(!out||isVideoOutput(out))return false;
  const m=(out.mime||"").toLowerCase();
  if(m.startsWith("audio/"))return true;
  return /\.(wav|mp3|ogg|flac|aac|m4a)(\?|$)/i.test(out.filename||out.url||"");
@@ -4015,8 +4070,9 @@ function getFilteredArchiveJobs(){
   }else{
    if(st!=="completed"&&!outs.length)return false;
   }
+  if(archiveState.mediaType==="reference")return job.media_kind==="reference";
   if(archiveState.mediaType==="image"){
-   if(!outs.length||outs.every(o=>isVideoOutput(o)||isAudioOutput(o)))return false;
+   if(job.media_kind==="reference"||!outs.length||outs.every(o=>isVideoOutput(o)||isAudioOutput(o)))return false;
   }else if(archiveState.mediaType==="video"){
    if(!outs.length||!outs.some(o=>isVideoOutput(o)))return false;
   }
@@ -4053,11 +4109,18 @@ function renderArchiveSummary(){
   if($("arch-cnt-pinned"))$("arch-cnt-pinned").textContent="—";
   return;
  }
+ if(archiveState.counts?.all!=null){
+  const {all,queue,pinned}=archiveState.counts;
+  $("arch-cnt-completed").textContent=all;
+  $("arch-cnt-active").textContent=queue;
+  $("arch-cnt-pinned").textContent=pinned;
+  return;
+ }
  const hasProjScoped=Boolean(curProj&&archiveState.loadedProjectId===curProj.id&&(archiveState.counts||st.counts||st.queue));
  if(!hasProjScoped&&curProj){
-  const cDone=Number(curProj.completed_jobs||0);
+  const cDone=Number(curProj.media_count??curProj.completed_jobs??0);
   const cTotal=Number(curProj.total_jobs||0);
-  const cAct=Math.max(Number(curProj.active_jobs||0),cTotal-cDone);
+  const cAct=Math.max(Number(curProj.active_jobs||0),cTotal-Number(curProj.completed_jobs||0));
   const cPin=Number(curProj.pinned_jobs||0);
   if($("arch-cnt-completed"))$("arch-cnt-completed").textContent=String(cDone);
   if($("arch-cnt-active"))$("arch-cnt-active").textContent=String(cAct);
@@ -4075,8 +4138,8 @@ function renderArchiveSummary(){
 function renderArchiveProfiles(){
  const curProj=getSelectedArchiveProject();
  const list=(curProj&&!curProj.unlocked)?[]:(archiveState.profiles||[]);
- const total=list.reduce((acc,p)=>acc+(Number(p.count!=null?p.count:p.total)||0),0);
- const opts=[`<option value="">${escapeHtml(t("archive_all_profiles"))}${total?` (${total})`:""}</option>`];
+ const total=archivePage.types?.[archiveState.mediaType]??0;
+ const opts=[`<option value="">${escapeHtml(t("archive_all_profiles"))}${archivePage.types?` (${total})`:""}</option>`];
  for(const p of list){
   const pid=p.profile_id||p.id||"";
   if(!pid)continue;
@@ -4085,7 +4148,6 @@ function renderArchiveProfiles(){
  }
  const html=opts.join("");
  if($("arch-profile-select"))$("arch-profile-select").innerHTML=html;
- if($("arch-mob-profile-select"))$("arch-mob-profile-select").innerHTML=html;
 }
 
 function syncArchiveControlsUI(){
@@ -4096,12 +4158,25 @@ function syncArchiveControlsUI(){
  });
  document.querySelectorAll("[data-arch-layout]").forEach(b=>b.classList.toggle("active",b.dataset.archLayout===archiveState.layout));
  document.querySelectorAll("[data-arch-density]").forEach(b=>b.classList.toggle("active",b.dataset.archDensity===archiveState.density));
- if($("arch-media-type"))$("arch-media-type").value=archiveState.mediaType;
- if($("arch-mob-media-type"))$("arch-mob-media-type").value=archiveState.mediaType;
+ const zh=lang==="zh";
+ const labels=zh?{all:"全部",image:"生成图",video:"视频",reference:"参考图"}:{all:"All",image:"Images",video:"Videos",reference:"Uploads"};
+ const queue=archiveState.tab==="queue";
+ $("arch-media-type").hidden=queue;
+ $("arch-profile-select").hidden=queue||archiveState.mediaType==="reference";
+ for(const b of document.querySelectorAll("[data-arch-kind]")){
+  const type=b.dataset.archKind,active=archiveState.mediaType===type;
+  b.setAttribute("aria-pressed",String(active));
+  b.classList.toggle("active",active);
+  b.innerHTML=labels[type]+(archivePage.types?`<small>${Number(archivePage.types[type])}</small>`:"");
+ }
  if($("arch-mob-drawer"))$("arch-mob-drawer").classList.toggle("open",archiveState.mobFilterOpen);
- if($("arch-mob-filter-btn"))$("arch-mob-filter-btn").classList.toggle("active",archiveState.mobFilterOpen||archiveState.mediaType!=="all"||Boolean(archiveState.profile));
+ if($("arch-mob-filter-btn"))$("arch-mob-filter-btn").classList.toggle("active",archiveState.mobFilterOpen);
  if($("arch-select-btn"))$("arch-select-btn").classList.toggle("active",archiveState.selectMode);
  if($("arch-mob-select-btn"))$("arch-mob-select-btn").classList.toggle("active",archiveState.selectMode);
+ for(const action of ["arch-b-pin","arch-b-move","arch-b-del"]){
+  const button=$(action);
+  if(button)button.disabled=!archiveState.selected.size||mediaBatchBusy||moveTaskState.task?.status==="running";
+ }
  const bb=$("arch-batch-bar");
  if(bb){
   bb.classList.toggle("open",archiveState.selectMode);
@@ -4114,22 +4189,102 @@ const SVG_PLACEHOLDER_DEFAULT=`<svg width="26" height="26" viewBox="0 0 24 24" f
 const SVG_PLACEHOLDER_ERR=`<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
 const SVG_PLACEHOLDER_WAIT=`<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>`;
 
-let lazyMediaObserver=null;
-function observeLazyVideos(container){
- if(!container||Object.hasOwn(HTMLMediaElement.prototype,"loading"))return;
- const vids=container.querySelectorAll('video[data-src]');
- if(!vids.length)return;
- if(!lazyMediaObserver){
-  lazyMediaObserver=new IntersectionObserver((entries,obs)=>{
-   for(const entry of entries){
-    if(!entry.isIntersecting)continue;
-    const v=entry.target;
-    if(v.dataset.src){v.src=v.dataset.src;delete v.dataset.src;v.load();}
-    obs.unobserve(v);
-   }
-  },{root:container,rootMargin:"200px 0px"});
+const archScroll=$("arch-body");
+const archMore=$("arch-more");
+const archThumbObserver=typeof IntersectionObserver==="function"?new IntersectionObserver(entries=>{
+ for(const entry of entries){
+  if(!entry.isIntersecting)continue;
+  const img=entry.target;
+  archThumbObserver.unobserve(img);
+  if(img.isConnected&&img.dataset.thumb)img.src=img.dataset.thumb;
  }
- for(const v of vids)lazyMediaObserver.observe(v);
+},{root:archScroll,rootMargin:"320px 0px"}):null;
+
+function updateArchiveChecks(){
+ for(const card of document.querySelectorAll("#arch-grid .arch-card")){
+  const checked=archiveState.selected.has(card.dataset.id);
+  card.classList.toggle("selected",checked);
+  const check=card.querySelector(".arch-chk");
+  if(check){check.hidden=!archiveState.selectMode;check.textContent=checked?"✓":"";}
+ }
+ syncArchiveControlsUI();
+}
+
+function toggleArchiveItem(id){
+ if(archiveState.selected.has(id))archiveState.selected.delete(id);
+ else archiveState.selected.add(id);
+ updateArchiveChecks();
+}
+
+function archiveColumns(grid){
+ const count=archiveState.layout==="masonry"?parseInt(getComputedStyle(grid).columnCount,10)||1:0;
+ const columns=Array.from(grid.querySelectorAll(":scope > .arch-column"));
+ if(grid.querySelector(".arch-empty")||count!==columns.length){
+  grid.replaceChildren();
+  columns.length=0;
+  for(let i=0;i<count;i++){
+   const col=document.createElement("div");
+   col.className="arch-column";
+   grid.appendChild(col);
+   columns.push(col);
+  }
+ }
+ return columns;
+}
+
+function setArchiveCover(wrap,asset,video){
+ const img=document.createElement("img");
+ img.alt=asset.filename||"";
+ img.decoding="async";
+ img.onerror=()=>{
+  // Invalid video covers must never cause a grid of original video downloads.
+  if(!video&&img.src!==new URL(resolveAssetUrl(asset),location.href).href){
+   img.src=resolveAssetUrl(asset);
+   return;
+  }
+  const placeholder=document.createElement("div");
+  placeholder.className="arch-placeholder";
+  placeholder.innerHTML=video?"▶":SVG_PLACEHOLDER_DEFAULT;
+  const card=img.closest(".arch-card");
+  if(card)card._signature=null;
+  img.replaceWith(placeholder);
+ };
+ const url=asset.thumb_url||(video?"":resolveAssetUrl(asset));
+ wrap.appendChild(img);
+ if(!url){img.onerror();return;}
+ if(archThumbObserver){img.dataset.thumb=url;archThumbObserver.observe(img);}
+ else{img.loading="lazy";img.src=url;}
+}
+
+function showArchiveFooter(){
+ archMore.hidden=!archivePage.failed&&!(archivePage.next&&archiveState.loading);
+ archMore.replaceChildren();
+ if(archivePage.failed){
+  archMore.textContent=lang==="zh"?"加载失败":"Loading failed";
+  const retry=document.createElement("button");
+  retry.className="arch-btn";
+  retry.textContent=t("retry_btn");
+  retry.onclick=()=>loadArchiveJobs(archivePage.retryAppend);
+  archMore.appendChild(retry);
+ }else if(archiveState.loading){
+  archMore.textContent=t("archive_loading");
+ }
+}
+
+function loadNearArchiveEnd(){
+ if(!archiveModal?.open||archiveState.loading||archivePage.failed||!archivePage.next)return;
+ // Preload just before the edge so a swipe doesn't stall on a slow archive.
+ if(archScroll.scrollTop+archScroll.clientHeight>=archScroll.scrollHeight-160)loadArchiveJobs(true);
+}
+archScroll.addEventListener("scroll",loadNearArchiveEnd,{passive:true});
+if(typeof ResizeObserver==="function"){
+ new ResizeObserver(()=>{
+  if(!archiveModal?.open)return;
+  const grid=$("arch-grid");
+  if(archiveState.layout==="masonry"&&grid.querySelector(".arch-card")
+     &&grid.childElementCount!==parseInt(getComputedStyle(grid).columnCount,10))renderArchiveGrid();
+  loadNearArchiveEnd();
+ }).observe(archScroll);
 }
 
 function clearArchiveSelectionUI(){
@@ -4151,7 +4306,7 @@ function pruneHiddenArchiveSelection(visibleJobs){
  return [...archiveState.selected];
 }
 
-function renderArchiveGrid(){
+function renderArchiveGrid(appended=null){
  const grid=$("arch-grid");
  const gate=$("arch-lock-gate");
  if(!grid)return;
@@ -4161,6 +4316,8 @@ function renderArchiveGrid(){
   archiveState.selectMode=false;
   archiveState.selected.clear();
   syncArchiveControlsUI();
+  archThumbObserver?.disconnect();
+  archMore.hidden=true;
   grid.hidden=true;
   grid.innerHTML="";
   if(gate){
@@ -4184,29 +4341,62 @@ function renderArchiveGrid(){
  }
  if(gate)gate.hidden=true;
  grid.hidden=false;
- const visibleJobs=getFilteredArchiveJobs();
- pruneHiddenArchiveSelection(visibleJobs);
+ showArchiveFooter();
+ const incremental=appended&&grid.querySelector(".arch-card")&&grid._heights;
+ const visibleJobs=incremental?appended:getFilteredArchiveJobs();
+ if(!incremental)pruneHiddenArchiveSelection(visibleJobs);
+ if(incremental&&!visibleJobs.length){requestAnimationFrame(loadNearArchiveEnd);return;}
  syncArchiveControlsUI();
  grid.className=`arch-grid layout-${archiveState.layout} d-${archiveState.density}`;
+ if(!archiveState.jobs.length||!visibleJobs.length)archThumbObserver?.disconnect();
  if(archiveState.loading&&!archiveState.jobs.length){
   grid.innerHTML=`<div class="arch-empty">${escapeHtml(t("archive_loading"))}</div>`;
   return;
  }
  if(!visibleJobs.length){
+  if(archivePage.failed){grid.replaceChildren();return;}
   grid.innerHTML=`<div class="arch-empty">${escapeHtml(t("archive_empty"))}</div>`;
   return;
  }
- grid.innerHTML="";
- const supportsLazyMedia=Object.hasOwn(HTMLMediaElement.prototype,"loading");
+ const previous=new Map(incremental?[]:Array.from(grid.querySelectorAll(".arch-card"),node=>[node.dataset.id,node]));
+ const columns=archiveColumns(grid);
+ if(incremental&&columns.length!==grid._heights.length){renderArchiveGrid();return;}
+ const heights=incremental?grid._heights:columns.map(()=>0);
+ grid._heights=heights;
+ const positions=new Map();
+ if(incremental){
+  for(const parent of columns.length?columns:[grid])positions.set(parent,parent.lastElementChild);
+ }
+ function place(card,job,ratio=1){
+  card.dataset.id=job.id;
+  const i=columns.length?heights.indexOf(Math.min(...heights)):0;
+  const parent=columns[i]||grid;
+  const next=positions.get(parent)?.nextElementSibling||(!positions.has(parent)?parent.firstElementChild:null);
+  if(next!==card)parent.insertBefore(card,next);
+  positions.set(parent,card);
+  if(columns.length)heights[i]+=1/ratio+0.05;
+ }
  const canRef=Boolean(S&&S.state==="ready"&&window.kitStudio&&typeof window.kitStudio.useAssetAsReference==="function");
  for(const job of visibleJobs){
+  const cover=getJobOutputs(job)[0];
+  const ratio=Number(cover?.cover_ratio)||(isVideoOutput(cover)?16/9:1);
+  const signature=JSON.stringify([zh,canRef,job.status,job.pinned,job.prompt_text,job.error_message,cover?.id,cover?.thumb_url,ratio,getJobOutputs(job).length]);
+  const existing=previous.get(job.id);
+  if(existing&&existing._signature===signature){
+   previous.delete(job.id);
+   place(existing,job,existing._ratio);
+   continue;
+  }
   const cardEl=document.createElement("article");
+  cardEl._signature=signature;
+  cardEl._ratio=ratio;
   const isSel=archiveState.selected.has(job.id);
   cardEl.className="arch-card"+(isSel?" selected":"");
   const outs=getJobOutputs(job);
   const out0=outs[0]||null;
   const st=job.status||"queued";
-  const promptSnippet=(job.prompt_text||"").trim()||job.workflow_id||t("archive_no_prompt");
+  // Each reference card is one uploaded file, with its own project ID and no prompt.
+  const promptSnippet=job.media_kind==="reference"?out0.filename:(job.prompt_text||"").trim()||job.workflow_id||t("archive_no_prompt");
 
   if(!out0){
    const isErr=st==="failed"||st==="interrupted"||st==="canceled";
@@ -4223,7 +4413,7 @@ function renderArchiveGrid(){
    const retryB=document.createElement("button");
    retryB.type="button";retryB.className="arch-act";retryB.textContent=t("archive_retry");
    retryB.onclick=(e)=>{e.stopPropagation();jobAction(job.id,"retry");};
-   acts.appendChild(retryB);
+   if(st==="failed")acts.appendChild(retryB);
    if(st==="queued"||st==="running"||st==="archiving"||st==="interrupted"){
     const cancelB=document.createElement("button");
     cancelB.type="button";cancelB.className="arch-act danger";cancelB.textContent=t("archive_cancel");
@@ -4238,69 +4428,27 @@ function renderArchiveGrid(){
    cardEl.appendChild(box);
    cardEl.onclick=()=>{
     if(archiveState.selectMode){
-     if(archiveState.selected.has(job.id))archiveState.selected.delete(job.id);else archiveState.selected.add(job.id);
-     renderArchiveGrid();
+     toggleArchiveItem(job.id);
     }else{
      openLightbox(job.id,job);
     }
    };
-   grid.appendChild(cardEl);
+   place(cardEl,job);
    continue;
   }
 
   const mediaWrap=document.createElement("div");
   mediaWrap.className="arch-media";
-  const assetUrl=resolveAssetUrl(out0);
   const isVid=isVideoOutput(out0);
   const isAud=isAudioOutput(out0);
-
-  if(out0.thumb_url&&!isVid){
-   const img=document.createElement("img");
-   img.loading="lazy";img.alt=out0.filename||"";img.src=out0.thumb_url;
-   img.onerror=()=>{
-    if(!img.dataset.fallbackTried){
-     img.dataset.fallbackTried="1";
-     img.src=assetUrl;
-    }else{
-     img.onerror=null;
-     img.remove();
-     const ph=document.createElement("div");ph.className="arch-placeholder";ph.innerHTML=SVG_PLACEHOLDER_DEFAULT;
-     mediaWrap.insertBefore(ph,mediaWrap.firstChild);
-    }
-   };
-   mediaWrap.appendChild(img);
-  }else if(isVid){
-   if(out0.thumb_url){
-    const img=document.createElement("img");
-    img.loading="lazy";img.alt=out0.filename||"";img.src=out0.thumb_url;
-    img.onerror=()=>{
-     img.onerror=null;
-     img.remove();
-     const ph=document.createElement("div");ph.className="arch-placeholder";ph.innerHTML=`${SVG_PLACEHOLDER_DEFAULT}<span>VIDEO</span>`;
-     mediaWrap.insertBefore(ph,mediaWrap.firstChild);
-    };
-    mediaWrap.appendChild(img);
-   }else{
-    const vid=document.createElement("video");
-    vid.muted=true;vid.playsInline=true;vid.preload="metadata";
-    const vidSrc=`${assetUrl}#t=0.1`;
-    if(supportsLazyMedia){vid.setAttribute("loading","lazy");vid.src=vidSrc;}
-    else{vid.preload="none";vid.dataset.src=vidSrc;}
-    mediaWrap.appendChild(vid);
-   }
-  }else if(!isAud){
-   const img=document.createElement("img");
-   img.loading="lazy";img.alt=out0.filename||"";img.src=assetUrl;
-   img.onerror=()=>{mediaWrap.innerHTML=`<div class="arch-placeholder">${SVG_PLACEHOLDER_DEFAULT}</div>`;};
-   mediaWrap.appendChild(img);
-  }else{
-   mediaWrap.innerHTML=`<div class="arch-placeholder">${SVG_PLACEHOLDER_DEFAULT}<span>${escapeHtml(out0.filename||"AUDIO")}</span></div>`;
-  }
+  mediaWrap.style.setProperty("--cover-ratio",ratio);
+  if(!isAud)setArchiveCover(mediaWrap,out0,isVid);
+  else mediaWrap.innerHTML=`<div class="arch-placeholder">${SVG_PLACEHOLDER_DEFAULT}<span>${escapeHtml(out0.filename||"Audio")}</span></div>`;
 
   const badgeTl=document.createElement("div");
   badgeTl.className="arch-badge-tl";
-  if(archiveState.selectMode){
-   const chk=document.createElement("span");chk.className="arch-chk";chk.textContent=isSel?"✓":"";
+  {
+   const chk=document.createElement("span");chk.className="arch-chk";chk.hidden=!archiveState.selectMode;chk.textContent=isSel?"✓":"";
    badgeTl.appendChild(chk);
   }
   if(job.pinned){
@@ -4328,7 +4476,7 @@ function renderArchiveGrid(){
   const metaPill=document.createElement("span");
   metaPill.className="arch-pill";
   metaPill.textContent=job.accelerator||(job.profile_id||"").slice(0,14);
-  hRow.appendChild(metaPill);
+  if(metaPill.textContent)hRow.appendChild(metaPill);
   const actGrp=document.createElement("div");
   actGrp.style.cssText="display:flex;gap:4px";
   const pinB=document.createElement("button");
@@ -4350,15 +4498,20 @@ function renderArchiveGrid(){
   cardEl.appendChild(mediaWrap);
   cardEl.onclick=()=>{
    if(archiveState.selectMode){
-    if(archiveState.selected.has(job.id))archiveState.selected.delete(job.id);else archiveState.selected.add(job.id);
-    renderArchiveGrid();
+    toggleArchiveItem(job.id);
    }else{
     openLightbox(job.id,job);
    }
   };
-  grid.appendChild(cardEl);
+  place(cardEl,job,ratio);
  }
- observeLazyVideos(grid);
+ for(const obsolete of previous.values()){
+  const img=obsolete.querySelector("img");
+  if(img)archThumbObserver?.unobserve(img);
+  obsolete.remove();
+ }
+ if(!incremental)updateArchiveChecks();
+ requestAnimationFrame(loadNearArchiveEnd);
 }
 
 async function loadArchiveStorage(){
@@ -4386,88 +4539,137 @@ async function loadArchiveStorage(){
  }
 }
 
-async function loadArchiveProfiles(){
- const curProj=getSelectedArchiveProject();
- const reqPid=curProj?curProj.id:"default";
- if(curProj&&!curProj.unlocked){
-  archiveState.profiles=[];
-  renderArchiveProfiles();
-  return;
- }
- const reqSeq=++archiveProfilesReqSeq;
- try{
-  const q=reqPid?`?project_id=${encodeURIComponent(reqPid)}`:"";
-  const res=await api(`/_gate/archive/profiles${q}`);
-  const list=Array.isArray(res)?res:(res.profiles||[]);
-  const latestProj=findProjectById(reqPid);
-  if(!latestProj||latestProj.unlocked){
-   upsertArchiveProjectCache(reqPid,{profiles:list});
-  }
-  if(reqSeq!==archiveProfilesReqSeq||archiveState.projectId!==reqPid)return;
-  archiveState.profiles=list;
-  renderArchiveProfiles();
- }catch(e){
-  if(e&&e.status===423)evictArchiveProjectCache(reqPid);
-  console.warn("archive profiles:",e);
- }
+function currentArchiveKey(){
+ return buildArchiveQueryKey(archiveState.profile,archiveState.q);
 }
 
-async function loadArchiveJobs(){
- const curProj=getSelectedArchiveProject();
- const reqPid=curProj?curProj.id:"default";
- if(curProj&&!curProj.unlocked){
-  evictArchiveProjectCache(reqPid);
-  archiveState.jobs=[];
-  archiveState.counts=null;
-  archiveState.loading=false;
+function clearArchiveFilters(){
+ clearTimeout(archSearchTimer);
+ archiveState.q=$("arch-search").value=archiveState.profile="";
+ archiveState.mediaType="all";
+}
+
+function resetArchiveQuery(){
+ ++archiveJobsReqSeq;
+ archiveState.selectMode=false;
+ archiveState.selected.clear();
+ archivePage.types=null;
+ archiveState.profiles=[];
+ renderArchiveProfiles();
+ archiveState.jobs=[];
+ archiveState.loading=true;
+ archivePage.key="";
+ archivePage.next=null;
+ archivePage.failed=false;
+ archScroll.scrollTop=0;
+ renderArchiveGrid();
+}
+
+async function loadArchiveJobs(append=false){
+ const cur=getSelectedArchiveProject();
+ const pid=cur?.id||"default";
+ if(cur&&!cur.unlocked){
+  syncArchiveViewToProject(pid,false);
   renderArchiveSummary();
+  renderArchiveProfiles();
   renderArchiveGrid();
   return;
  }
- const reqSeq=++archiveJobsReqSeq;
- const reqProfile=archiveState.profile||"";
- const reqQ=archiveState.q||"";
- const reqPinned=archiveState.tab==="pinned";
- const reqQKey=buildArchiveQueryKey(reqPinned,reqProfile,reqQ);
+ const key=currentArchiveKey();
+ if(append&&(archiveState.loading||!archivePage.next||key!==archivePage.key))return;
+ if(!append)clearTimeout(archSearchTimer);
+ if(key!==archivePage.key)resetArchiveQuery();
+ const seq=++archiveJobsReqSeq;
+ const isCurrent=()=>seq===archiveJobsReqSeq&&archiveState.projectId===pid;
+ archivePage.failed=false;
  archiveState.loading=true;
- if(!archiveState.jobs.length)renderArchiveGrid();
+ showArchiveFooter();
+ let appended=null;
+ const depth=append?48:Math.max(48,archiveState.jobs.length);
+ const params=new URLSearchParams({project_id:pid,tab:archiveState.tab,type:archiveState.mediaType,limit:Math.min(depth,200)});
+ if(archiveState.profile)params.set("profile",archiveState.profile);
+ if(archiveState.q)params.set("q",archiveState.q);
+ if(append){
+  params.set("before",archivePage.next[0]);
+  params.set("before_id",archivePage.next[1]);
+ }
  try{
-  const params=new URLSearchParams();
-  if(reqPid)params.set("project_id",reqPid);
-  if(reqProfile)params.set("profile",reqProfile);
-  if(reqQ)params.set("q",reqQ);
-  if(reqPinned)params.set("pinned","1");
-  params.set("limit","120");
-  const res=await api(`/_gate/jobs?${params.toString()}`);
-  const jobs=Array.isArray(res)?res:(res.jobs||[]);
-  const counts=res.counts||null;
-  const latestProj=findProjectById(reqPid);
-  if(!latestProj||latestProj.unlocked){
-   upsertArchiveProjectCache(reqPid,{queryKey:reqQKey,jobs,counts,hasJobs:true});
+  const data=await api("/_gate/archive/media?"+params);
+  if(!isCurrent()||key!==currentArchiveKey())return;
+  // Reconcile the entire visited range on a real mutation. Never concatenate a
+  // cached tail: an older item may have moved to a project this session cannot see.
+  const batch=data.items;
+  while(!append&&data.next&&batch.length<depth){
+   params.set("before",data.next[0]);
+   params.set("before_id",data.next[1]);
+   params.set("profile",data.profile);
+   params.set("limit",Math.min(depth-batch.length,200));
+   const chunk=await api("/_gate/archive/media?"+params);
+   if(!isCurrent()||key!==currentArchiveKey())return;
+   batch.push(...chunk.items);
+   data.next=chunk.next;
   }
-  const curLiveQKey=buildArchiveQueryKey(archiveState.tab==="pinned",archiveState.profile||"",archiveState.q||"");
-  if(reqSeq!==archiveJobsReqSeq||archiveState.projectId!==reqPid||curLiveQKey!==reqQKey)return;
-  archiveState.jobs=jobs;
-  archiveState.counts=counts;
-  archiveState.loadedProjectId=reqPid;
- }catch(e){
-  if(e&&e.status===423){
-   evictArchiveProjectCache(reqPid);
-   if(archiveState.projectId===reqPid){
-    archiveState.jobs=[];
-    archiveState.counts=null;
-   }
-   await refreshProjects();
-   if(reqSeq!==archiveJobsReqSeq||archiveState.projectId!==reqPid)return;
+  if(!findProjectById(pid)?.unlocked)return;
+  if(append){
+   const seen=new Set(archiveState.jobs.map(j=>j.id));
+   appended=batch.filter(j=>!seen.has(j.id));
+   archiveState.jobs.push(...appended);
+   archivePage.next=data.next;
   }else{
-   if(reqSeq===archiveJobsReqSeq&&archiveState.projectId===reqPid)showToast(e.message);
+   archiveState.counts=data.counts;
+   archivePage.types=data.types;
+   archiveState.profile=data.profile;
+   archiveState.profiles=data.profiles;
+   archiveState.jobs=batch;
+   archivePage.next=data.next;
+   renderArchiveProfiles();
+   archivePage.moved=false;
+   if(archiveModal?.open&&lightboxModal?.open&&archiveState.lbJob?.project_id===pid){
+    const now=archiveState.jobs.find(item=>item.id===archiveState.lbJob.id);
+    if(!now)lightboxModal.close();
+    else{
+     archiveState.lbJob=now;
+     archiveState.lbSlides=buildLightboxSlides(now);
+     archiveState.lbSlideIdx=archiveState.lbSlides.findIndex(s=>s.job.id===now.id&&s.outIdx===archiveState.lbIndex);
+     renderLightbox();
+    }
+   }
   }
+  archivePage.key=currentArchiveKey();
+  archiveState.loadedProjectId=pid;
+  upsertArchiveProjectCache(pid,{queryKey:archivePage.key,jobs:archiveState.jobs,hasJobs:true,
+   counts:archiveState.counts,profiles:archiveState.profiles,types:archivePage.types,next:archivePage.next});
+ }catch(e){
+  if(!isCurrent())return;
+  if(e.status===423||e.status===404){
+   evictArchiveProjectCache(pid);
+   archiveState.jobs=[];
+   archiveState.counts=null;
+   archiveState.profiles=[];
+   archivePage.types=archivePage.next=null;
+   await refreshProjects();
+   return;
+  }
+  if(archivePage.moved){
+   // A completed move invalidates even linked uploads, whose IDs need not be in the selection.
+   archiveState.jobs=[];
+   archiveState.selected.clear();
+   archivePage.next=null;
+  }
+  // Keep the current page and the same cursor on ordinary network failures.
+  archivePage.failed=true;
+  archivePage.retryAppend=append;
  }finally{
-  const curLiveQKey=buildArchiveQueryKey(archiveState.tab==="pinned",archiveState.profile||"",archiveState.q||"");
-  if(reqSeq===archiveJobsReqSeq&&archiveState.projectId===reqPid&&curLiveQKey===reqQKey){
+  if(isCurrent()){
    archiveState.loading=false;
    renderArchiveSummary();
-   renderArchiveGrid();
+   const anchor=!append&&archScroll.scrollTop>0&&document.elementFromPoint(
+    archScroll.getBoundingClientRect().left+32,archScroll.getBoundingClientRect().top+32
+   )?.closest(".arch-card");
+   const top=anchor&&anchor.getBoundingClientRect().top;
+   renderArchiveGrid(appended);
+   if(anchor?.isConnected)archScroll.scrollTop+=anchor.getBoundingClientRect().top-top;
+   resumeArchiveRefresh();
   }
  }
 }
@@ -4477,33 +4679,79 @@ async function refreshArchiveAll(){
  const startPid=archiveState.projectId;
  await refreshProjects();
  if(archiveState.projectId!==startPid)return;
- const curProj=getSelectedArchiveProject();
- if(curProj&&!curProj.unlocked){
-  syncArchiveViewToProject(curProj.id,false);
-  renderArchiveSummary();
-  renderArchiveProfiles();
-  renderArchiveGrid();
-  return;
- }
- await Promise.all([loadArchiveStorage(),loadArchiveProfiles(),loadArchiveJobs()]);
+ await Promise.all([loadArchiveStorage(),loadArchiveJobs()]);
 }
 
-let archiveRefreshTimer=null;
-function scheduleArchiveRefresh(){
- if(!archiveModal||!archiveModal.open)return;
- if(archiveRefreshTimer)clearTimeout(archiveRefreshTimer);
- archiveRefreshTimer=setTimeout(()=>{refreshArchiveAll();},250);
+let archiveRefreshTimer=null,studioRefreshTimer=null;
+let pendingArchiveRefresh=false,archiveInvalidated=false;
+function scheduleArchiveRefresh(change){
+ if(change){
+  const removed=["deleted","moved","queue_updated"].includes(change.event);
+  if(removed){
+   archiveInvalidated=true;
+   archiveProjectCache.clear();
+  }
+  else if(change.project_id)archiveProjectCache.delete(change.project_id);
+  if(removed)window.kitStudio?.invalidateMedia?.(change);
+  if(!change.upload&&!removed&&change.event!=="pinned"){
+   clearTimeout(studioRefreshTimer);
+   studioRefreshTimer=setTimeout(()=>{
+    api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{});
+    window.kitStudio?.onJobEvent();
+   },160);
+  }
+ }
+ clearTimeout(archiveRefreshTimer);
+ archiveRefreshTimer=setTimeout(()=>{
+  refreshProjects();
+  if(!archiveModal?.open||isPrivateTaskGated())return;
+  if(archiveState.loading||archiveState.selectMode||lightboxModal?.open||
+     (archScroll.scrollTop>40&&!archiveInvalidated&&archiveState.tab!=="queue")){
+   pendingArchiveRefresh=true;
+   return;
+  }
+  pendingArchiveRefresh=archiveInvalidated=false;
+  loadArchiveJobs();
+ },250);
+}
+
+function resumeArchiveRefresh(){
+ if(pendingArchiveRefresh&&!archiveState.loading&&!archiveState.selectMode&&!lightboxModal?.open&&(archiveInvalidated||archScroll.scrollTop<=40)){
+  pendingArchiveRefresh=false;
+  scheduleArchiveRefresh();
+ }
+}
+archScroll.addEventListener("scroll",resumeArchiveRefresh,{passive:true});
+
+function isUpload(id){
+ const job=archiveState.jobs.find(j=>j.id===id)||(archiveState.lbJob?.id===id?archiveState.lbJob:null);
+ return job?.media_kind==="reference";
+}
+function mediaActionUrl(id,action){
+ const key=encodeURIComponent(id);
+ if(isUpload(id)){
+  const item=archiveState.jobs.find(j=>j.id===id)||archiveState.lbJob;
+  return `/_gate/archive/assets/${key}${action===""?"":"/"+action}?project_id=${encodeURIComponent(item.project_id)}`;
+ }
+ const item=archiveState.jobs.find(j=>j.id===id)||archiveState.lbJob;
+ const pid=encodeURIComponent(item?.project_id||archiveState.projectId);
+ return `/_gate/jobs/${key}${action===""?"?delete_files=1&project_id="+pid:"/"+action+"?project_id="+pid}`;
 }
 
 async function jobAction(jobId,action,body){
  try{
   const opts={method:"POST"};
   if(body!==undefined)opts.body=JSON.stringify(body);
-  const resJob=await api(`/_gate/jobs/${encodeURIComponent(jobId)}/${action}`,opts);
+  const resJob=await api(mediaActionUrl(jobId,action),opts);
+  const item=archiveState.jobs.find(j=>j.id===jobId);
+  if(item){
+   if(action==="pin")item.pinned=resJob.pinned;
+   else if(resJob.status)Object.assign(item,resJob);
+  }
   if((action==="retry"||action==="cancel")&&window.kitStudio&&typeof window.kitStudio.invalidateJobCache==="function"){
    window.kitStudio.invalidateJobCache(jobId,resJob);
   }
-  await Promise.all([refreshProjects(),loadArchiveJobs(),loadArchiveStorage()]);
+  await Promise.all([refreshProjects(),loadArchiveJobs()]);
   return true;
  }catch(e){
   showToast(e.message);
@@ -4511,29 +4759,48 @@ async function jobAction(jobId,action,body){
  }
 }
 
+function archiveDeleteMessage(items,single){
+ const n=items.length;
+ const files=items.reduce((sum,item)=>sum+getJobOutputs(item).length,0);
+ if(items.some(item=>getJobOutputs(item).length>1)){
+  return lang==="zh"?`永久删除这 ${n} 项及其全部 ${files} 个文件吗？`:`Delete ${n} item(s) and all ${files} files?`;
+ }
+ if(single)return t("archive_delete_confirm");
+ return lang==="zh"?`永久删除这 ${n} 项媒体吗？`:`Permanently delete ${n} selected items?`;
+}
+
+const deletingMedia=new Set();
 async function deleteJobItem(jobId){
- if(!confirm(t("archive_delete_confirm")))return;
+ const item=archiveState.jobs.find(j=>j.id===jobId)||archiveState.lbJob;
+ if(!item||deletingMedia.has(jobId)||!confirm(archiveDeleteMessage([item],true)))return;
+ deletingMedia.add(jobId);
  try{
-  await api(`/_gate/jobs/${encodeURIComponent(jobId)}?delete_files=1`,{method:"DELETE"});
+  await api(mediaActionUrl(jobId,""),{method:"DELETE"});
+  archiveProjectCache.delete(item.project_id);
+  archiveState.jobs=archiveState.jobs.filter(j=>j.id!==jobId);
+  window.kitStudio?.invalidateMedia?.({event:"deleted",id:jobId,upload:item.media_kind==="reference"});
   archiveState.selected.delete(jobId);
-  if(lightboxModal&&lightboxModal.open&&archiveState.lbJob&&archiveState.lbJob.id===jobId){
-   const firstRemoved=archiveState.lbSlides.findIndex(s=>s.job&&s.job.id===jobId);
-   archiveState.lbSlides=archiveState.lbSlides.filter(s=>s.job&&s.job.id!==jobId);
-   if(!archiveState.lbSlides.length){
-    lightboxModal.close();
-   }else{
-    const nextIdx=firstRemoved>=0?Math.min(firstRemoved,archiveState.lbSlides.length-1):Math.min(archiveState.lbSlideIdx,archiveState.lbSlides.length-1);
-    archiveState.lbSlideIdx=Math.max(0,nextIdx);
-    const cur=archiveState.lbSlides[archiveState.lbSlideIdx];
-    archiveState.lbJob=cur.job;
-    archiveState.lbIndex=cur.outIdx;
+  const first=archiveState.lbSlides.findIndex(s=>s.job.id===jobId);
+  if(lightboxModal?.open&&first>=0){
+   const current=archiveState.lbSlides[archiveState.lbSlideIdx];
+   const remaining=archiveState.lbSlides.filter(s=>s.job.id!==jobId);
+   archiveState.lbSlides=remaining;
+   if(!remaining.length)lightboxModal.close();
+   else{
+    const other=remaining.indexOf(current);
+    archiveState.lbSlideIdx=other<0?Math.min(first,remaining.length-1):other;
+    const slide=remaining[archiveState.lbSlideIdx];
+    archiveState.lbJob=slide.job;
+    archiveState.lbIndex=slide.outIdx;
     renderLightbox();
-    if(cur.job&&cur.job.id&&!cur.job._hydrated){cur.job._hydrated=true;hydrateCurrentLightboxJob(cur.job.id);}
+    if(!slide.job._hydrated)hydrateCurrentLightboxJob(slide.job.id);
    }
   }
-  await Promise.all([refreshProjects(),loadArchiveProfiles(),loadArchiveJobs(),loadArchiveStorage()]);
+  await Promise.all([refreshProjects(),loadArchiveJobs()]);
  }catch(e){
   showToast(e.message);
+ }finally{
+  deletingMedia.delete(jobId);
  }
 }
 
@@ -4690,11 +4957,16 @@ async function openLightbox(jobId,seedJob){
 }
 
 async function hydrateCurrentLightboxJob(jobId){
+ if(isUpload(jobId))return;
+ const slides=archiveState.lbSlides;
  try{
   const full=await api(`/_gate/jobs/${encodeURIComponent(jobId)}`);
-  if(!full||!full.id)return;
+  if(!full?.id||archiveState.lbSlides!==slides||!lightboxModal.open)return;
   full._hydrated=true;
   const fullOuts=getJobOutputs(full);
+  // Keep the matching media first when a task produced both pictures and videos.
+  if(archiveModal?.open&&archiveState.mediaType==="video")fullOuts.sort((a,b)=>Number(isVideoOutput(b))-Number(isVideoOutput(a)));
+  if(archiveModal?.open&&archiveState.mediaType==="image")fullOuts.sort((a,b)=>Number(isVideoOutput(a)||isAudioOutput(a))-Number(isVideoOutput(b)||isAudioOutput(b)));
   const firstIdx=archiveState.lbSlides.findIndex(s=>s.job&&s.job.id===full.id);
   const replacement=fullOuts.length
    ? fullOuts.map((o,idx)=>({job:full,out:o,outIdx:idx}))
@@ -4769,6 +5041,10 @@ function renderLightbox(){
  if($("lb-prev"))$("lb-prev").hidden=totalSlides<=1;
  if($("lb-next"))$("lb-next").hidden=totalSlides<=1;
 
+ const reference=job.media_kind==="reference";
+ $("lb-prompt-lbl").textContent=reference?(zh?"详情":"Details"):t("lb_prompt");
+ $("lb-copy-prompt").hidden=reference;
+ $("lb-prompt").hidden=reference;
  renderLightboxPrompts(job);
 
  const errEl=$("lb-err");
@@ -4815,8 +5091,13 @@ function renderLightbox(){
 
  const dl=$("lb-download"),mobDl=$("lb-mob-dl"),zbar=$("lb-zbar");
  const stage=$("lb-media");
- stage.innerHTML="";
- resetLbZoom();
+ const source=out?resolveAssetUrl(out):"";
+ const unchanged=source&&stage.dataset.source===source&&stage.firstElementChild;
+ if(!unchanged){
+  stage.replaceChildren();
+  stage.dataset.source=source;
+  resetLbZoom();
+ }
  if(out){
   const url=resolveAssetUrl(out);
   const sep=url.includes("?")?"&":"?";
@@ -4824,19 +5105,19 @@ function renderLightbox(){
   const dlName=out.filename||"output";
   if(dl){dl.hidden=false;dl.href=dlHref;dl.setAttribute("download",dlName);}
   if(mobDl){mobDl.hidden=false;mobDl.href=dlHref;mobDl.setAttribute("download",dlName);}
-  if(isVideoOutput(out)){
+  if(!unchanged&&isVideoOutput(out)){
    if(zbar)zbar.hidden=true;
    const vid=document.createElement("video");
    vid.controls=true;vid.playsInline=true;
    if(!reducedMotionQuery||!reducedMotionQuery.matches)vid.autoplay=true;
    vid.src=url;
    stage.appendChild(vid);
-  }else if(isAudioOutput(out)){
+  }else if(!unchanged&&isAudioOutput(out)){
    if(zbar)zbar.hidden=true;
    const aud=document.createElement("audio");
    aud.controls=true;aud.src=url;
    stage.appendChild(aud);
-  }else{
+  }else if(!unchanged){
    if(zbar)zbar.hidden=false;
    const img=document.createElement("img");
    img.className="lb-zoom-img";
@@ -4856,11 +5137,20 @@ function renderLightbox(){
  if(film){
   if(totalSlides>1){
    film.hidden=false;
-   film.innerHTML="";
-   archiveState.lbSlides.forEach((s,i)=>{
+   // Keep the strip small even after hundreds of items have been loaded.
+   const firstSlide=Math.max(0,archiveState.lbSlideIdx-10);
+   const strip=archiveState.lbSlides.slice(firstSlide,archiveState.lbSlideIdx+11);
+   const stripKey=JSON.stringify([firstSlide,...strip.map(s=>[s.job.id,s.out?.id])]);
+   if(film._key!==stripKey||film._slides!==archiveState.lbSlides){
+   film._key=stripKey;
+   film._slides=archiveState.lbSlides;
+   film.replaceChildren();
+   strip.forEach((s,n)=>{
+    const i=firstSlide+n;
     const btn=document.createElement("button");
     btn.type="button";
-    btn.className="lb-film-item"+(i===archiveState.lbSlideIdx?" active":"");
+    btn.className="lb-film-item";
+    btn.dataset.slide=i;
     btn.onclick=()=>{
      archiveState.lbSlideIdx=i;
      archiveState.lbJob=s.job;
@@ -4879,6 +5169,8 @@ function renderLightbox(){
     }
     film.appendChild(btn);
    });
+   }
+   for(const b of film.children)b.classList.toggle("active",Number(b.dataset.slide)===archiveState.lbSlideIdx);
    const act=film.querySelector(".lb-film-item.active");
    if(act)act.scrollIntoView({behavior:"smooth",inline:"center",block:"nearest"});
   }else{
@@ -4886,7 +5178,11 @@ function renderLightbox(){
   }
  }
 
- const metaItems=[
+ const metaItems=reference?[
+  [zh?"文件类型":"Type",zh?"参考图":"Reference image"],
+  [zh?"上传时间":"Uploaded",formatArchiveTime(job.created_at)],
+  [zh?"所在项目":"Project",projectDisplayName(findProjectById(job.project_id))],
+ ]:[
   [t("lb_status"),t("archive_status_"+(job.status||""))||job.status||"—"],
   [t("lb_profile"),job.profile_id||job.profile||"—"],
   [t("lb_gpu"),job.accelerator||"—"],
@@ -4902,7 +5198,7 @@ function renderLightbox(){
  retryBtn.type="button";retryBtn.className="arch-b-btn";retryBtn.style.flex="1";
  retryBtn.textContent=t("archive_retry");
  retryBtn.onclick=()=>jobAction(job.id,"retry");
- foot.appendChild(retryBtn);
+ if(job.status==="failed")foot.appendChild(retryBtn);
  const delBtn=document.createElement("button");
  delBtn.type="button";delBtn.className="arch-b-btn danger";
  delBtn.textContent=t("archive_delete");
@@ -4915,6 +5211,12 @@ if(lightboxModal){
   lightboxModal.returnValue="";
   resetLbZoom();
   for(const m of lightboxModal.querySelectorAll("video,audio")){try{m.pause();m.removeAttribute("src");m.load();}catch(_){}}
+  $("lb-media").replaceChildren();
+  $("lb-filmstrip").replaceChildren();
+  $("lb-filmstrip")._slides=null;
+  archiveState.lbSlides=[];
+  archiveState.lbJob=null;
+  resumeArchiveRefresh();
  });
 }
 if(archiveModal){
@@ -4946,32 +5248,35 @@ if($("arch-mob-backup-btn"))$("arch-mob-backup-btn").onclick=()=>doArchiveBackup
 document.querySelectorAll("[data-arch-tab]").forEach(btn=>{
  btn.onclick=()=>{
   archiveState.tab=btn.dataset.archTab;
-  clearArchiveSelectionUI();
+  clearArchiveFilters();
+  resetArchiveQuery();
   loadArchiveJobs();
  };
 });
 let archSearchTimer=null;
 if($("arch-search"))$("arch-search").addEventListener("input",e=>{
  archiveState.q=e.target.value.trim();
+ ++archiveJobsReqSeq;
+ archiveState.selectMode=false;
  clearArchiveSelectionUI();
+ archiveState.loading=true;
+ updateArchiveChecks();
  if(archSearchTimer)clearTimeout(archSearchTimer);
  archSearchTimer=setTimeout(()=>loadArchiveJobs(),250);
 });
-const onMediaTypeChange=e=>{
- archiveState.mediaType=e.target.value||"all";
- archiveState.selected.clear();
- renderArchiveGrid();
-};
-if($("arch-media-type"))$("arch-media-type").addEventListener("change",onMediaTypeChange);
-if($("arch-mob-media-type"))$("arch-mob-media-type").addEventListener("change",onMediaTypeChange);
-const onProfChange=e=>{
- archiveState.profile=e.target.value||"";
- renderArchiveProfiles();
- clearArchiveSelectionUI();
+document.querySelectorAll("[data-arch-kind]").forEach(b=>{
+ b.onclick=()=>{
+  archiveState.mediaType=b.dataset.archKind;
+  if(archiveState.mediaType==="reference")archiveState.profile="";
+  resetArchiveQuery();
+  loadArchiveJobs();
+ };
+});
+$("arch-profile-select").onchange=e=>{
+ archiveState.profile=e.target.value;
+ resetArchiveQuery();
  loadArchiveJobs();
 };
-if($("arch-profile-select"))$("arch-profile-select").addEventListener("change",onProfChange);
-if($("arch-mob-profile-select"))$("arch-mob-profile-select").addEventListener("change",onProfChange);
 document.querySelectorAll("[data-arch-layout]").forEach(b=>{
  b.onclick=()=>{
   archiveState.layout=b.dataset.archLayout;
@@ -4990,53 +5295,59 @@ if($("arch-mob-filter-btn"))$("arch-mob-filter-btn").onclick=()=>{archiveState.m
 const toggleArchSelect=()=>{
  archiveState.selectMode=!archiveState.selectMode;
  if(!archiveState.selectMode)archiveState.selected.clear();
- renderArchiveGrid();
+ updateArchiveChecks();
+ resumeArchiveRefresh();
 };
 if($("arch-select-btn"))$("arch-select-btn").onclick=toggleArchSelect;
 if($("arch-mob-select-btn"))$("arch-mob-select-btn").onclick=toggleArchSelect;
 if($("arch-b-all"))$("arch-b-all").onclick=()=>{
  archiveState.selected.clear();
  getFilteredArchiveJobs().forEach(j=>archiveState.selected.add(j.id));
- renderArchiveGrid();
+ updateArchiveChecks();
 };
-if($("arch-b-pin"))$("arch-b-pin").onclick=async()=>{
- const btn=$("arch-b-pin");
+let mediaBatchBusy=false;
+async function manageSelectedMedia(action){
+ const pin=action==="pin";
+ const btn=$(pin?"arch-b-pin":"arch-b-del");
  const ids=pruneHiddenArchiveSelection();
  syncArchiveControlsUI();
  if(!ids.length||btn.disabled)return;
- btn.disabled=true;
- let okCnt=0,failCnt=0;
- try{
-  for(const id of ids){
-   try{await api(`/_gate/jobs/${encodeURIComponent(id)}/pin`,{method:"POST",body:JSON.stringify({pinned:true})});okCnt++;}
-   catch(_){failCnt++;}
-  }
-  if(okCnt)archiveState.selected.clear();
-  showToast(failCnt
-   ?(lang==="zh"?`已收藏 ${okCnt} 项，${failCnt} 项失败`:`Pinned ${okCnt}, ${failCnt} failed`)
-   :(lang==="zh"?`已收藏 ${okCnt} 项`:`Pinned ${okCnt} items`));
-  await refreshArchiveAll();
- }finally{btn.disabled=false;}
-};
-if($("arch-b-move"))$("arch-b-move").onclick=()=>openMoveJobsModal();
-if($("arch-b-del"))$("arch-b-del").onclick=async()=>{
- const btn=$("arch-b-del");
- const ids=pruneHiddenArchiveSelection();
+ const query=currentArchiveKey();
+ // Snapshot object types and URLs once. The user may switch projects while this batch runs.
+ const items=new Map(archiveState.jobs.map(item=>[item.id,item]));
+ const requests=ids.map(id=>({id,url:mediaActionUrl(id,action)}));
+ if(!pin&&!confirm(archiveDeleteMessage(ids.map(id=>items.get(id)),false)))return;
+ const opts=pin?{method:"POST",body:JSON.stringify({pinned:true})}:{method:"DELETE"};
+ mediaBatchBusy=true;
  syncArchiveControlsUI();
- if(!ids.length||btn.disabled)return;
- if(!confirm(lang==="zh"?`确定永久删除已选中的 ${ids.length} 项作品及文件？`:`Permanently delete ${ids.length} selected items?`))return;
- btn.disabled=true;
- let okCnt=0,failCnt=0;
+ const done=new Set();
+ let reason="";
  try{
-  for(const id of ids){
-   try{await api(`/_gate/jobs/${encodeURIComponent(id)}?delete_files=1`,{method:"DELETE"});archiveState.selected.delete(id);okCnt++;}
-   catch(_){failCnt++;}
+  for(const {id,url} of requests){
+   try{await api(url,opts);done.add(id);}
+   catch(e){reason=reason||e.message;}
   }
-  if(failCnt)showToast(lang==="zh"?`已删除 ${okCnt} 项，${failCnt} 项失败`:`Deleted ${okCnt}, ${failCnt} failed`);
-  await refreshArchiveAll();
- }finally{btn.disabled=false;}
-};
-if($("arch-b-exit"))$("arch-b-exit").onclick=()=>{archiveState.selectMode=false;archiveState.selected.clear();renderArchiveGrid();};
+  const count=done.size,failed=ids.length-count;
+  if(failed){
+   const msg=lang==="zh"?`已${pin?"收藏":"删除"} ${count} 项，${failed} 项失败`:`${count} succeeded, ${failed} failed`;
+   showToast(reason?msg+" · "+reason:msg);
+  }else if(pin)showToast(lang==="zh"?`已收藏 ${count} 项`:`Pinned ${count} items`);
+  if(!pin&&count)window.kitStudio?.invalidateMedia?.();
+  if(query===currentArchiveKey()){
+   for(const id of done)archiveState.selected.delete(id);
+   if(!archiveState.selected.size)archiveState.selectMode=false;
+   if(!pin)archiveState.jobs=archiveState.jobs.filter(j=>!done.has(j.id));
+   await Promise.all([refreshProjects(),loadArchiveJobs()]);
+  }
+ }finally{
+  mediaBatchBusy=false;
+  updateArchiveChecks();
+ }
+}
+$("arch-b-pin").onclick=()=>manageSelectedMedia("pin");
+$("arch-b-move").onclick=openMoveJobsModal;
+$("arch-b-del").onclick=()=>manageSelectedMedia("");
+if($("arch-b-exit"))$("arch-b-exit").onclick=toggleArchSelect;
 
 if($("lb-prev"))$("lb-prev").onclick=()=>stepLightbox(-1);
 if($("lb-next"))$("lb-next").onclick=()=>stepLightbox(1);
@@ -5100,9 +5411,13 @@ if(!isPrivateTaskGated()){
 connect();
 checkArchiveHash();
 setInterval(()=>{if(!S||S.state!=="ready")render();},1000);
-setInterval(()=>api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{}),10000);
+setInterval(()=>{
+ api("/_gate/status?cid="+encodeURIComponent(cid)).then(applyGateStatus).catch(()=>{});
+ const viewed=lightboxModal?.open?findProjectById(archiveState.lbJob?.project_id):null;
+ if((archiveModal?.open&&getSelectedArchiveProject()?.mode!=="open")||(viewed&&viewed.mode!=="open"))refreshProjects(false);
+},10000);
 </script>
 <script src="/_gate/static/h3.js?v=0.10.13"></script>
-<script src="/_gate/static/studio.js?v=0.10.13"></script>
+<script src="/_gate/static/studio.js?v=0.10.14"></script>
 </body>
 </html>

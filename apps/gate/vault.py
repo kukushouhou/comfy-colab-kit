@@ -329,11 +329,17 @@ async def _read_exact_range_bytes(
     status, _hdrs, stream = await store.open_output_stream(
         storage_key, remote_id, range_header=f"bytes={start}-{end}"
     )
-    chunks: list[bytes] = []
+    # Some stores ignore Range. Stop as soon as the requested window is complete,
+    # especially for the small header read preceding every encrypted video seek.
+    raw = bytearray()
+    pos = 0 if status == 200 else start
     try:
         async for ch in stream:
-            if ch:
-                chunks.append(ch)
+            if pos + len(ch) > start:
+                raw.extend(ch[max(0, start - pos):end + 1 - pos])
+            pos += len(ch)
+            if pos > end:
+                break
     finally:
         aclose = getattr(stream, "aclose", None)
         if callable(aclose):
@@ -341,10 +347,7 @@ async def _read_exact_range_bytes(
                 await aclose()
             except Exception:
                 pass
-    raw = b"".join(chunks)
-    if status == 200 and len(raw) > (end - start + 1):
-        return raw[start : end + 1]
-    return raw
+    return bytes(raw)
 
 
 async def open_decrypted_output_stream(

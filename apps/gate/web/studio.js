@@ -4616,7 +4616,7 @@
     st.openAssetSlotIdx = -1;
     st.mobilePickerSlotIdx = -1;
     stopEasyAudio();
-    if (pendingUpload) st.pendingRefUpload = pendingUpload;
+    st.pendingRefUpload = pendingUpload;
     renderWorkflowTabs();
 
     const s = currentStatus();
@@ -4646,6 +4646,10 @@
       try {
         await bridge.loadWorkflow(wfId);
       } catch (e) {
+        if (pendingUpload && st.pendingRefUpload === pendingUpload) {
+          st.pendingRefUpload = null;
+          throw e;
+        }
         console.warn("[studio] loadWorkflow:", e);
       }
     }
@@ -4969,17 +4973,16 @@
       const res = await gateApi(`/_gate/archive/library?limit=80&project_id=${encodeURIComponent(pid)}`);
       if (reqSeq !== st._libReqSeq || pid !== currentActiveProjectId() || currentStatus()?.private_task_gate?.locked) return;
       st.libraryAssets = Array.isArray(res.assets) ? res.assets : [];
-      if (st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0) {
-        renderEasyControls();
-      }
     } catch (err) {
       if (reqSeq !== st._libReqSeq || pid !== currentActiveProjectId() || currentStatus()?.private_task_gate?.locked) return;
-      if (err && err.status === 423) {
-        st.libraryAssets = [];
+      if (err && err.status === 423) st.libraryAssets = [];
+      else if (st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0) {
+        window.showToast?.(isZh() ? "素材加载失败，请重新打开素材库。" : "Reopen the library to retry loading.");
       }
     } finally {
       if (reqSeq === st._libReqSeq) {
         st.libraryLoading = false;
+        if (st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0) renderEasyControls();
       }
     }
   }
@@ -5130,28 +5133,26 @@
     // 音频槽位的“缩略图”就是试听与波形的数据源，必须指向原始音频而不是封面图
     const isAudio = mw.kind === "audio";
     const previewUrl = isAudio ? rawUrl : (asset.thumb_url || asset.thumbUrl || rawUrl);
-    if (isAudio) stopEasyAudio();
-    const optimisticName = computeOptimisticStagedName(asset);
-
-    // 0ms instant optimistic UI update (zero browser download/upload)
-    setSlotUploadedThumb(wkey, previewUrl);
-    st.openAssetSlotIdx = -1;
-    st.mobilePickerSlotIdx = -1;
-    st.easyFormWarn = "";
-    st.missingReqSlotKey = "";
-    setWidgetVal(mw, optimisticName, true);
-
     const aid = asset.id || asset.assetId;
-    if (!aid) return;
+    if (!aid) return false;
+    const project = currentActiveProjectId();
+    const previous = mw.value;
+    const request = gateApi(`/_gate/archive/assets/${encodeURIComponent(aid)}/stage_input`, { method: "POST" });
+    mw._assetRequest = request;
     try {
-      const res = await gateApi(`/_gate/archive/assets/${encodeURIComponent(aid)}/stage_input`, { method: "POST" });
-      if (res?.name && res.name !== optimisticName) {
-        setSlotUploadedThumb(wkey, isAudio ? previewUrl : (res.thumb_url || previewUrl));
-        setWidgetVal(mw, res.name, true);
-      }
+      const res = await request;
+      if (mw._assetRequest !== request) return false;
+      if (!res?.name || currentActiveProjectId() !== project || !st.widgets.includes(mw) || mw.value !== previous) return false;
+      if (isAudio) stopEasyAudio();
+      setSlotUploadedThumb(wkey, isAudio ? previewUrl : (res.thumb_url || previewUrl));
+      st.openAssetSlotIdx = st.mobilePickerSlotIdx = -1;
+      st.easyFormWarn = st.missingReqSlotKey = "";
+      setWidgetVal(mw, res.name, true);
     } catch (err) {
-      if (typeof window.showToast === "function") window.showToast(err.message);
+      if (mw._assetRequest === request) window.showToast?.(err.message);
       return false;
+    } finally {
+      if (mw._assetRequest === request) delete mw._assetRequest;
     }
   }
 
@@ -5173,9 +5174,10 @@
     const gridHtml = filtered.length > 0
       ? filtered.map((it, i) => {
           const isAct = curVal === it.filename || (it.sha256 && curVal.includes(it.sha256.slice(0, 10)));
+          // A failed cover may show a play icon. Never use a full video as an image fallback.
           const thumbInner = isAudSlot
             ? `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font:700 18px var(--mono);color:var(--y)">♪</div>`
-            : isVidSlot && st.h3
+            : isVidSlot
             ? it.assetUrl && it.assetUrl !== it.thumbUrl
               ? `<img src="${esc(it.thumbUrl)}" loading="lazy" alt="" onerror="this.replaceWith('▶')">`
               : `<span class="h3-video-icon" aria-hidden="true">▶</span>`
@@ -7066,6 +7068,7 @@
   }
 
   function toggleAssetPickerForSlot(idx) {
+    // On phones the picker is a child view. Its own Back button returns to the form.
     if (isMobileViewport()) {
       st.mobilePickerSlotIdx = idx;
       st.openAssetSlotIdx = -1;
@@ -7192,6 +7195,19 @@
 
   async function runEasyGeneration() {
     if (st.submitting) return;
+    const picking = st.widgets.filter(w => w._assetRequest);
+    if (picking.length) {
+      // Do not submit the old picture while the last selected one is being staged.
+      st.submitting = true;
+      try {
+        const staged = await Promise.all(picking.map(w => w._assetRequest));
+        if (picking.some((w,i) => !st.widgets.includes(w) || w._assetRequest || w.value !== staged[i]?.name)) return;
+      } catch (_) {
+        return; // The picker already displayed the staging error.
+      } finally {
+        st.submitting = false;
+      }
+    }
     const sNow = currentStatus();
     if (sNow?.shutdown?.restricted) return;
     const fetchingList = sNow?.models?.fetching || [];
@@ -7374,7 +7390,7 @@
   }
 
   // ── Easy Mode: Hero Preview Stage + Horizontal Output History Filmstrip ──
-  async function refreshEasyJobs() {
+  async function refreshEasyJobs(invalidate = false) {
     const projId = currentActiveProjectId();
     const reqSeq = (st._jobsReqSeq || 0) + 1;
     st._jobsReqSeq = reqSeq;
@@ -7394,12 +7410,16 @@
         st._filmstripSig = "";
         renderStageAndFilmstrip();
         window.kitProjects?.refreshProjects?.();
+      } else if (invalidate) {
+        // A hidden project's notification doesn't invalidate unrelated history.
+        st._initialJobsFetched = false;
+        window.showToast?.(isZh() ? "作品列表加载失败，请刷新。" : "Refresh to reload the media list.");
       }
     }
   }
 
   function isVideoMimeOrName(mime, fname) {
-    return /^video\//i.test(mime || "") || /\.(mp4|webm|mov|mkv)$/i.test(fname || "");
+    return /^video\//i.test(mime || "") || /\.(mp4|webm|mov|mkv|avi|m4v)$/i.test(fname || "");
   }
 
   function canContinueVideo() {
@@ -7411,8 +7431,6 @@
   async function useCurrentOutputAsReference(asset) {
     if (!asset || !asset.id) return;
     const previewUrl = asset.thumb_url || asset.url || `/_gate/archive/assets/${encodeURIComponent(asset.id)}`;
-    const optimisticName = computeOptimisticStagedName(asset);
-
     const isVidAsset = isVideoMimeOrName(asset.mime, asset.filename);
     if (st.h3 || isVidAsset && canContinueVideo()) {
       if (st.mode !== "easy") setMode("easy");
@@ -7466,16 +7484,21 @@
         alert(isZh() ? "当前预设没有支持参考图的工作流" : "This profile has no reference-image workflow.");
         return;
       }
-      // Switch workflow immediately with optimistic name & preview, while server stages asset in parallel
-      const stagePromise = gateApi(`/_gate/archive/assets/${encodeURIComponent(asset.id)}/stage_input`, { method: "POST" }).catch(() => null);
-      await selectEasyWorkflow(editWf.id, { uploadedName: optimisticName, previewUrl });
-      const staged = await stagePromise;
-      if (staged?.name && staged.name !== optimisticName) {
-        const mw = st.widgets.find((w) => w.kind === "image" || w.kind === "video");
-        if (mw) {
-          setSlotUploadedThumb(`${mw.nodeId}:${mw.widgetName}`, staged.thumb_url || previewUrl);
-          setWidgetVal(mw, staged.name, true);
-        }
+      // Wait only for the gateway's staging receipt. It transfers the image directly.
+      const project = currentActiveProjectId(), workflow = st.activeWorkflowId;
+      const ticket = Symbol();
+      st._workflowPick = ticket;
+      try {
+        const staged = await gateApi(`/_gate/archive/assets/${encodeURIComponent(asset.id)}/stage_input`, { method: "POST" });
+        if (!staged?.name || currentActiveProjectId() !== project || workflow !== st.activeWorkflowId || st._workflowPick !== ticket) return;
+        const pending = { uploadedName: staged.name, previewUrl: staged.thumb_url || previewUrl };
+        await selectEasyWorkflow(editWf.id, pending);
+        if (st.pendingRefUpload === pending) st.pendingRefUpload = null;
+        if (currentActiveProjectId() !== project || st.activeWorkflowId !== editWf.id ||
+            !st.widgets.some(w => isMediaWidget(w) && w.value === staged.name)) return;
+      } catch (err) {
+        window.showToast?.(err.message);
+        return;
       }
     }
     if (typeof window.showToast === "function") {
@@ -8699,11 +8722,11 @@
         if (!out0) return;
         const isVid = isVideoMimeOrName(out0.mime, out0.filename);
         const fullSrc = out0.url || `/_gate/archive/assets/${encodeURIComponent(out0.id)}`;
-        const thumbSrc = out0.thumb_url || (out0.has_thumb ? `/_gate/archive/thumbs/${encodeURIComponent(out0.id)}` : fullSrc);
+        const thumbSrc = out0.thumb_url || (isVid || out0.has_thumb ? `/_gate/archive/thumbs/${encodeURIComponent(out0.id)}` : fullSrc);
         filmParts.push(`
           <button type="button" class="easy-thumb-btn ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(out0.filename || "")}">
-            ${isVid && !out0.thumb_url && !out0.has_thumb
-              ? `<video src="${esc(thumbSrc)}" muted preload="metadata"></video>`
+            ${isVid
+              ? `<img src="${esc(thumbSrc)}" alt="" loading="lazy" decoding="async" onerror="this.remove()">`
               : `<img src="${esc(thumbSrc)}" data-fallback-src="${esc(fullSrc)}" onerror="if(this.dataset.fallbackSrc&&this.src!==new window.URL(this.dataset.fallbackSrc,location.origin).href)this.src=this.dataset.fallbackSrc" alt="" loading="lazy" decoding="async">`}
             ${isVid ? '<span class="easy-thumb-tag">▶</span>' : (outs.length > 1 ? `<span class="easy-thumb-tag">×${outs.length}</span>` : "")}
           </button>
@@ -8862,7 +8885,7 @@
       const isOom = /outofmemory|cuda out of memory/i.test(curJob.error_message || "");
       const errSub = isEnhErr && st.h3
         ? (isZh() ? "可重试，或关闭润色使用原文。" : "Retry or turn off Auto-Polish to use your original prompt.") : isEnhErr
-        ? (isZh() ? "可点击「换种子重试」重新抽样扩写，或关闭「提示词增强」将提示词直接送入生图底模。" : "Retry with a new enhancer seed, or turn off Prompt Enhancer to send your prompt straight to the image model.")
+        ? (isZh() ? "可点「直接重试」，或关闭提示词增强后再试。" : "Retry with a new enhancer seed, or turn off Prompt Enhancer to send your prompt straight to the image model.")
         : (isOom
           ? st.h3
             ? (isZh() ? `显存不足，请调低「${st.h3.video() ? "成片分辨率" : "画面清晰度"}」后点击「运行」。` : "Out of memory. Lower the resolution and click Run.")
@@ -8988,10 +9011,6 @@
       ? `
         <div class="easy-warn-overlay">
           <div class="easy-warn-txt">${esc(curJob.warning_message)}</div>
-          <div class="easy-warn-acts">
-            <button type="button" class="arch-btn primary" id="easy-warn-reseed-btn">${isZh() ? "换种子重新扩写" : "Re-expand (New Seed)"}</button>
-            <button type="button" class="arch-btn" id="easy-warn-disable-btn">${isZh() ? "关闭增强重试" : "Retry Without Enhancer"}</button>
-          </div>
         </div>
       `
       : "";
@@ -9015,9 +9034,16 @@
     heroEl.dataset.zoomAssetUrl = isVid ? "" : assetUrl;
     heroEl.dataset.zoomAssetTitle = `${out.filename || "output"}${metaEl?.textContent ? ` · ${metaEl.textContent}` : ""}`;
 
-    heroEl.innerHTML = (isVid
-      ? `<video src="${esc(assetUrl)}" controls playsinline loop></video>`
-      : `<img class="easy-zoom-img" src="${esc(assetUrl)}" alt="${esc(out.filename || "")}">`) + zoomBarHtml + warnBanner + liveBanner;
+    const player = isVid && heroEl.querySelector("video");
+    if (player && player.getAttribute("src") === assetUrl) {
+      // Refresh banners without restarting playback on every status update.
+      heroEl.querySelectorAll(".easy-live-overlay,.easy-warn-overlay").forEach((el) => el.remove());
+      if (warnBanner || liveBanner) heroEl.insertAdjacentHTML("beforeend", warnBanner + liveBanner);
+    } else {
+      heroEl.innerHTML = (isVid
+        ? `<video src="${esc(assetUrl)}" controls playsinline loop preload="${curJob.workflow_id === "h3-continue" ? "metadata" : "none"}" ${out.thumb_url ? `poster="${esc(out.thumb_url)}"` : ""}></video>`
+        : `<img class="easy-zoom-img" src="${esc(assetUrl)}" alt="${esc(out.filename || "")}">`) + zoomBarHtml + warnBanner + liveBanner;
+    }
 
     if (isVid && curJob.workflow_id === "h3-continue" && metaEl) {
       const video = heroEl.querySelector("video");
@@ -9027,7 +9053,7 @@
         metaEl.textContent = `${isZh() ? `成片 ${duration} 秒` : `${duration}s video`} · ${video.videoWidth} × ${video.videoHeight}`;
       };
       if (video?.readyState >= 1) showDuration();
-      else video?.addEventListener("loadedmetadata", showDuration, { once: true });
+      else if (video) video.onloadedmetadata = showDuration;
     }
 
     if (!isVid) {
@@ -9038,53 +9064,6 @@
       clearHeroZoomState(heroEl);
     }
 
-    const warnReseedBtn = $("easy-warn-reseed-btn");
-    if (warnReseedBtn) {
-      warnReseedBtn.onclick = async () => {
-        warnReseedBtn.disabled = true;
-        try {
-          const retried = await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/retry`, {
-            method: "POST",
-            body: JSON.stringify({ disable_enhancer: false }),
-          });
-          invalidateJobExecutionCache(curJob, retried);
-          if (retried?.id) st.selectedJobId = retried.id;
-          await refreshEasyJobs();
-        } catch (e) {
-          alert(e.message);
-        } finally {
-          warnReseedBtn.disabled = false;
-        }
-      };
-    }
-    const warnDisableBtn = $("easy-warn-disable-btn");
-    if (warnDisableBtn) {
-      warnDisableBtn.onclick = async () => {
-        warnDisableBtn.disabled = true;
-        if (!st.h3?.video()) {
-          st.enhancerPref = false;
-          saveEnhancerPref(false);
-        }
-        const enhW = st.widgets.find(isEnhancerWidget) || null;
-        if (enhW) {
-          setWidgetVal(enhW, false, true);
-          syncMobileQuickBar();
-        }
-        try {
-          const retried = await gateApi(`/_gate/jobs/${encodeURIComponent(curJob.id)}/retry`, {
-            method: "POST",
-            body: JSON.stringify({ disable_enhancer: true }),
-          });
-          invalidateJobExecutionCache(curJob, retried);
-          if (retried?.id) st.selectedJobId = retried.id;
-          await refreshEasyJobs();
-        } catch (e) {
-          alert(e.message);
-        } finally {
-          warnDisableBtn.disabled = false;
-        }
-      };
-    }
   }
 
   // ── Easy Mode Image Zoom, Pan & Fullscreen Viewer ────────────────────────
@@ -10143,6 +10122,23 @@
   }
 
   function resetProfileStudioState() {
+    const hero = $("easy-hero-viewport");
+    const video = hero?.querySelector("video");
+    if (video) {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+    if (hero) hero.innerHTML = "";
+    const strip = $("easy-filmstrip");
+    if (strip) strip.innerHTML = "";
+    for (const id of ["easy-stage-fname", "easy-stage-meta", "easy-stage-actions"]) {
+      const node = $(id);
+      if (node) node.textContent = "";
+    }
+    $("easy-fs-close")?.click();
+    $("easy-fs-img")?.removeAttribute("src");
+    st._workflowPick = null;
     cancelPendingBridgeWrites();
     st.hy15 = null;
     st.h3Session?.dispose();
@@ -10411,6 +10407,9 @@
       }
     },
     onProjectChanged() {
+      $("easy-fs-close")?.click();
+      $("easy-fs-img")?.removeAttribute("src");
+      st._workflowPick = null;
       // Tradeoff note: `st.jobPipelines` and `st.liveExecByPid` are keyed by globally unique job/prompt UUIDs
       // and intentionally kept across open-project switches so switching Project A -> B -> A mid-run preserves
       // irrecoverable WebSocket step progress (private-task gate locking wipes all state via resetProfileStudioState).
@@ -10483,6 +10482,30 @@
     },
     onLogLine(line, isLive = true) {
       appendRuntimeLogLine(line, isLive);
+    },
+    invalidateMedia(change) {
+      st._libReqSeq = (st._libReqSeq || 0) + 1;
+      // A deleted task ID is not an asset ID. Drop that listing until the next successful read.
+      st.libraryAssets = change?.upload && change.id ? st.libraryAssets.filter(a => a.id !== change.id) : [];
+      if (!change?.upload && (!change || change.event === "moved" || change.event === "queue_updated" ||
+          change.id === st.selectedJobId)) {
+        $("easy-fs-close")?.click();
+        $("easy-fs-img")?.removeAttribute("src");
+      }
+      const pickerOpen = st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0;
+      if (pickerOpen) renderEasyControls();
+      if (change?.event === "deleted" && !change.upload) {
+        st.jobs = st.jobs.filter(j => j.id !== change.id);
+        renderStageAndFilmstrip();
+      }
+      if (!change?.upload) st._refreshMovedJobs = true;
+      clearTimeout(st._libraryRefreshTimer);
+      st._libraryRefreshTimer = setTimeout(() => {
+        if (currentStatus()?.private_task_gate?.locked) return;
+        if (st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0) refreshAssetLibrary();
+        if (st._refreshMovedJobs && currentStatus()?.state === "ready") refreshEasyJobs(true);
+        st._refreshMovedJobs = false;
+      }, 200);
     },
     invalidateJobCache: invalidateJobExecutionCache,
     openSessionPopoverLogs,

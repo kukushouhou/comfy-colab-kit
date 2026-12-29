@@ -1890,6 +1890,10 @@ def test_studio_upload_rollback_blob_revoke_and_reset_epoch_isolation():
 
     {studio_src[thumb_start:thumb_end]}
     {studio_src[ensure_start:ensure_end]}
+    let paused=false;
+    const video={{pause:()=>{{paused=true;}},removeAttribute(){{}},load(){{}}}};
+    const hero={{innerHTML:"video",querySelector:()=>video}}, strip={{innerHTML:"thumbs"}};
+    const $=id=>id==="easy-hero-viewport"?hero:id==="easy-filmstrip"?strip:null;
     {studio_src[reset_start:reset_end]}
 
     (async () => {{
@@ -1923,6 +1927,7 @@ def test_studio_upload_rollback_blob_revoke_and_reset_epoch_isolation():
       const seqBefore = st._jobsReqSeq;
       const libBefore = st._libReqSeq;
       resetProfileStudioState();
+      if (!paused || hero.innerHTML || strip.innerHTML) throw new Error("Private media survived studio reset");
       if (st._jobsReqSeq <= seqBefore || st._libReqSeq <= libBefore) {{
         throw new Error("resetProfileStudioState failed to increment _jobsReqSeq / _libReqSeq");
       }}

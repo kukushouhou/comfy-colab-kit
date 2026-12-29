@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
-import subprocess
+from io import BytesIO
 import tempfile
 import time
 from dataclasses import dataclass
@@ -470,21 +470,57 @@ class LocalArchiveStore:
         return None
 
 
+def is_video(mime: str, filename: str = "") -> bool:
+    return mime.lower().startswith("video/") or Path(filename).suffix.lower() in {
+        ".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v",
+    }
+
+
+def valid_video_cover(data: bytes) -> bool:
+    """A video cover is derived data. Retry extraction when it no longer decodes."""
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as cover:
+            cover.load()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def video_thumbnail(source: Any) -> bytes:
+    """Decode just the first frame. A seekable source also supports MP4 indexes at EOF."""
+    import av
+
+    # Decode the supplied media only. Playlists must not initiate external reads.
+    with av.open(source, mode="r", options={"protocol_whitelist": "pipe"}) as media:
+        if not media.streams.video:
+            return b""
+        media.streams.video[0].codec_context.thread_count = 1
+        frame = next(media.decode(video=0), None)
+        if frame is None:
+            return b""
+        image = frame.to_image()
+        image.thumbnail((384, 384))
+        # Use the decoder display matrix once. Older decoders may omit it.
+        rotation = getattr(frame, "rotation", 0)
+        if rotation:
+            image = image.rotate(rotation, expand=True)
+        buf = BytesIO()
+        image.save(buf, format="WEBP", quality=82)
+        return buf.getvalue()
+
+
 def make_thumbnail_bytes(
     data: bytes, mime: str, *, allow_temp_file: bool = True
 ) -> tuple[bytes, str]:
-    """Generate <=384px thumbnail bytes and extension in memory.
-
-    When `allow_temp_file=False` (offline vault mode), raw video bytes are never written to disk;
-    video frame extraction runs exclusively over stdin/stdout pipes.
-    """
+    """Keep allow_temp_file for callers, but never write a plaintext temporary video."""
     if not data:
         return b"", ""
     base_mime = (mime or "").split(";", 1)[0].strip().lower()
 
     if base_mime.startswith("image/"):
         try:
-            from io import BytesIO
             from PIL import Image  # type: ignore[import-not-found]
 
             with Image.open(BytesIO(data)) as img:
@@ -504,78 +540,13 @@ def make_thumbnail_bytes(
             return data, ext
         return b"", ""
 
-    if base_mime.startswith("video/"):
-        ffmpeg_bin = shutil.which("ffmpeg")
-        if not ffmpeg_bin:
-            return b"", ""
-        if not allow_temp_file:
-            # Pure in-memory stdin/stdout pipe extraction so zero plaintext video bytes hit disk.
-            for fmt, ext in (("webp", ".webp"), ("mjpeg", ".jpg")):
-                cmd = [
-                    ffmpeg_bin,
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    "pipe:0",
-                    "-vf",
-                    "scale='min(384,iw)':'min(384,ih)':force_original_aspect_ratio=decrease",
-                    "-frames:v",
-                    "1",
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    fmt,
-                    "pipe:1",
-                ]
-                try:
-                    proc = subprocess.run(cmd, input=data, capture_output=True, timeout=15, check=False)  # noqa: S603
-                    if proc.returncode == 0 and proc.stdout:
-                        return proc.stdout, ext
-                except Exception as e:  # noqa: BLE001
-                    log.debug("ffmpeg piped video thumbnail skipped: %s", e)
-            return b"", ""
-
-        in_ext = _MIME_TO_EXT.get(base_mime, ".mp4")
-        tmp_in_path: Path | None = None
-        tmp_out_path: Path | None = None
+    if is_video(base_mime):
         try:
-            fd_in, tmp_in_name = tempfile.mkstemp(prefix=".vid-", suffix=in_ext)
-            tmp_in_path = Path(tmp_in_name)
-            with os.fdopen(fd_in, "wb") as f:
-                f.write(data)
-            for ext in (".webp", ".jpg"):
-                fd_out, tmp_out_name = tempfile.mkstemp(prefix=".thumb-", suffix=ext)
-                os.close(fd_out)
-                tmp_out_path = Path(tmp_out_name)
-                cmd = [
-                    ffmpeg_bin,
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    str(tmp_in_path),
-                    "-vf",
-                    "scale='min(384,iw)':'min(384,ih)':force_original_aspect_ratio=decrease",
-                    "-frames:v",
-                    "1",
-                    str(tmp_out_path),
-                ]
-                proc = subprocess.run(cmd, capture_output=True, timeout=15, check=False)  # noqa: S603
-                if proc.returncode == 0 and tmp_out_path.is_file() and tmp_out_path.stat().st_size > 0:
-                    raw_out = tmp_out_path.read_bytes()
-                    tmp_out_path.unlink(missing_ok=True)
-                    tmp_out_path = None
-                    return raw_out, ext
-                tmp_out_path.unlink(missing_ok=True)
-                tmp_out_path = None
-        except Exception as e:  # noqa: BLE001
-            log.debug("ffmpeg video thumbnail failed: %s", e)
-        finally:
-            if tmp_in_path is not None:
-                tmp_in_path.unlink(missing_ok=True)
-            if tmp_out_path is not None:
-                tmp_out_path.unlink(missing_ok=True)
-        return b"", ""
+            raw = video_thumbnail(BytesIO(data))
+            return (raw, ".webp") if raw else (b"", "")
+        except Exception as exc:
+            # A corrupt video should not prevent archiving the original.
+            log.debug("Video has no decodable preview: %s", exc)
 
     return b"", ""
 
@@ -592,6 +563,13 @@ def save_thumbnail(
 ) -> str:
     """Create a <=384px thumbnail on disk (optionally encrypted in memory) and return its relative path."""
     raw_thumb, ext = make_thumbnail_bytes(data, mime, allow_temp_file=(encrypt_fn is None))
+    return write_thumbnail(thumbs_dir, profile_id, job_id, idx, raw_thumb, ext, encrypt_fn=encrypt_fn)
+
+
+def write_thumbnail(
+    thumbs_dir: Path, profile_id: str, job_id: str, idx: int,
+    raw_thumb: bytes, ext: str, *, encrypt_fn: Any = None,
+) -> str:
     if not raw_thumb or not ext:
         return ""
     safe_profile = _safe_segment(profile_id, "default")

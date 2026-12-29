@@ -202,31 +202,25 @@ async def test_video_job_details_and_manifest_keep_both_prompts(jobs, encrypted)
         assert manifest["encrypted"] and "prompt_text" not in manifest and "enhanced_prompt" not in manifest
         manifest = json.loads(decrypt_text_field(dek, manifest["ciphertext"], aad=job["client_prompt_id"]))
         stored = jobs.decrypt_job_for_view(stored, dek)
-        retry, err = await jobs.retry_job(job["id"])
-        assert not err and retry["extra_data"] == extra
-        clone = jobs.db.get_job(retry["id"])
-        assert is_encrypted_text(clone["_raw_extra_data_json"]) and not clone["extra_data"]
-        assert jobs.decrypt_job_for_view(clone, dek)["extra_data"] == extra
+        assert stored["extra_data"] == extra
+        with pytest.raises(RuntimeError, match="只有生成失败"):
+            await jobs.retry_job(job["id"])
     assert stored["prompt_text"] == manifest["prompt_text"] == ORIGINAL
     assert stored["enhanced_prompt"] == manifest["enhanced_prompt"] == POLISHED
     assert [o["filename"] for o in manifest["outputs"]] == ["clip.mp4"]
 
 
-async def test_empty_answer_and_disabled_retry_preserve_original_video_job(jobs):
+async def test_completed_video_with_warning_cannot_clone_job(jobs):
     jobs.proxy.caption = ""
     job = await jobs.enqueue_prompt(_prompt(), VIDEO.id)
     await jobs._execute_job(job)
     done = jobs.db.get_job(job["id"])
     assert done["status"] == "completed" and done["enhanced_prompt"] == ""
     assert "原文" in done["warning_message"] and "视频" in done["warning_message"]
-    retry, error = await jobs.retry_job(job["id"], disable_enhancer=True)
-    assert not error and retry["id"] != job["id"]
-    assert retry["prompt"]["9101"]["inputs"]["enhance"] is False
-    assert retry["prompt_text"] == ORIGINAL and retry["seed"] == 52
+    with pytest.raises(RuntimeError, match="只有生成失败"):
+        await jobs.retry_job(job["id"], disable_enhancer=True)
     assert jobs.db.get_job(job["id"])["prompt"]["9101"]["inputs"]["enhance"] is True
-    await jobs._execute_job(retry)
-    rerun = jobs.db.get_job(retry["id"])
-    assert rerun["status"] == "completed" and rerun["warning_message"] == rerun["enhanced_prompt"] == ""
+    assert jobs.db.count_jobs() == 1
 
 
 @pytest.mark.parametrize("disable", [False, True])
@@ -378,11 +372,17 @@ async def test_direct_upload_rename_and_older_job_cannot_rebind_each_other(jobs,
     assert jobs.proxy.files[sent["27"]["inputs"]["file"]] == original
     assert jobs.proxy.files["raw.mp4"] == b"replacement"
     assert jobs.db.get_job(old_job["id"])["prompt"]["27"]["inputs"]["file"] == "raw.mp4"
+    # Retry a failed attempt with the original link, even after a name collision.
+    jobs.db.update_job_status(old_job["id"], "failed")
     retry, error = await jobs.retry_job(old_job["id"])
     assert not error
     assert [a["id"] for a in retry["inputs"]] == [old_job["inputs"][0]["id"]]
-    assert jobs.proxy.files[retry["prompt"]["27"]["inputs"]["file"]] == original
-    for prompt in (sent, retry["prompt"]):
+    await jobs._execute_job(retry)
+    dispatch_id = jobs.db.get_job(old_job["id"])["comfy_prompt_id"]
+    assert dispatch_id != old_job["client_prompt_id"]
+    resent = jobs.proxy.history[dispatch_id]["prompt"][2]
+    assert jobs.proxy.files[resent["27"]["inputs"]["file"]] == original
+    for prompt in (sent, resent):
         staged = prompt["27"]["inputs"]["file"]
         assert staged != "raw.mp4"
         assert prompt["29"]["inputs"]["reference_video"] == prompt["32"]["inputs"]["file"] == staged

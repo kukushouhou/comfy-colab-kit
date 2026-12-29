@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections import Counter
+from contextlib import asynccontextmanager
 import hashlib
 import json
 import logging
@@ -20,11 +22,14 @@ import aiohttp
 from aiohttp import web
 
 from .config import Settings
-from .db import GateDB
+from .db import GateDB, is_upload_image
 from .proxy import Proxy, service_headers
 from .session import Session
 from .state import Event, State
-from .storage import ArchiveStore, LocalArchiveStore, _safe_segment, atomic_write_bytes, save_thumbnail
+from .storage import (
+    ArchiveStore, LocalArchiveStore, _safe_segment, atomic_write_bytes, is_video, save_thumbnail, valid_video_cover, write_thumbnail,
+)
+from .video import archived_video_thumbnail
 from .vault import (
     DEFAULT_PROJECT_ID,
     ProjectVaultManager,
@@ -702,19 +707,19 @@ def _media_slots(prompt_dict: dict[str, Any]) -> Iterator[tuple[str, str, Any, A
     def walk(nid: str, field: str, obj: Any) -> Iterator[tuple[str, str, Any, Any]]:
         for key, value in (obj.items() if isinstance(obj, dict) else enumerate(obj)):
             name = str(key) if isinstance(obj, dict) else field
-            if h3_video and name.lower().rsplit("_", 1)[-1] in ("text", "prompt", "caption"):
-                continue  # H3 dialogue may literally name one of the uploaded files.
+            if name.lower() == "filename_prefix" or name.lower().rsplit("_", 1)[-1] in ("text", "prompt", "caption"):
+                continue  # A literal filename in a prompt is not an uploaded image reference.
             if isinstance(value, str) and value.strip():
                 yield nid, name, obj, key
             elif isinstance(value, (list, dict)):
-                if h3_video and isinstance(value, list) and len(value) == 2 and isinstance(value[1], int):
+                if isinstance(value, list) and len(value) == 2 and isinstance(value[1], int):
                     continue  # A ComfyUI [node_id, output_index] link isn't a file.
                 yield from walk(nid, name, value)
 
     for nid, node in prompt_dict.items():
         if isinstance(node, dict) and isinstance(node.get("inputs"), dict):
-            if h3_video and (str(nid) == text_source or node.get("class_type") == "KitH3Prompt"
-                             or str(node.get("class_type")).lower() in _PROMPT_TEXT_NODES):
+            if (str(nid) == text_source or node.get("class_type") == "KitH3Prompt"
+                    or str(node.get("class_type")).lower() in _PROMPT_TEXT_NODES):
                 continue
             yield from walk(str(nid), "", node["inputs"])
 
@@ -784,6 +789,13 @@ class JobManager:
 
         self._vm_uploaded_files = _UploadedInputs()
         self._filename_aliases: dict[str, str] = {}
+        self._poster_slots = asyncio.Semaphore(2)
+        self._uploading: Counter[str] = Counter()
+        self._deferred_cleanup = False
+        self._deleting: dict[str, asyncio.Event] = {}
+        self._cleanup_again = False
+        self._cleanup_task: asyncio.Task | None = None
+        self._thumbnail_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self._staging_tasks: dict[str, asyncio.Task] = {}
         self._vm_epoch: int = 0
         self._active_job_id: str | None = None
@@ -848,6 +860,7 @@ class JobManager:
             if cnt > 0:
                 self.mark_db_dirty()
                 self.session.bus.publish("job", {"event": "interrupted", "count": cnt})
+                self._schedule_cleanup()
             if ev.state == State.READY:
                 self._wake_event.set()
         elif ev.state == State.READY:
@@ -964,6 +977,8 @@ class JobManager:
             self.vault.release_inflight_job(pid, job["id"])
             if job["status"] in ("completed", "failed", "canceled"):
                 self._notify_terminal(job["id"])
+            elif job["status"] == "interrupted" and any(a["kind"] == "job_input" for a in job.get("inputs", [])):
+                self._schedule_cleanup()
         gate_cb = getattr(self, "on_private_gate_change", None)
         if callable(gate_cb) and pid != DEFAULT_PROJECT_ID:
             try:
@@ -1125,12 +1140,35 @@ class JobManager:
         dek: bytes | None = None,
     ) -> dict[str, Any]:
         """Offline uploads have no VM receipt, so their requested name is final."""
-        pending = await self._prepare_input(filename, data, mime, project_id, dek)
-        name = f"{subfolder}/{pending['filename']}" if subfolder else pending["filename"]
-        return self._register_input(pending, name)
+        async with self._pending_input(filename, data, mime, project_id, dek) as pending:
+            name = f"{subfolder}/{pending['filename']}" if subfolder else pending["filename"]
+            return self._register_input(pending, name)
+
+    @asynccontextmanager
+    async def _pending_input(self, filename, data, mime, project_id, dek):
+        # The VM may rename a file. Protect shared bytes between put_input and the actual receipt.
+        digest = hashlib.sha256(data).hexdigest()
+        await self._reserve_input(digest)
+        try:
+            yield await self._prepare_input(filename, data, mime, project_id, dek, digest)
+        finally:
+            self._release_input(digest)
+
+    async def _reserve_input(self, digest: str) -> None:
+        # A Drive deletion already in flight must finish before dedup can reuse its remote ID.
+        while digest in self._deleting:
+            await self._deleting[digest].wait()
+        self._uploading[digest] += 1
+
+    def _release_input(self, digest: str) -> None:
+        self._uploading[digest] -= 1
+        if not self._uploading[digest]:
+            del self._uploading[digest]
+        if self._deferred_cleanup:
+            self._schedule_cleanup()
 
     async def _prepare_input(
-        self, filename: str, data: bytes, mime: str, project_id: str, dek: bytes | None
+        self, filename: str, data: bytes, mime: str, project_id: str, dek: bytes | None, sha256: str
     ) -> dict[str, Any]:
         """Archive the bytes first, without assigning an unconfirmed VM name."""
         pid = (project_id or "").strip() or DEFAULT_PROJECT_ID
@@ -1138,8 +1176,8 @@ class JobManager:
         is_vault = bool(proj and proj.get("mode") == "vault")
         clean_name = Path(filename or "upload.bin").name or "upload.bin"
         resolved_mime = mime or _guess_mime(clean_name)
-        sha256 = hashlib.sha256(data).hexdigest()
-
+        if is_video(resolved_mime, clean_name) and not resolved_mime.startswith("video/"):
+            resolved_mime = _guess_mime(clean_name, "video/mp4")
         if is_vault:
             eff_dek = dek or self.vault.get_archive_write_dek(pid)
             if not eff_dek:
@@ -1257,45 +1295,45 @@ class JobManager:
         self.session.touch()
         pid = (project_id or "").strip() or DEFAULT_PROJECT_ID
         parsed = await self._parse_upload_multipart(request)
-        pending = await self._prepare_input(parsed["filename"], parsed["data"], parsed["mime"], pid, dek)
-        form = aiohttp.FormData(quote_fields=False)
-        form.add_field(
-            parsed["field_name"] if parsed["field_name"] in ("image", "file") else "image",
-            parsed["data"],
-            filename=parsed["filename"],
-            content_type=parsed["mime"],
-        )
-        if parsed["subfolder"]:
-            form.add_field("subfolder", parsed["subfolder"])
-        if parsed["type"]:
-            form.add_field("type", parsed["type"])
-        if parsed["overwrite"]:
-            form.add_field("overwrite", parsed["overwrite"])
+        async with self._pending_input(parsed["filename"], parsed["data"], parsed["mime"], pid, dek) as pending:
+            form = aiohttp.FormData(quote_fields=False)
+            form.add_field(
+                parsed["field_name"] if parsed["field_name"] in ("image", "file") else "image",
+                parsed["data"],
+                filename=parsed["filename"],
+                content_type=parsed["mime"],
+            )
+            if parsed["subfolder"]:
+                form.add_field("subfolder", parsed["subfolder"])
+            if parsed["type"]:
+                form.add_field("type", parsed["type"])
+            if parsed["overwrite"]:
+                form.add_field("overwrite", parsed["overwrite"])
 
-        vm_key = ""
-        try:
-            client = await self.proxy.client()
-            async with client.post(
-                f"{self.proxy.backend}{request.path}", data=form, headers=self._backend_headers(),
-                timeout=aiohttp.ClientTimeout(total=180),
-            ) as resp:
-                raw = await resp.read()
-                if resp.status >= 400:
-                    return web.Response(status=resp.status, body=raw,
-                                        content_type=resp.headers.get("Content-Type", "application/json"))
-                try:
-                    out = json.loads(raw)
-                except ValueError:
-                    out = None
-                if isinstance(out, dict) and out.get("name"):
-                    vm_key = self._upload_name(out, parsed["filename"], parsed["subfolder"])
-                return web.Response(status=resp.status, body=raw, content_type="application/json")
-        finally:
-            # Preserve a failed upload for reselection without displacing the
-            # successful file under its original name, including after restart.
-            self._register_input(pending, vm_key or self.staged_input_name_for_asset(pending))
-            if vm_key:
-                self._vm_uploaded_files.add(vm_key, pending["sha256"])
+            vm_key = ""
+            try:
+                client = await self.proxy.client()
+                async with client.post(
+                    f"{self.proxy.backend}{request.path}", data=form, headers=self._backend_headers(),
+                    timeout=aiohttp.ClientTimeout(total=180),
+                ) as resp:
+                    raw = await resp.read()
+                    if resp.status >= 400:
+                        return web.Response(status=resp.status, body=raw,
+                                            content_type=resp.headers.get("Content-Type", "application/json"))
+                    try:
+                        out = json.loads(raw)
+                    except ValueError:
+                        out = None
+                    if isinstance(out, dict) and out.get("name"):
+                        vm_key = self._upload_name(out, parsed["filename"], parsed["subfolder"])
+                    return web.Response(status=resp.status, body=raw, content_type="application/json")
+            finally:
+                # Preserve a failed upload for reselection without displacing the
+                # successful file under its original name, including after restart.
+                self._register_input(pending, vm_key or self.staged_input_name_for_asset(pending))
+                if vm_key:
+                    self._vm_uploaded_files.add(vm_key, pending["sha256"])
 
     @staticmethod
     def _upload_name(receipt: dict[str, Any], filename: str, subfolder: str = "") -> str:
@@ -1304,38 +1342,70 @@ class JobManager:
         return f"{folder}/{name}" if folder else name
 
     # ── Enqueue & Proxy Interception ──────────────────────────────────────────
+    async def _video_poster(self, asset, dek, bucket: str, stem: str, idx: int, encrypt_fn, *, repair=False) -> str:
+        # Even a damaged or unsupported video must remain available for download.
+        try:
+            async with self._poster_slots:
+                webp = await archived_video_thumbnail(self.store, asset, dek)
+                if webp:
+                    return await asyncio.to_thread(
+                        write_thumbnail, self.thumbs_dir, bucket, stem, idx, webp, ".webp", encrypt_fn=encrypt_fn,
+                    )
+        except Exception as exc:
+            if repair and isinstance(exc, VaultCorruptError):
+                raise
+            log.warning("Cannot create video cover for %s: %s", asset.get("id", stem), exc)
+        return ""
+
     async def ensure_asset_thumbnail(
         self, asset: dict[str, Any], *, dek: bytes | None = None
     ) -> Path | None:
-        """Lazily generate and persist a <=384px WebP thumbnail for historical image assets lacking one."""
-        if not asset or not asset.get("id"):
+        """Coalesce gallery, picker and filmstrip requests for the same copy of an asset."""
+        key = (asset["id"], asset["storage_key"])
+        task = self._thumbnail_tasks.get(key)
+        if task is None:
+            task = asyncio.create_task(self._build_missing_thumbnail(asset, dek))
+            self._thumbnail_tasks[key] = task
+            # A browser closing its tab must not cancel another viewer's cover generation.
+            task.add_done_callback(lambda _: self._thumbnail_tasks.pop(key, None))
+        return await asyncio.shield(task)
+
+    async def _build_missing_thumbnail(self, asset, dek) -> Path | None:
+        aid, mime = asset["id"], asset["mime"]
+        if asset["encrypted"] and not dek:
             return None
-        mime = str(asset.get("mime") or "")
-        if not mime.lower().startswith("image/"):
+        enc = (lambda b: encrypt_bytes(dek, b)) if asset["encrypted"] else None
+        if is_video(mime, asset["filename"]):
+            rel = await self._video_poster(asset, dek, "_backfill", aid, 0, enc, repair=True)
+        elif mime.startswith("image/"):
+            raw = await self.read_asset_bytes(asset, dek=dek)
+            if not raw:
+                return None
+            rel = await asyncio.to_thread(
+                save_thumbnail, self.thumbs_dir, "_backfill", aid, 0, raw, mime, encrypt_fn=enc
+            )
+        else:
             return None
-        is_enc = bool(asset.get("encrypted"))
-        eff_dek = dek or (self.vault.get_archive_write_dek(str(asset.get("project_id") or "")) if is_enc else None)
-        if is_enc and not eff_dek:
-            return None
-        data = await self.read_asset_bytes(asset, dek=eff_dek)
-        if not data:
-            return None
-        enc_fn = (lambda b: encrypt_bytes(eff_dek, b)) if (is_enc and eff_dek) else None
-        rel = await asyncio.to_thread(
-            save_thumbnail,
-            self.thumbs_dir,
-            "_backfill",
-            asset["id"],
-            0,
-            data,
-            mime,
-            encrypt_fn=enc_fn,
-        )
         if not rel:
             return None
-        self.db.update_asset_thumb(asset["id"], rel)
+        path = (self.thumbs_dir / rel).resolve()
+        # A move or deletion during decoding must not reattach the source project's cover.
+        fresh = self.db.get_asset(aid)
+        if not fresh or any(fresh[k] != asset[k] for k in ("project_id", "storage_key", "encrypted")):
+            if not self.db.has_asset_thumb_relpath(rel):
+                path.unlink(missing_ok=True)
+            return None
+        self.db.update_asset_thumb(aid, rel)
+        old_rel = fresh.get("thumb_relpath")
+        if old_rel and old_rel != rel and not self.db.has_asset_thumb_relpath(old_rel):
+            obsolete = (self.thumbs_dir / old_rel).resolve()
+            if obsolete.is_relative_to(self.thumbs_dir.resolve()):
+                try:
+                    obsolete.unlink(missing_ok=True)
+                except OSError:
+                    log.warning("Could not remove an obsolete thumbnail for %s", aid)
         self.mark_db_dirty()
-        return (self.thumbs_dir / rel).resolve()
+        return path
 
     async def read_asset_bytes(
         self, asset: dict[str, Any], *, dek: bytes | None = None
@@ -1346,7 +1416,8 @@ class JobManager:
         if is_enc and not eff_dek:
             return None
 
-        if asset.get("kind") == "input":
+        # A retained generated image lives under archive/, not in the upload dedup store.
+        if asset.get("kind") == "input" or (asset.get("kind") == "job_input" and asset["storage_key"].startswith("inputs/")):
             if is_enc:
                 skey_path = Path(str(asset.get("storage_key") or ""))
                 cipher_sha = skey_path.stem
@@ -1728,17 +1799,21 @@ class JobManager:
             if job_proj_id not in allowed_project_ids:
                 return web.json_response({})
 
+        # Keep the original client handle while polling the latest actual dispatch.
+        attempt = job.get("comfy_prompt_id") if job and pid == job["client_prompt_id"] else None
+        lookup = attempt or pid
+        raw_path = request.raw_path if lookup == pid else request.path.rsplit("/", 1)[0] + "/" + quote(lookup, safe="")
         try:
             client = await self.proxy.client()
             async with client.get(
-                f"{self.proxy.backend}{request.raw_path}",
+                f"{self.proxy.backend}{raw_path}",
                 headers=self._backend_headers(),
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as r:
                 if r.status == 200:
                     data = await r.json()
-                    if isinstance(data, dict) and data:
-                        return web.json_response(data)
+                    if isinstance(data, dict) and lookup in data:
+                        return web.json_response({pid: data[lookup]})
         except Exception:  # noqa: BLE001
             pass
 
@@ -1854,7 +1929,7 @@ class JobManager:
             error_message="canceled by user",
         )
         self.mark_db_dirty()
-        self._publish_job_event(updated, "canceled")
+        await self._finish_job(updated, "canceled")
         return updated, ""
 
     @staticmethod
@@ -1929,6 +2004,10 @@ class JobManager:
                     _auto_bind_raw_branch(inps["on_false"])
         return patched
 
+    def retry_available(self, job: dict[str, Any]) -> bool:
+        # Saving an already rendered result is independent of rerunning a generation.
+        return job["status"] == "failed" or job["comfy_prompt_id"] in self._unsaved
+
     async def retry_job(
         self,
         job_id: str,
@@ -1957,6 +2036,8 @@ class JobManager:
             if not copied or copied["status"] != "completed":
                 raise RuntimeError("作品还没有保存完成，正在重试保存，未重新生成。")
             return (self.decrypt_job_for_view(copied, eff_dek) if is_vault else copied), ""
+        if job["status"] != "failed":
+            raise RuntimeError("只有生成失败的任务可以重试")
 
         dec_job = self.decrypt_job_for_view(job, eff_dek) if is_vault else job
         prompt_payload = copy.deepcopy(dec_job.get("prompt") or {})
@@ -1970,69 +2051,44 @@ class JobManager:
             )
         else:
             _randomize_zero_textgen_seeds(prompt_payload, force_new=True)
-        if job["status"] in ("failed", "interrupted", "canceled"):
-            cpid = str(job.get("client_prompt_id") or "")
-            stored_pjson: dict[str, Any] | str = (
-                encrypt_text_field(eff_dek, json.dumps(prompt_payload, ensure_ascii=False), aad=cpid)
-                if (is_vault and eff_dek)
-                else prompt_payload
-            )
-            extra_upd: dict[str, Any] = {
-                "enhanced_prompt": "",
-                "warning_message": "",
-                "prompt_json": stored_pjson,
-            }
-            if disable_enhancer and prompt_payload:
-                new_pt = extract_prompt_text(prompt_payload)
-                if new_pt:
-                    extra_upd["prompt_text"] = (
-                        encrypt_text_field(eff_dek, new_pt, aad=cpid) if (is_vault and eff_dek) else new_pt
-                    )
-            updated = self.db.update_job_status(
-                job_id,
-                "queued",
-                retries=0,
-                error_message="",
-                error_node="",
-                started_at=None,
-                finished_at=None,
-                elapsed_s=None,
-                est_cu=None,
-                **extra_upd,
-            )
-            if is_vault and self.session.machine.state not in (State.SLEEPING, State.STOPPING, State.FAILED):
-                self.vault.register_inflight_job(pid, job_id)
-            self._canceled_jobs.discard(job_id)
-            self._wake_event.set()
-            self.mark_db_dirty()
-            if updated and is_vault and eff_dek:
-                updated = self.decrypt_job_for_view(updated, eff_dek)
-            self._publish_job_event(updated, "queued")
-            return updated, ""
-        # A completed job may have used a bare name that now belongs to a
-        # different upload. Clone its original asset link, not the new alias.
-        for inp in job.get("inputs") or []:
-            old_name = self._linked_input_name(prompt_payload, inp)
-            if not old_name:
-                continue
-            current = self._match_input_asset(old_name, project_id=pid)
-            if current and current["sha256"] != inp["sha256"]:
-                name = self.staged_input_name_for_asset(inp)
-                self._filename_aliases[f"{pid}:{name}"] = inp["id"]
-                _replace_filename_in_prompt(prompt_payload, old_name, name)
-        new_job = await self.enqueue_prompt(
-            prompt_payload,
-            profile_id=job["profile_id"],
-            project_id=pid,
-            submitted_by=job.get("submitted_by", ""),
-            workflow_id=job.get("workflow_id", ""),
-            extra_data=dec_job.get("extra_data") or {},
-            input_asset_ids=[inp["id"] for inp in job.get("inputs") or []],
-            disable_enhancer=disable_enhancer,
-            allowed_project_ids={pid, *(str(inp.get("project_id") or DEFAULT_PROJECT_ID) for inp in job.get("inputs") or [])},
-            dek=eff_dek,
+        cpid = str(job.get("client_prompt_id") or "")
+        stored_pjson: dict[str, Any] | str = (
+            encrypt_text_field(eff_dek, json.dumps(prompt_payload, ensure_ascii=False), aad=cpid)
+            if (is_vault and eff_dek)
+            else prompt_payload
         )
-        return new_job, ""
+        extra_upd: dict[str, Any] = {
+            "enhanced_prompt": "",
+            "warning_message": "",
+            "prompt_json": stored_pjson,
+        }
+        if disable_enhancer and prompt_payload:
+            new_pt = extract_prompt_text(prompt_payload)
+            if new_pt:
+                extra_upd["prompt_text"] = (
+                    encrypt_text_field(eff_dek, new_pt, aad=cpid) if (is_vault and eff_dek) else new_pt
+                )
+        updated = self.db.update_job_status(
+            job_id,
+            "queued",
+            retries=0,
+            error_message="",
+            error_node="",
+            started_at=None,
+            finished_at=None,
+            elapsed_s=None,
+            est_cu=None,
+            **extra_upd,
+        )
+        if is_vault and self.session.machine.state not in (State.SLEEPING, State.STOPPING, State.FAILED):
+            self.vault.register_inflight_job(pid, job_id)
+        self._canceled_jobs.discard(job_id)
+        self._wake_event.set()
+        self.mark_db_dirty()
+        if updated and is_vault and eff_dek:
+            updated = self.decrypt_job_for_view(updated, eff_dek)
+        self._publish_job_event(updated, "queued")
+        return updated, ""
 
     def _job_manifest_key(self, project_id: str, profile_id: str, ts: float, job_id: str) -> str:
         ym = datetime.fromtimestamp(float(ts or self.session.clock()), tz=timezone.utc).strftime("%Y-%m")
@@ -2075,6 +2131,75 @@ class JobManager:
             }
         return base_info
 
+    def _schedule_cleanup(self) -> None:
+        if self._cleanup_task and not self._cleanup_task.done():
+            self._cleanup_again = True
+            return
+
+        async def sweep() -> None:
+            self._cleanup_again = True
+            while self._cleanup_again:
+                self._cleanup_again = False
+                await self.collect_retired_inputs()
+
+        self._cleanup_task = asyncio.create_task(sweep())
+
+    async def collect_retired_inputs(self, only: set[str] | None = None) -> None:
+        # File deletion is idempotent. Failing storage must not terminate dispatch, suppress
+        # completion notifications or undo a committed move. Retry with the next sweep/start.
+        try:
+            pending = self.db.disposable_inputs(self.settings.queue_auto_retry)
+        except Exception:
+            log.exception("Unable to list retired media")
+            return
+        if only is None:
+            self._deferred_cleanup = False
+        for asset in pending:
+            if only is not None and asset["id"] not in only:
+                continue
+            key, remote = asset["storage_key"], asset["remote_id"]
+            digest = asset["sha256"] or key or asset["id"]
+            if self._uploading[digest]:
+                self._deferred_cleanup = True
+                continue
+            if digest in self._deleting:
+                await self._deleting[digest].wait()
+                self._schedule_cleanup()
+                continue
+            self._deleting[digest] = asyncio.Event()
+            try:
+                if key and not self.db.has_asset_storage_key(key, exclude=asset["id"]):
+                    await self.store.delete_blob(key, remote)
+                elif remote and not self.db.has_remote_object(remote, asset["id"]):
+                    # A later Drive upload may own the same path but a different object and cache.
+                    await self.store.delete_blob("", remote)
+                thumb = asset["thumb_relpath"]
+                if thumb and not self.db.has_asset_thumb_relpath(thumb, exclude=asset["id"]):
+                    (self.thumbs_dir / thumb).unlink(missing_ok=True)
+                self.db.forget_job_input(asset["id"])
+                self.mark_db_dirty()
+            except Exception as exc:
+                log.warning("Cleanup pending for %s: %s", asset["id"], exc)
+            finally:
+                self._deleting.pop(digest).set()
+
+    async def delete_upload(self, asset: dict[str, Any]) -> bool:
+        aid = asset["id"]
+        if "upload:" + aid in self._move_active_job_ids:
+            raise RuntimeError("图片正在移动，请稍后再试")
+        if not is_upload_image(asset) or not self.db.retire_upload(aid, asset["project_id"]):
+            return False
+        self.mark_db_dirty()
+        self.session.bus.publish("job", {"event": "deleted", "id": aid, "project_id": asset["project_id"], "upload": True})
+        await self.collect_retired_inputs({aid})
+        return True
+
+    async def _finish_job(self, updated: dict[str, Any] | None, status: str) -> None:
+        self._publish_job_event(updated, status)
+        retired = {a["id"] for a in (updated or {}).get("inputs", []) if a["kind"] == "job_input"}
+        if retired:
+            await self.collect_retired_inputs(retired)
+
     async def delete_job(self, job_id: str, delete_files: bool = False) -> bool:
         if job_id in self._move_active_job_ids:
             raise RuntimeError("该作品正在执行批量移动，请等待完成或停止后再删除")
@@ -2083,6 +2208,8 @@ class JobManager:
         if not res:
             return False
         if existing:
+            if any(a["kind"] == "job_input" for a in existing.get("inputs", [])):
+                await self.collect_retired_inputs()
             self.vault.release_inflight_job(str(existing.get("project_id") or DEFAULT_PROJECT_ID), job_id)
         if delete_files:
             for asset in res.get("unshared_assets") or []:
@@ -2097,7 +2224,8 @@ class JobManager:
                 except Exception:
                     pass
         self.mark_db_dirty()
-        self.session.bus.publish("job", {"event": "deleted", "id": job_id, "queue": self.active_queue_summary()})
+        self.session.bus.publish("job", {"event": "deleted", "id": job_id,
+                                         "project_id": res["job_meta"]["project_id"], "queue": self.active_queue_summary()})
         return True
 
     async def _purge_asset_files(self, asset: dict[str, Any]) -> None:
@@ -2117,12 +2245,10 @@ class JobManager:
     async def purge_deleted_project_assets(
         self,
         project_id: str,
-        unshared_assets: list[dict[str, Any]],
         deleted_manifests: list[dict[str, Any]] | None = None,
     ) -> None:
         self.vault.force_purge_project(project_id)
-        for asset in unshared_assets or []:
-            await self._purge_asset_files(asset)
+        await self.collect_retired_inputs()
         for m in deleted_manifests or []:
             mkey = self._job_manifest_key(project_id, m["profile_id"], m["ts"], m["job_id"])
             try:
@@ -2199,26 +2325,35 @@ class JobManager:
                 if old_trel.endswith(".enc"):
                     if not src_dek:
                         raise VaultLockedError("源项目已锁定")
-                    plain_t = await asyncio.to_thread(decrypt_bytes, src_dek, raw_t)
+                    try:
+                        plain_t = await asyncio.to_thread(decrypt_bytes, src_dek, raw_t)
+                    except VaultCorruptError:
+                        if not is_video(orig_mime, old_asset.get("filename", "")):
+                            raise
+                        plain_t = b""
                     orig_ext = Path(old_trel[:-4]).suffix.lower() or ".webp"
                 else:
                     plain_t = raw_t
                     orig_ext = Path(old_trel).suffix.lower() or ".webp"
 
-                safe_bucket = _safe_segment(dest_bucket, "default")
-                safe_stem = _safe_segment(dest_stem, "item")
-                out_ext = f"{orig_ext}.enc" if dest_is_vault else orig_ext
-                rel = f"{safe_bucket}/{safe_stem}_{out_idx}{out_ext}"
-                dest_tp = self.thumbs_dir / rel
-                if dest_is_vault:
-                    assert dest_dek is not None
-                    out_t = await asyncio.to_thread(encrypt_bytes, dest_dek, plain_t)
-                else:
-                    out_t = plain_t
-                await asyncio.to_thread(atomic_write_bytes, dest_tp, out_t)
-                return rel
+                if not is_video(orig_mime, old_asset.get("filename", "")) or await asyncio.to_thread(valid_video_cover, plain_t):
+                    safe_bucket = _safe_segment(dest_bucket, "default")
+                    safe_stem = _safe_segment(dest_stem, "item")
+                    out_ext = f"{orig_ext}.enc" if dest_is_vault else orig_ext
+                    rel = f"{safe_bucket}/{safe_stem}_{out_idx}{out_ext}"
+                    dest_tp = self.thumbs_dir / rel
+                    if dest_is_vault:
+                        assert dest_dek is not None
+                        out_t = await asyncio.to_thread(encrypt_bytes, dest_dek, plain_t)
+                    else:
+                        out_t = plain_t
+                    await asyncio.to_thread(atomic_write_bytes, dest_tp, out_t)
+                    return rel
 
         # Fallback only if historical record genuinely lacks a thumbnail file on disk
+        if fallback_plain_bytes is None and is_video(orig_mime, old_asset.get("filename", "")):
+            enc = (lambda b: encrypt_bytes(dest_dek, b)) if dest_is_vault else None
+            return await self._video_poster(old_asset, src_dek, dest_bucket, dest_stem, out_idx, enc)
         raw_for_thumb = fallback_plain_bytes
         if raw_for_thumb is None and orig_mime.lower().startswith("image/"):
             if int(old_asset.get("size_bytes") or 0) <= 32 * 1024 * 1024:
@@ -2326,6 +2461,26 @@ class JobManager:
             await _safe_close(plain_stream)
         return new_blob, int(stream_stats["size"]), str(stream_stats["sha256"])
 
+    @staticmethod
+    def _move_inputs(item: dict[str, Any], dest_is_vault: bool) -> list[dict[str, Any]]:
+        inputs = item.get("inputs") or []
+        if item.get("media_kind") == "reference" or item.get("status") in ("failed", "interrupted"):
+            return inputs
+        # Only the owning project can move a saved upload with a completed work.
+        # In particular, never publish a generated reference or a private original when moving out.
+        if item.get("status") != "completed":
+            return []
+        return [a for a in inputs if dest_is_vault and is_upload_image(a) and a["project_id"] == item["project_id"]]
+
+    def _move_item(self, item_id: str) -> dict[str, Any] | None:
+        if not item_id.startswith("upload:"):
+            return self.db.get_job(item_id, include_prompt=True)
+        asset = self.db.get_asset(item_id.removeprefix("upload:"))
+        if not asset or not is_upload_image(asset):
+            return None
+        # A standalone upload needs only the input transfer, never a job or manifest.
+        return dict(id=item_id, project_id=asset["project_id"], media_kind="reference", inputs=[asset])
+
     async def _move_single_job_atomic(
         self,
         job: dict[str, Any],
@@ -2341,47 +2496,58 @@ class JobManager:
         jid = job["id"]
         if src_pid == dest_pid:
             return False
-        if job["status"] in ("queued", "running", "archiving"):
+        if job.get("status") in ("queued", "running", "archiving"):
             raise RuntimeError("正在排队或生成的任务暂不可移动")
         if dest_is_vault and not dest_dek:
             raise VaultLockedError("目标项目已锁定")
 
-        cpid = str(job.get("client_prompt_id") or "")
-        dec_view = self.decrypt_job_for_view(job, src_dek)  # type: ignore[arg-type]
-        plain_prompt_dict = dec_view.get("prompt") or {}
-        plain_extra_dict = dec_view.get("extra_data") or {}
-        plain_pt = str(dec_view.get("prompt_text") or "")
-        plain_enh = str(dec_view.get("enhanced_prompt") or "")
+        single_mig = {"job": job}
+        if job.get("media_kind") != "reference":
+            cpid = str(job.get("client_prompt_id") or "")
+            dec_view = self.decrypt_job_for_view(job, src_dek)  # type: ignore[arg-type]
+            plain_prompt_dict = dec_view.get("prompt") or {}
+            plain_extra_dict = dec_view.get("extra_data") or {}
+            plain_pt = str(dec_view.get("prompt_text") or "")
+            plain_enh = str(dec_view.get("enhanced_prompt") or "")
 
-        if dest_is_vault:
-            assert dest_dek is not None
-            new_pjson: str | dict = encrypt_text_field(
-                dest_dek, json.dumps(plain_prompt_dict, ensure_ascii=False), aad=cpid  # type: ignore[arg-type]
-            )
-            new_extra: str | dict = encrypt_text_field(
-                dest_dek, json.dumps(plain_extra_dict, ensure_ascii=False), aad=cpid  # type: ignore[arg-type]
-            )
-            new_pt = encrypt_text_field(dest_dek, plain_pt, aad=cpid) if plain_pt else ""  # type: ignore[arg-type]
-            new_enh = encrypt_text_field(dest_dek, plain_enh, aad=cpid) if plain_enh else ""  # type: ignore[arg-type]
-        else:
-            new_pjson = plain_prompt_dict
-            new_extra = plain_extra_dict
-            new_pt = plain_pt
-            new_enh = plain_enh
+            if dest_is_vault:
+                assert dest_dek is not None
+                new_pjson: str | dict = encrypt_text_field(
+                    dest_dek, json.dumps(plain_prompt_dict, ensure_ascii=False), aad=cpid  # type: ignore[arg-type]
+                )
+                new_extra: str | dict = encrypt_text_field(
+                    dest_dek, json.dumps(plain_extra_dict, ensure_ascii=False), aad=cpid  # type: ignore[arg-type]
+                )
+                new_pt = encrypt_text_field(dest_dek, plain_pt, aad=cpid) if plain_pt else ""  # type: ignore[arg-type]
+                new_enh = encrypt_text_field(dest_dek, plain_enh, aad=cpid) if plain_enh else ""  # type: ignore[arg-type]
+            else:
+                new_pjson = plain_prompt_dict
+                new_extra = plain_extra_dict
+                new_pt = plain_pt
+                new_enh = plain_enh
 
-        job_ts = float(job.get("started_at") or job.get("created_at") or self.session.clock())
-        yyyy_mm = datetime.fromtimestamp(job_ts, tz=timezone.utc).strftime("%Y-%m")
-        bucket = self._storage_bucket(dest_pid, job["profile_id"])
+            job_ts = float(job.get("started_at") or job.get("created_at") or self.session.clock())
+            yyyy_mm = datetime.fromtimestamp(job_ts, tz=timezone.utc).strftime("%Y-%m")
+            bucket = self._storage_bucket(dest_pid, job["profile_id"])
+            single_mig.update(new_pjson=new_pjson, new_extra=new_extra, new_pt=new_pt, new_enh=new_enh)
 
         created_blobs: list[tuple[str, str, str]] = []
         old_manifests_to_delete: list[str] = []
         asset_updates: list[dict[str, Any]] = []
         new_manifest_outputs: list[dict[str, Any]] = []
+        reserved: set[str] = set()
 
         try:
             # 1. Migrate input assets symmetrically (deduplicating multi-slot references to the same asset_id)
             seen_input_ids: set[str] = set()
-            for inp_asset in job.get("inputs") or []:
+            for inp_asset in self._move_inputs(job, dest_is_vault):
+                if job.get("status") == "completed" and inp_asset.get("node_id") and plain_prompt_dict:
+                    # Older records can include a prompt that happened to equal an image name.
+                    if not self._linked_input_name(plain_prompt_dict, inp_asset):
+                        # A legacy link may point to an earlier text field of the same name.
+                        names = {inp_asset["filename"], self.staged_input_name_for_asset(inp_asset)}
+                        if not any(val in names for _, _, val in iter_input_string_values(plain_prompt_dict)):
+                            continue
                 inp_aid = str(inp_asset.get("id") or "")
                 if not inp_aid or inp_aid in seen_input_ids:
                     continue
@@ -2389,10 +2555,8 @@ class JobManager:
                 inp_pid = str(inp_asset.get("project_id") or DEFAULT_PROJECT_ID)
                 if inp_pid == dest_pid and bool(inp_asset.get("encrypted")) == dest_is_vault:
                     continue
-                outside_refs = self.db.count_asset_references(
-                    inp_aid, exclude_job_ids={jid}
-                )
-                shared_outside = outside_refs > 0 or inp_pid != src_pid
+                own_upload = (job.get("media_kind") == "reference" or
+                              (dest_is_vault and is_upload_image(inp_asset) and inp_pid == src_pid))
 
                 inp_dek: bytes | bytearray | None = None
                 if inp_asset.get("encrypted"):
@@ -2406,6 +2570,9 @@ class JobManager:
                 clean_inp_fn = Path(str(inp_asset.get("filename") or "input.png")).name or "input.png"
                 inp_mime = str(inp_asset.get("mime") or _guess_mime(clean_inp_fn))
                 inp_sha = hashlib.sha256(raw_inp).hexdigest()
+                if inp_sha not in reserved:
+                    await self._reserve_input(inp_sha)
+                    reserved.add(inp_sha)
 
                 if dest_is_vault:
                     assert dest_dek is not None
@@ -2420,6 +2587,9 @@ class JobManager:
                     new_inp_blob = await self.store.put_input(inp_sha, ext, raw_inp, inp_mime)
                     t_bucket = "_inputs" if dest_pid == DEFAULT_PROJECT_ID else f"_inputs_{dest_pid}"
 
+                rb_inp_skey = "" if self.db.has_asset_storage_key(new_inp_blob.storage_key) else new_inp_blob.storage_key
+                if rb_inp_skey:
+                    created_blobs.append((rb_inp_skey, new_inp_blob.remote_id, ""))
                 new_inp_thumb = await self._migrate_or_build_thumbnail(
                     old_asset=inp_asset,
                     src_dek=inp_dek,
@@ -2432,14 +2602,11 @@ class JobManager:
                     orig_mime=inp_mime,
                 )
 
-                rb_inp_skey = "" if self.db.has_asset_storage_key(new_inp_blob.storage_key) else new_inp_blob.storage_key
-                rb_inp_trel = "" if self.db.has_asset_thumb_relpath(new_inp_thumb) else new_inp_thumb
-                if rb_inp_skey or rb_inp_trel:
-                    created_blobs.append((rb_inp_skey, new_inp_blob.remote_id, rb_inp_trel))
+                if new_inp_thumb and not self.db.has_asset_thumb_relpath(new_inp_thumb):
+                    created_blobs.append(("", "", new_inp_thumb))
                 asset_updates.append({
-                    "kind": "input",
+                    "kind": "input" if own_upload else "job_input",
                     "old_asset": inp_asset,
-                    "shared_outside": shared_outside,
                     "new_blob": new_inp_blob,
                     "new_thumb": new_inp_thumb,
                     "orig_fn": clean_inp_fn,
@@ -2450,11 +2617,6 @@ class JobManager:
 
             # 2. Stream-migrate output assets + reuse existing thumbnails directly
             for out_idx, out_asset in enumerate(job.get("outputs") or []):
-                outside_refs = self.db.count_asset_references(
-                    out_asset["id"], exclude_job_ids={jid}
-                )
-                shared_outside = outside_refs > 0
-
                 orig_fn = str(out_asset.get("filename") or f"out_{out_idx}.bin")
                 clean_fn = orig_fn[:-8] if orig_fn.endswith(".ckitenc") else orig_fn
                 orig_mime = str(out_asset.get("mime") or _guess_mime(clean_fn))
@@ -2470,6 +2632,8 @@ class JobManager:
                     dest_is_vault=dest_is_vault,
                     dest_dek=dest_dek,
                 )
+                if not self.db.has_asset_storage_key(new_blob.storage_key):
+                    created_blobs.append((new_blob.storage_key, new_blob.remote_id, ""))
                 new_thumb = await self._migrate_or_build_thumbnail(
                     old_asset=out_asset,
                     src_dek=src_dek,
@@ -2482,14 +2646,11 @@ class JobManager:
                     orig_mime=orig_mime,
                 )
 
-                rb_out_skey = "" if self.db.has_asset_storage_key(new_blob.storage_key) else new_blob.storage_key
-                rb_out_trel = "" if self.db.has_asset_thumb_relpath(new_thumb) else new_thumb
-                if rb_out_skey or rb_out_trel:
-                    created_blobs.append((rb_out_skey, new_blob.remote_id, rb_out_trel))
+                if new_thumb and not self.db.has_asset_thumb_relpath(new_thumb):
+                    created_blobs.append(("", "", new_thumb))
                 asset_updates.append({
                     "kind": "output",
                     "old_asset": out_asset,
-                    "shared_outside": shared_outside,
                     "new_blob": new_blob,
                     "new_thumb": new_thumb,
                     "orig_fn": clean_fn,
@@ -2516,54 +2677,42 @@ class JobManager:
                     outputs_meta=new_manifest_outputs,
                 )
                 new_mkey = await self.store.put_job_manifest(bucket, yyyy_mm, jid, new_manifest)
+                single_mig["manifest"] = new_mkey
                 old_mkey = self._job_manifest_key(src_pid, job["profile_id"], job_ts, jid)
                 if new_mkey != old_mkey:
                     created_blobs.append((new_mkey, "", ""))
                     old_manifests_to_delete.append(old_mkey)
 
-            single_mig = {
-                "job": job,
-                "new_pjson": new_pjson,
-                "new_extra": new_extra,
-                "new_pt": new_pt,
-                "new_enh": new_enh,
-                "asset_updates": asset_updates,
-            }
-            old_files_to_delete = self.db.commit_jobs_move_transaction(
+            single_mig["asset_updates"] = asset_updates
+            single_mig["old_manifests"] = old_manifests_to_delete
+            self.db.commit_jobs_move_transaction(
                 dest_pid=dest_pid,
                 dest_is_vault=dest_is_vault,
                 job_migrations=[single_mig],
             )
         except Exception:
             for skey, rid, trel in created_blobs:
-                if skey:
+                # Another upload can have reused an input while the output was being copied.
+                sha = Path(skey).stem
+                if skey and not self.db.has_asset_storage_key(skey) and self._uploading[sha] <= int(sha in reserved):
                     try:
                         await self.store.delete_blob(skey, rid)
                     except Exception:
                         pass
-                if trel:
+                if trel and not self.db.has_asset_thumb_relpath(trel) and not any(
+                    Path(trel).name.startswith(sha[:16]) and count > int(sha in reserved)
+                    for sha, count in self._uploading.items()
+                ):
                     try:
                         (self.thumbs_dir / trel).unlink(missing_ok=True)
                     except Exception:
                         pass
             raise
+        finally:
+            for digest in reserved:
+                self._release_input(digest)
 
-        for old_f in old_files_to_delete:
-            if old_f.get("storage_key"):
-                try:
-                    await self.store.delete_blob(old_f["storage_key"], old_f.get("remote_id", ""))
-                except Exception as e:  # noqa: BLE001
-                    log.warning("cleanup old moved blob %s failed: %s", old_f["storage_key"], e)
-            if old_f.get("thumb_relpath"):
-                try:
-                    (self.thumbs_dir / old_f["thumb_relpath"]).unlink(missing_ok=True)
-                except Exception:
-                    pass
-        for old_mkey in old_manifests_to_delete:
-            try:
-                await self.store.delete_blob(old_mkey)
-            except Exception:
-                pass
+        await self.collect_retired_inputs()
         return True
 
     def _preflight_move_plan(
@@ -2612,17 +2761,19 @@ class JobManager:
                         raise VaultLockedError(err_msg)
                     custody_deks[pid_to_check] = bytearray(raw_k)
 
-            for jid in clean_ids:
-                job = self.db.get_job(jid, include_prompt=True)
+            # Handle explicit uploads first. They keep their own progress unit and, on
+            # success, no longer need a second copy through a selected job's input list.
+            for jid in sorted(clean_ids, key=lambda key: not key.startswith("upload:")):
+                job = self._move_item(jid)
                 if not job:
                     raise KeyError(jid)
                 src_pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
                 if src_pid == dest_pid:
                     continue
-                if job["status"] in ("queued", "running", "archiving"):
+                if job.get("status") in ("queued", "running", "archiving"):
                     raise RuntimeError("正在排队或生成的任务暂不可移动")
                 _ensure_proj_unlocked(src_pid, "源项目已锁定")
-                for inp_a in job.get("inputs") or []:
+                for inp_a in self._move_inputs(job, dest_is_vault):
                     inp_pid = str(inp_a.get("project_id") or DEFAULT_PROJECT_ID)
                     if inp_a.get("encrypted") or inp_pid != src_pid:
                         _ensure_proj_unlocked(inp_pid, "参考图所属加密项目已锁定")
@@ -2696,25 +2847,24 @@ class JobManager:
             self._active_move_inflight_tokens.add(inflight_token)
 
         moved_cnt = 0
+        failures = []
         try:
             for job, _src_pid in plan:
-                fresh = self.db.get_job(job["id"], include_prompt=True) or job
-                cur_src_pid = str(fresh.get("project_id") or DEFAULT_PROJECT_ID)
-                if cur_src_pid == dest_pid:
-                    self._move_active_job_ids.discard(job["id"])
-                    continue
-                ok = await self._move_single_job_atomic(
-                    fresh,
-                    src_pid=cur_src_pid,
-                    src_dek=custody_deks.get(cur_src_pid),
-                    dest_pid=dest_pid,
-                    dest_is_vault=dest_is_vault,
-                    dest_dek=dest_dek,
-                    dek_lookup=custody_deks,
-                )
+                try:
+                    fresh = self._move_item(job["id"])
+                    if not fresh:
+                        raise KeyError(job["id"])
+                    cur_src_pid = fresh["project_id"]
+                    if await self._move_single_job_atomic(
+                        fresh, src_pid=cur_src_pid, src_dek=custody_deks.get(cur_src_pid),
+                        dest_pid=dest_pid, dest_is_vault=dest_is_vault, dest_dek=dest_dek, dek_lookup=custody_deks,
+                    ):
+                        moved_cnt += 1
+                except Exception as exc:
+                    if len(plan) == 1:
+                        raise
+                    failures.append({"id": job["id"], "reason": self._friendly_move_error(exc)})
                 self._move_active_job_ids.discard(job["id"])
-                if ok:
-                    moved_cnt += 1
                 await asyncio.sleep(0)
         finally:
             self._sync_move_busy = False
@@ -2729,7 +2879,7 @@ class JobManager:
                 self.session.bus.publish(
                     "job", {"event": "moved", "project_id": dest_pid, "queue": self.active_queue_summary()}
                 )
-        return {"moved": moved_cnt, "target_project_id": dest_pid}
+        return {"moved": moved_cnt, "target_project_id": dest_pid, "failures": failures}
 
     async def start_batch_move(
         self,
@@ -2838,7 +2988,7 @@ class JobManager:
             for jid in plan:
                 if self._stopped or (st and st.get("cancel_requested")):
                     break
-                job = self.db.get_job(jid, include_prompt=True)
+                job = self._move_item(jid)
                 if not job:
                     if st and st.get("id") == task_id:
                         st["failed"] += 1
@@ -2859,7 +3009,9 @@ class JobManager:
 
                 cur_src_pid = str(job.get("project_id") or DEFAULT_PROJECT_ID)
                 try:
-                    if cur_src_pid != dest_pid:
+                    if cur_src_pid == dest_pid:
+                        raise RuntimeError("媒体已在目标项目中")
+                    else:
                         await self._move_single_job_atomic(
                             job,
                             src_pid=cur_src_pid,
@@ -2946,6 +3098,9 @@ class JobManager:
                 await self._move_runner_task
             except (asyncio.CancelledError, Exception):
                 pass
+        if self._cleanup_task:
+            self._cleanup_task.cancel()
+            await asyncio.gather(self._cleanup_task, return_exceptions=True)
         if self._backup_task is not None:
             try:
                 await self._backup_task
@@ -2954,6 +3109,7 @@ class JobManager:
 
     async def run(self) -> None:
         try:
+            self._schedule_cleanup()
             while not self._stopped:
                 try:
                     if self.session.machine.state == State.READY and self._active_job_id is None:
@@ -2966,7 +3122,8 @@ class JobManager:
                             )
                             # A limited session keeps durable work for next wake. Do
                             # not rerun an already generated prompt to retry a copy.
-                            if (job and not self._awaiting_recovery(job) and job["comfy_prompt_id"] not in self._unsaved
+                            if (job and job["id"] not in self._move_active_job_ids
+                                    and not self._awaiting_recovery(job) and job["comfy_prompt_id"] not in self._unsaved
                                     and not self._saving_history and not self.session.dispatch_restricted()):
                                 await self._execute_job(job)
                                 continue
@@ -3001,7 +3158,7 @@ class JobManager:
             staged = self.staged_input_name_for_asset(inp)
             original = self._linked_input_name(prompt_to_send, inp)
             if not original:
-                original = inp["filename"] if inp["kind"] == "input" else staged
+                original = inp["filename"] if inp["kind"] in ("input", "job_input") else staged
             fname = original
             if fname in self._vm_uploaded_files and not self._vm_uploaded_files.resolve(fname, inp["sha256"]):
                 # Older jobs have bare filenames. Don't replace another job's
@@ -3102,8 +3259,12 @@ class JobManager:
                 cl = resp.headers.get("Content-Length")
                 total_size = int(cl) if (cl and cl.isdigit()) else None
 
+                video = is_video(mime, fn)
+                if video and not mime.startswith("video/"):
+                    mime = _guess_mime(fn, "video/mp4")
+                # Keep the small image fast path. Video covers use seekable archive reads of any size.
                 thumb_buf = bytearray()
-                thumb_overflow = False
+                thumb_overflow = video
 
                 async def _chunks() -> AsyncIterator[bytes]:
                     nonlocal thumb_overflow
@@ -3121,52 +3282,24 @@ class JobManager:
                     blob = await self.store.put_output_stream(
                         bucket, yyyy_mm, job_id, f"{fn}.ckitenc", enc_stream, None, "application/octet-stream"
                     )
-                    thumb_rel = ""
-                    if not thumb_overflow and thumb_buf:
-                        thumb_rel = await asyncio.to_thread(
-                            save_thumbnail,
-                            self.thumbs_dir,
-                            bucket,
-                            job_id,
-                            idx,
-                            bytes(thumb_buf),
-                            mime,
-                            encrypt_fn=lambda b: encrypt_bytes(eff_dek, b),
-                        )
-                    thumb_buf.clear()
-                    asset = self.db.add_output_asset(
-                        sha256=enc_stats["plain_sha256"] or blob.sha256,
-                        filename=fn,
-                        mime=mime,
-                        size_bytes=int(enc_stats["plain_size"]),
-                        storage_backend=blob.storage_backend,
-                        storage_key=blob.storage_key,
-                        remote_id=blob.remote_id,
-                        thumb_relpath=thumb_rel,
-                        project_id=project_id,
-                        encrypted=True,
-                    )
+                    sha, size = enc_stats["plain_sha256"] or blob.sha256, int(enc_stats["plain_size"])
                 else:
-                    blob = await self.store.put_output_stream(
-                        bucket, yyyy_mm, job_id, fn, _chunks(), total_size, mime
+                    blob = await self.store.put_output_stream(bucket, yyyy_mm, job_id, fn, _chunks(), total_size, mime)
+                    sha, size = blob.sha256, blob.size_bytes
+
+                enc = (lambda b: encrypt_bytes(eff_dek, b)) if is_vault else None
+                meta = dict(
+                    sha256=sha, filename=fn, mime=mime, size_bytes=size, storage_backend=blob.storage_backend,
+                    storage_key=blob.storage_key, remote_id=blob.remote_id, project_id=project_id, encrypted=is_vault,
+                )
+                thumb_rel = ""
+                if video:
+                    thumb_rel = await self._video_poster(meta, eff_dek, bucket, job_id, idx, enc)
+                elif thumb_buf:
+                    thumb_rel = await asyncio.to_thread(
+                        save_thumbnail, self.thumbs_dir, bucket, job_id, idx, bytes(thumb_buf), mime, encrypt_fn=enc,
                     )
-                    thumb_rel = ""
-                    if not thumb_overflow and thumb_buf:
-                        thumb_rel = await asyncio.to_thread(
-                            save_thumbnail, self.thumbs_dir, bucket, job_id, idx, bytes(thumb_buf), mime
-                        )
-                    asset = self.db.add_output_asset(
-                        sha256=blob.sha256,
-                        filename=fn,
-                        mime=blob.mime or mime,
-                        size_bytes=blob.size_bytes,
-                        storage_backend=blob.storage_backend,
-                        storage_key=blob.storage_key,
-                        remote_id=blob.remote_id,
-                        thumb_relpath=thumb_rel,
-                        project_id=project_id,
-                        encrypted=False,
-                    )
+                asset = self.db.add_output_asset(**meta, thumb_relpath=thumb_rel)
                 self.db.link_job_asset(job_id, asset["id"], "output", node_id=nid, field_name=field_key, idx=idx)
 
         refreshed = self.db.get_job(job_id, include_prompt=True) or job
@@ -3242,7 +3375,7 @@ class JobManager:
         project_id = str(job.get("project_id") or DEFAULT_PROJECT_ID)
         if job_id in self._canceled_jobs:
             updated = self.db.update_job_status(job_id, "canceled", finished_at=self.session.clock())
-            self._publish_job_event(updated, "canceled")
+            await self._finish_job(updated, "canceled")
             return
 
         proj = self.db.get_project(project_id, include_secrets=False)
@@ -3287,7 +3420,7 @@ class JobManager:
             if stripped:
                 log.info("Stripped %d orphaned null-class note node(s) before dispatching job %s", stripped, job_id)
             ok, retryable, err_msg = await self._rehydrate_inputs(job, prompt_to_send)
-            if self._vm_epoch != start_epoch:
+            if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
                 return
             if not ok:
                 new_status = "interrupted" if retryable else "failed"
@@ -3305,10 +3438,14 @@ class JobManager:
 
             if job_id in self._canceled_jobs:
                 updated = self.db.update_job_status(job_id, "canceled", finished_at=self.session.clock())
-                self._publish_job_event(updated, "canceled")
+                await self._finish_job(updated, "canceled")
                 return
 
-            dispatch_pid = _canonical_uuid(job.get("client_prompt_id"))
+            # Reusing a prior dispatch id can immediately return the old failure from /history.
+            dispatch_pid = _canonical_uuid(None if job.get("comfy_prompt_id") else job.get("client_prompt_id"))
+            # Persist the association before sending. A lost receipt must not cause a
+            # private result to be imported into the default project as an unknown job.
+            self.db.update_job_status(job_id, "running", comfy_prompt_id=dispatch_pid)
             payload: dict[str, Any] = {
                 "prompt": prompt_to_send,
                 "prompt_id": dispatch_pid,
@@ -3329,7 +3466,7 @@ class JobManager:
                 ) as resp:
                     if 400 <= resp.status < 500:
                         err_text = await resp.text()
-                        if self._vm_epoch != start_epoch:
+                        if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
                             return
                         updated = self.db.update_job_status(
                             job_id,
@@ -3342,7 +3479,7 @@ class JobManager:
                         return
                     if resp.status >= 500:
                         err_text = await resp.text()
-                        if self._vm_epoch != start_epoch:
+                        if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
                             return
                         updated = self.db.update_job_status(
                             job_id,
@@ -3355,7 +3492,7 @@ class JobManager:
                         return
                     p_out = await resp.json()
             except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
-                if self._vm_epoch != start_epoch:
+                if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
                     return
                 updated = self.db.update_job_status(
                     job_id,
@@ -3369,10 +3506,11 @@ class JobManager:
 
             # The stop listener may already have marked this row interrupted
             # while the old VM was returning its submission receipt.
-            if self._vm_epoch != start_epoch:
+            if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
                 return
             comfy_pid = str((p_out or {}).get("prompt_id") or dispatch_pid)
-            self.db.update_job_status(job_id, "running", comfy_prompt_id=comfy_pid)
+            if comfy_pid != dispatch_pid:
+                self.db.update_job_status(job_id, "running", comfy_prompt_id=comfy_pid)
 
             # Step C: Poll /history/{comfy_pid}
             missing_from_queue_streak = 0
@@ -3405,7 +3543,7 @@ class JobManager:
                         error_message="canceled by user",
                     )
                     self.mark_db_dirty()
-                    self._publish_job_event(updated, "canceled")
+                    await self._finish_job(updated, "canceled")
                     return
 
                 poll_count += 1
@@ -3420,7 +3558,7 @@ class JobManager:
                         if hr.status == 200:
                             backend_down_streak = 0
                             h_out = await hr.json()
-                            if self._vm_epoch != start_epoch:
+                            if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
                                 return
                             if isinstance(h_out, dict) and comfy_pid in h_out:
                                 item = h_out[comfy_pid]
@@ -3487,7 +3625,7 @@ class JobManager:
                                             media=media,
                                         )
                                     except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
-                                        if self._vm_epoch != start_epoch:
+                                        if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
                                             return
                                         self._unsaved[comfy_pid] = media
                                         updated = self.db.update_job_status(
@@ -3499,7 +3637,7 @@ class JobManager:
                                         self._publish_job_event(updated, "interrupted")
                                         return
                                     except Exception as exc:  # noqa: BLE001
-                                        if self._vm_epoch != start_epoch:
+                                        if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
                                             return
                                         self._unsaved[comfy_pid] = media
                                         fin = self.session.clock()
@@ -3517,6 +3655,8 @@ class JobManager:
                                         self._publish_job_event(updated, "failed")
                                         return
 
+                                    if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
+                                        return
                                     fin = self.session.clock()
                                     el = round(max(0.0, fin - start_time), 3)
                                     cu = round((el / 3600.0) * self.session._cu_per_hour(), 6)
@@ -3530,7 +3670,7 @@ class JobManager:
                                     saved = bool(updated and updated.get("outputs"))
                                     self.session.touch()
                                     self.mark_db_dirty()
-                                    self._publish_job_event(updated, "completed")
+                                    await self._finish_job(updated, "completed")
                                     return
                         elif hr.status >= 500:
                             backend_down_streak += 1
@@ -3552,6 +3692,8 @@ class JobManager:
                             await self.session.pull_runtime_logs(self.proxy, force_kernel_on_fail=True)
                         except Exception:  # noqa: BLE001
                             pass
+                    if job_id in self._canceled_jobs or self._vm_epoch != start_epoch:
+                        return
                     crash_info = getattr(self.session, "last_backend_crash", None) or {}
                     crash_reason = str(crash_info.get("reason") or "").strip()
                     reason_detail = f"（{crash_reason}）" if crash_reason else "（HTTP 502 后端不可达，常见于高分辨率长视频解码内存耗尽）"
@@ -3611,6 +3753,8 @@ class JobManager:
                                                         await self.session.pull_runtime_logs(self.proxy, force_kernel_on_fail=True)
                                                     except Exception:  # noqa: BLE001
                                                         pass
+                                                if job_id in self._canceled_jobs or self._vm_epoch != start_epoch:
+                                                    return
                                                 self._vm_uploaded_files.clear()
                                                 crash_info = getattr(self.session, "last_backend_crash", None) or {}
                                                 crash_ts = float(crash_info.get("ts") or 0.0)
@@ -3713,6 +3857,8 @@ class JobManager:
                 if not pid or not isinstance(item, dict):
                     continue
                 existing = self.db.get_job(pid, include_prompt=False)
+                if existing and existing["id"] in self._move_active_job_ids:
+                    continue
                 # Only resume the matching interrupted attempt. Do not re-import
                 # another project's history under the default project.
                 if pid in self._unsaved and (not existing or existing["status"] in ("completed", "canceled")):
@@ -3810,7 +3956,7 @@ class JobManager:
                     finished_at=self.session.clock(),
                 )
                 self.mark_db_dirty()
-                self._publish_job_event(updated, "completed")
+                await self._finish_job(updated, "completed")
                 ingested += 1
             if require_response:
                 # Retire the unknown receipt only after a complete, final scan.

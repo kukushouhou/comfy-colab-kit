@@ -694,10 +694,17 @@ async def test_cancel_retry_history_fallback_and_mcp_queue(tmp_path: Path) -> No
             assert c_r.status == 200
             assert (await c_r.json())["status"] == "canceled"
 
-            # 2. Retry canceled job after waking -> executes cleanly
+            # 2. Only a failure can be retried. A canceled job stays canceled.
+            assert (await client.post(f"/_gate/jobs/{jid}/retry")).status == 409
+            comfy.fail_next_error = {"message": "unit failure"}
+            comfy.process_delay = 0.15
+            failed = await client.post("/_gate/jobs", json={"prompt": _sample_prompt("retry failure")})
+            jid = (await failed.json())["id"]
             await client.post("/_gate/wake", json={"profile": "tiny"})
             await _wait_for(lambda: app[SESSION].machine.state == State.READY)
 
+            await _wait_for(lambda: app[JOBS].db.get_job(jid)["status"] == "failed")
+            first_id = app[JOBS].db.get_job(jid)["comfy_prompt_id"]
             retry_r = await client.post(f"/_gate/jobs/{jid}/retry")
             assert retry_r.status == 202
             for _ in range(100):
@@ -707,7 +714,14 @@ async def test_cancel_retry_history_fallback_and_mcp_queue(tmp_path: Path) -> No
                 await asyncio.sleep(0.03)
             cur = await (await client.get(f"/_gate/jobs/{jid}")).json()
             assert cur["status"] == "completed"
+            assert cur["comfy_prompt_id"] != first_id
+            assert cur["client_prompt_id"] == first_id
+            assert (await client.post(f"/_gate/jobs/{jid}/retry")).status == 409
             cpid = cur["client_prompt_id"]
+
+            for prefix in ("/history/", "/api/history/"):
+                live = await (await client.get(prefix + cpid)).json()
+                assert live[cpid]["status"]["status_str"] == "success"
 
             # 3. History fallback after ComfyUI memory wipe
             comfy.history.clear()
@@ -949,10 +963,10 @@ async def test_pillow_large_png_thumbnail_lazy_backfill_and_enhancer_empty_warni
             assert out0["has_thumb"] is True
             assert out0["thumb_relpath"].endswith(".webp")
 
-            # Verify immutable Cache-Control on full asset stream and <100 KiB WebP thumbnail
+            # Open files may be moved behind a project lock at the same URL. Revalidate before reuse.
             ar = await client.get(out0["url"])
             assert ar.status == 200
-            assert "immutable" in ar.headers.get("Cache-Control", "")
+            assert "no-cache" in ar.headers.get("Cache-Control", "")
             await ar.read()
 
             tr = await client.get(out0["thumb_url"])

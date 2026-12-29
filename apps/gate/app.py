@@ -21,7 +21,7 @@ from . import __version__, stopper
 from .auth import AuthError, IDENT, Identity, JWKSCache, authorize, identify
 from .colab import ColabCLI, ColabError, ColabRunner
 from .config import Settings, read_secret_file
-from .db import GateDB, DB_KEY
+from .db import GateDB, DB_KEY, is_upload_image
 from .device_auth import (
     create_agent_token_endpoint,
     device_approve_endpoint,
@@ -58,7 +58,7 @@ from .proxy import Proxy
 from .queue import JobManager, extract_prompt_text, is_poisoned_prompt_text
 from .session import REPO_ROOT, Session
 from .state import State
-from .storage import ArchiveStore, build_store, guess_mime, parse_range_header
+from .storage import ArchiveStore, build_store, guess_mime, is_video, parse_range_header, valid_video_cover
 from .vault import (
     ACTIVE_PROJECT_COOKIE,
     DEFAULT_PROJECT_ID,
@@ -522,7 +522,7 @@ def _decrypt_jobs_for_session(request: web.Request, jobs: list[dict[str, Any]]) 
         if isinstance(j_view.get("inputs"), list):
             j_view["inputs"] = [
                 inp for inp in j_view["inputs"]
-                if str(inp.get("project_id") or DEFAULT_PROJECT_ID) in allowed_pids
+                if inp.get("kind") != "job_input" and str(inp.get("project_id") or DEFAULT_PROJECT_ID) in allowed_pids
             ]
         out.append(j_view)
     return out
@@ -1179,6 +1179,8 @@ def _enrich_job_urls(job: dict[str, Any], public_base: str) -> dict[str, Any]:
     for key in ("inputs", "outputs"):
         items = []
         for item in job.get(key) or []:
+            if item.get("kind") == "job_input":
+                continue  # Available only to the original queue entry, never as a public media link.
             d = dict(item)
             if d.get("url", "").startswith("/"):
                 d["url"] = f"{public_base}{d['url']}"
@@ -1630,6 +1632,8 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                 return _mcp_err(req_id, f"Job {job_id!r} belongs to a locked project")
             dek = request.app[VAULT].get_read_dek(_vault_skey(request), proj, touch=True) if proj else None
             if action == "retry":
+                if not job_manager.retry_available(existing_job):
+                    return _mcp_err(req_id, "Only failed jobs can be retried")
                 if proj:
                     _bind_gpu_project_for_session(request, str(proj["id"]))
                 try:
@@ -1642,7 +1646,8 @@ async def mcp_endpoint(request: web.Request) -> web.Response:
                     return _mcp_err(req_id, f"Job {job_id!r} not found")
                 if code == "already_active":
                     return _mcp_err(req_id, f"Job {job_id!r} is already active ({job['status']})")
-                return _mcp_ok(req_id, json.dumps(_enrich_job_urls(job, public_base), indent=2, ensure_ascii=False))
+                dec = _decrypt_jobs_for_session(request, [job])[0]
+                return _mcp_ok(req_id, json.dumps(_enrich_job_urls(dec, public_base), indent=2, ensure_ascii=False))
             elif action == "cancel":
                 job, code = await job_manager.cancel_job(job_id)
                 if not job:
@@ -1838,10 +1843,16 @@ async def wake_page(request: web.Request) -> web.Response:
 
 # ── Projects & Vault Routes ───────────────────────────────────────────────────
 async def list_projects_route(request: web.Request) -> web.Response:
+    # Heartbeats and the header only need project lock status, never a full archive scan.
     payload = _projects_payload_for_request(request)
+    with_counts = bool(request.query.get("media"))
+    if with_counts:
+        counts = await asyncio.to_thread(request.app[DB_KEY].project_media_counts)
+        for project in payload["projects"]:
+            project["media_count"] = counts.get(project["id"], 0) if project["unlocked"] else 0
     resp = web.json_response(payload)
     cookie_pid = (request.cookies.get(ACTIVE_PROJECT_COOKIE) or "").strip()
-    if cookie_pid and cookie_pid != payload.get("active_project_id"):
+    if not with_counts and cookie_pid and cookie_pid != payload.get("active_project_id"):
         _set_active_project_cookie(request, resp, str(payload.get("active_project_id") or DEFAULT_PROJECT_ID))
     return resp
 
@@ -2029,16 +2040,17 @@ async def delete_project_route(request: web.Request) -> web.Response:
     if request.app[JOBS].is_project_busy_moving(pid):
         return err(409, "project_busy", "该项目正在执行批量移动，请等待完成或停止后再删除")
     try:
-        deleted_info = db.delete_project(pid)
+        deleted_info = db.delete_project(pid, auto_retry=request.app[JOBS].settings.queue_auto_retry)
     except ValueError as ve:
         return err(400, "bad_request", str(ve))
-    except RuntimeError:
+    except RuntimeError as exc:
+        if str(exc) == "project_input_in_use":
+            return err(409, "project_busy", "其他项目的任务还需要这里的素材，请先处理这些任务。")
         return err(409, "project_busy", "该项目仍有正在排队或生成的任务，请等待完成后再删除")
     if not deleted_info:
         return err(404, "not_found", "项目不存在")
     await request.app[JOBS].purge_deleted_project_assets(
         pid,
-        deleted_info.get("unshared_assets") or [],
         deleted_info.get("deleted_manifests") or [],
     )
     _sync_private_gpu_gate(request.app, force_broadcast=True)
@@ -2056,11 +2068,15 @@ async def delete_project_route(request: web.Request) -> web.Response:
 
 async def move_jobs_route(request: web.Request) -> web.Response:
     body = await _body(request)
-    raw_ids = body.get("job_ids")
+    raw_ids = body.get("job_ids", [])
+    asset_ids = body.get("asset_ids", [])
+    if not isinstance(raw_ids, list) or not isinstance(asset_ids, list):
+        return err(400, "bad_request", "请选择要移动的媒体")
+    raw_ids = [*raw_ids, *("upload:" + str(aid) for aid in asset_ids)]
     target_pid = str(body.get("target_project_id") or body.get("project_id") or "").strip()
     background = bool(body.get("background", False))
-    if not isinstance(raw_ids, list) or not raw_ids:
-        return err(400, "bad_request", "请选择要移动的作品")
+    if not raw_ids:
+        return err(400, "bad_request", "请选择要移动的媒体")
     if not target_pid:
         return err(400, "bad_request", "请选择目标项目")
     try:
@@ -2129,6 +2145,102 @@ async def storage_backup_route(request: web.Request) -> web.Response:
     jm: JobManager = request.app[JOBS]
     res = await jm.backup_now()
     return web.json_response(res, status=200 if res.get("ok") else 502)
+
+
+def _cover_ratios(root: Path, items: list[dict[str, Any]], dek: bytes | None) -> None:
+    """Reserve the first cover's exact space before browser loads. Never open an original here."""
+    from io import BytesIO
+    from PIL import Image
+
+    root = root.resolve()
+    for item in items:
+        if not item["outputs"]:
+            continue
+        asset = item["outputs"][0]
+        rel = asset.get("thumb_relpath")
+        if not rel:
+            continue
+        try:
+            path = (root / rel).resolve()
+            if not path.is_relative_to(root):
+                continue
+            if rel.endswith(".enc"):
+                if not dek:
+                    continue
+                source = BytesIO(decrypt_bytes(dek, path.read_bytes()))
+            else:
+                source = path
+            with Image.open(source) as image:
+                asset["cover_ratio"] = image.width / image.height
+        except Exception:
+            # A missing or corrupt cover affects this card only. Its normal thumb request can repair it.
+            continue
+
+
+async def archive_media_route(request: web.Request) -> web.Response:
+    """Gallery-specific pagination; the task, CLI and studio history APIs remain job-only."""
+    db, vault, jm = request.app[DB_KEY], request.app[VAULT], request.app[JOBS]
+    query = request.query
+    pid = query.get("project_id") or DEFAULT_PROJECT_ID
+    proj = db.get_project(pid, include_secrets=False)
+    if not proj:
+        return err(404, "not_found", "项目不存在")
+    skey = _vault_skey(request)
+    if not vault.is_unlocked(skey, proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+    dek = vault.get_read_dek(skey, proj, touch=False) if proj["mode"] == "vault" else None
+    tab, media_type = query.get("tab", "all"), query.get("type", "all")
+    if tab not in ("all", "pinned", "queue") or media_type not in ("all", "image", "video", "reference"):
+        return err(400, "bad_request", "未知筛选条件")
+    try:
+        limit = min(200, max(1, int(query.get("limit", "48"))))
+        before = (float(query["before"]), query["before_id"]) if "before" in query else None
+    except (ValueError, KeyError):
+        return err(400, "bad_request", "翻页参数无效")
+    profiles = request.app[PROFILES]
+    page = await asyncio.to_thread(
+        db.media_page, pid, model_titles={key: prof.title for key, prof in profiles.items()}, tab=tab, media_type="all" if tab == "queue" else media_type,
+        profile=query.get("profile", ""), query=query.get("q", ""), before=before, limit=limit,
+        decode=lambda item: jm.decrypt_job_for_view(item, dek) if dek else item,
+    )
+    await asyncio.to_thread(_cover_ratios, jm.thumbs_dir, page["items"], dek)
+    if not vault.is_unlocked(skey, proj, touch=False):
+        return err(423, "project_locked", "该项目已锁定")
+    if "profiles" in page:
+        page["profiles"] = [
+            dict(profile_id=key, title=profiles[key].title if key in profiles else key, count=count)
+            for key, count in page["profiles"].items()
+        ]
+    return web.json_response(page, headers={"Cache-Control": "private, no-store"})
+
+
+async def manage_upload_route(request: web.Request) -> web.Response:
+    db, jm = request.app[DB_KEY], request.app[JOBS]
+    aid = request.match_info["asset_id"]
+    asset = db.get_asset(aid)
+    if not asset or not is_upload_image(asset):
+        return err(404, "not_found", "找不到这张图片")
+    pid = asset["project_id"]
+    if pid != request.query.get("project_id"):
+        return err(409, "project_changed", "图片已移动，请刷新后再试")
+    proj = db.get_project(pid, include_secrets=False)
+    if not proj or not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
+        return err(423, "project_locked", "该项目已锁定")
+    if request.method == "DELETE":
+        try:
+            deleted = await jm.delete_upload(asset)
+        except RuntimeError as exc:
+            return err(409, "delete_failed", str(exc))
+        if not deleted:
+            return err(404, "not_found", "找不到这张图片")
+        return web.json_response({"id": aid, "deleted": True})
+    body = await _body(request)
+    pinned = bool(body.get("pinned", not asset["pinned"]))
+    if not db.pin_upload(aid, pid, pinned):
+        return err(404, "not_found", "找不到这张图片")
+    jm.mark_db_dirty()
+    jm.session.bus.publish("job", {"event": "pinned", "id": aid, "project_id": pid, "upload": True})
+    return web.json_response({"id": aid, "pinned": pinned})
 
 
 async def archive_profiles_route(request: web.Request) -> web.Response:
@@ -2323,6 +2435,10 @@ async def retry_job_route(request: web.Request) -> web.Response:
         return err(404, "not_found", "项目不存在")
     if proj and not vault.is_unlocked(skey, proj, touch=True):
         return err(423, "project_locked", "该项目已锁定")
+    if existing["status"] in ("queued", "running", "archiving"):
+        return err(409, "already_active", "任务正在执行")
+    if not request.app[JOBS].retry_available(existing):
+        return err(409, "not_failed", "只有生成失败的任务可以重试")
     _bind_gpu_project_for_session(request, job_pid)
     dek = vault.get_read_dek(skey, proj, touch=True) if (proj and proj.get("mode") == "vault") else None
     body = await _body(request)
@@ -2337,7 +2453,7 @@ async def retry_job_route(request: web.Request) -> web.Response:
         return err(404, "not_found", f"job {job_id!r} not found")
     if code == "already_active":
         return err(409, "already_active", f"job {job_id!r} is already active ({job['status']})")
-    return web.json_response(job, status=202)
+    return web.json_response(_decrypt_jobs_for_session(request, [job])[0], status=202)
 
 
 async def cancel_job_route(request: web.Request) -> web.Response:
@@ -2372,6 +2488,8 @@ async def pin_job_route(request: web.Request) -> web.Response:
         return err(404, "not_found", "项目不存在")
     if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
         return err(423, "project_locked", "该项目已锁定")
+    if request.query.get("project_id", job_pid) != job_pid:
+        return err(409, "project_changed", "作品已移动，请刷新后再试")
     body = await _body(request)
     pinned = bool(body["pinned"]) if "pinned" in body else None
     updated = _set_job_pinned_helper(request.app, job_id, pinned=pinned)
@@ -2392,6 +2510,8 @@ async def delete_job_route(request: web.Request) -> web.Response:
         return err(404, "not_found", "项目不存在")
     if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
         return err(423, "project_locked", "该项目已锁定")
+    if request.query.get("project_id", job_pid) != job_pid:
+        return err(409, "project_changed", "作品已移动，请刷新后再试")
     delete_files = (
         request.query.get("delete_files", "").strip().lower() in ("1", "true")
         or request.query.get("delete_unshared_outputs", "").strip().lower() in ("1", "true")
@@ -2429,7 +2549,8 @@ async def archive_asset_route(request: web.Request) -> web.StreamResponse:
     if is_enc and not dek:
         return err(423, "project_locked", "该项目已锁定")
 
-    cache_ctl = "private, no-store" if (is_protected or is_enc) else "private, max-age=86400, immutable"
+    # An upload can move behind a vault lock without changing its asset ID.
+    cache_ctl = "private, no-store" if (is_protected or is_enc or asset["kind"] == "input") else "private, no-cache"
     download = (request.query.get("download") or "").strip().lower() in ("1", "true")
     safe_name = re.sub(r'["\\\r\n]', "_", asset["filename"] or "file")
     range_hdr = request.headers.get("Range")
@@ -2535,7 +2656,7 @@ async def archive_thumb_route(request: web.Request) -> web.StreamResponse:
     if is_enc and not dek:
         return err(423, "project_locked", "该项目已锁定")
 
-    cache_ctl = "private, no-store" if (is_protected or is_enc) else "public, max-age=86400, immutable"
+    cache_ctl = "private, no-store" if (is_protected or is_enc or asset["kind"] == "input") else "private, no-cache"
     thumbs_root = request.app[JOBS].thumbs_dir.resolve()
     thumb_rel = asset.get("thumb_relpath") or ""
 
@@ -2564,12 +2685,19 @@ async def archive_thumb_route(request: web.Request) -> web.StreamResponse:
     if thumb_rel:
         thumb_path = (thumbs_root / thumb_rel).resolve()
         if thumb_path.is_relative_to(thumbs_root) and thumb_path.is_file():
-            return await _serve_thumb_path(thumb_path)
-    if str(asset.get("mime") or "").lower().startswith("image/"):
+            cached = await _serve_thumb_path(thumb_path)
+            if not is_video(asset["mime"], asset["filename"]):
+                return cached
+            # Repair corrupt derived posters from the original under the same project authorization.
+            if cached.status == 200 and await asyncio.to_thread(valid_video_cover, cached.body):
+                return cached
+    if asset["mime"].lower().startswith("image/") or is_video(asset["mime"], asset["filename"]):
         try:
             generated = await request.app[JOBS].ensure_asset_thumbnail(asset, dek=dek)
         except VaultCorruptError:
             return err(500, "vault_corrupt", "加密缩略图校验失败")
+        if proj and not vault.is_unlocked(skey, proj, touch=False):
+            return err(423, "project_locked", "该项目已锁定")
         if generated is not None and generated.is_relative_to(thumbs_root) and generated.is_file():
             return await _serve_thumb_path(generated)
     return err(404, "not_found", f"thumbnail for {asset_id!r} not found")
@@ -3273,6 +3401,9 @@ def build_app(settings: Settings, colab: ColabRunner | None = None,
     r.add_get("/_gate/storage/status", storage_status_route)
     r.add_post("/_gate/storage/backup", storage_backup_route)
     r.add_get("/_gate/archive/profiles", archive_profiles_route)
+    r.add_get("/_gate/archive/media", archive_media_route)
+    r.add_delete("/_gate/archive/assets/{asset_id}", manage_upload_route)
+    r.add_post("/_gate/archive/assets/{asset_id}/pin", manage_upload_route)
     r.add_get("/_gate/archive/library", archive_library_route)
     r.add_get("/_gate/archive/assets/{asset_id}", archive_asset_route)
     r.add_post("/_gate/archive/assets/{asset_id}/stage_input", archive_stage_input_route)

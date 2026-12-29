@@ -205,7 +205,7 @@ async function checkResultAndReuse() {
   assert.equal(harness.computeOptimisticStagedName({filename: name, sha256: "abcdef123456"}), name);
   const ids = ["easy-stage-meta", "easy-stage-actions", "easy-hero-viewport", "easy-filmstrip", "easy-use-ref-btn"];
   for (const id of ids) elements[id] = element();
-  const meta = elements["easy-stage-meta"], clip = {readyState: 1, duration: 12.98, videoWidth: 1216, videoHeight: 672};
+  const meta = elements["easy-stage-meta"], clip = {readyState: 0, duration: 12.98, videoWidth: 1216, videoHeight: 672, getAttribute: () => null};
   let visible;
   meta.classList.toggle = (cls, show) => { if (cls === "h3-result") visible = show; };
   elements["easy-hero-viewport"].querySelector = (sel) => sel === "video" ? clip : null;
@@ -213,6 +213,16 @@ async function checkResultAndReuse() {
   st.jobs = [{id: "one", workflow_id: "h3-continue", status: "completed", outputs: [asset("next", true)]}];
   harness.renderStageAndFilmstrip();
   assert.ok(visible);
+  const hero = elements["easy-hero-viewport"];
+  assert.match(hero.innerHTML, /preload="metadata"/);
+  assert.doesNotMatch(elements["easy-filmstrip"].innerHTML, /<video/);
+  const src = hero.innerHTML.match(/<video src="([^"]+)"/)[1];
+  clip.getAttribute = () => src;
+  hero.innerHTML = "same player";
+  harness.renderStageAndFilmstrip();
+  assert.equal(hero.innerHTML, "same player");
+  clip.readyState = 1;
+  clip.onloadedmetadata();
   assert.match(meta.textContent, /成片 12.98 秒 · 1216 × 672/);
   assert.match(elements["easy-stage-actions"].innerHTML, /用此视频续接/);
   const css = fs.readFileSync("apps/gate/web/studio.css", "utf8");

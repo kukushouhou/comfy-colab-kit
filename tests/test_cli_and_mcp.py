@@ -13,7 +13,7 @@ from ckit.moss_template import (
     resolve_preset,
 )
 from ckit.mcp_server import TOOLS
-from gate.app import build_app
+from gate.app import DB_KEY, build_app
 from gate.profiles import load_profile
 from gate.config import Settings
 from tests.fakes import FakeColab
@@ -200,6 +200,15 @@ async def test_gate_mcp_endpoint_tools_list(tmp_path):
         cancel_res = await call_mcp("gate_manage_job", {"job_id": jid, "action": "cancel"})
         assert cancel_res["status"] == "canceled"
 
+        rejected = await c.post("/mcp", json={
+            "jsonrpc": "2.0", "id": 100, "method": "tools/call",
+            "params": {"name": "gate_manage_job", "arguments": {"job_id": jid, "action": "retry"}},
+        })
+        assert (await rejected.json())["result"]["isError"] is True
+        assert app[DB_KEY].get_job(jid)["status"] == "canceled"
+        await call_mcp("gate_manage_job", {"job_id": jid, "action": "delete"})
+        jid = (await call_mcp("gate_queue_job", {"prompt": prompt, "profile": "tiny"}))["job_id"]
+        app[DB_KEY].update_job_status(jid, "failed", error_message="sample failure")
         retry_res = await call_mcp("gate_manage_job", {"job_id": jid, "action": "retry"})
         assert retry_res["status"] == "queued"
 

@@ -2831,6 +2831,19 @@
 
 /* Mobile Responsive Single-Screen Studio + Bottom Drawer */
 .easy-mobile-bar { display: none; }
+@media (max-width: 860px) and (max-height: 480px) {
+  .easy-studio .easy-stage-col { gap: 4px; padding: 4px 8px; overflow-y: auto; }
+  .easy-studio .easy-hero-viewport { min-height: 76px; }
+  .easy-hero-viewport.has-zoom-img:not(.is-zoomed) { touch-action: pan-y; }
+  /* Keep picture and prompt accessible together even on short landscape phones. */
+  :root .easy-studio { gap: 4px; padding-block: 4px; }
+  .easy-studio .easy-mobile-bar { padding-block: 5px; gap: 2px; }
+  #shutdown-bar #shutdown-reason { flex-basis: auto; order: 0; }
+  #shutdown-bar { padding-block: 3px; }
+  .easy-stage-col .easy-thumb-btn { width: 36px; height: 36px; }
+  .easy-stage-col .easy-filmstrip-wrap { padding-top: 2px; }
+  .easy-hero-viewport .easy-zoom-bar { bottom: 2px; }
+}
 .easy-sheet-close { display: none; }
 
 @media (max-width: 860px) {
@@ -2845,6 +2858,10 @@
     min-height: 0;
     padding: 8px 10px 10px;
   }
+  /* Allow the preview to yield space to the prompt bar when the keyboard or
+     landscape layout leaves less than the desktop minimum. */
+  .easy-hero-viewport { min-height: 0; }
+  .easy-stage-col { overflow: hidden; }
   .easy-stage-meta { display: none; }
   .easy-stage-top:has(.h3-result) {
     flex-wrap: wrap;
@@ -4642,24 +4659,6 @@ dialog.notify-dialog::backdrop {
   line-height: 1.45;
   color: #FFE4A3;
 }
-.easy-warn-acts {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-.easy-warn-acts .arch-btn:not(.primary),
-.easy-warn-acts .easy-act-btn:not(.primary) {
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.34);
-  color: #FFF8EC;
-}
-.easy-warn-acts .arch-btn:not(.primary):hover,
-.easy-warn-acts .easy-act-btn:not(.primary):hover {
-  background: rgba(255, 255, 255, 0.24);
-  border-color: rgba(249, 171, 0, 0.75);
-  color: #FFFFFF;
-}
 @media (max-width: 640px) {
   .sess-popover {
     top: calc(var(--header-h) + 6px);
@@ -4882,6 +4881,19 @@ dialog.notify-dialog::backdrop {
   .arch-cur-proj-chip { display: none; }
 }
 
+@media (min-width: 490px) and (max-width: 760px) and (max-height: 480px) {
+  .arch-head { flex-wrap: nowrap; gap: 6px; padding: 5px 10px; }
+  .arch-head .hub-tabs { flex: 1; width: auto; order: 0; }
+  .arch-head .arch-backend-pill { display: none; }
+  .arch-mob-proj-bar, .arch-toolbar { padding-block: 4px; }
+  .arch-kind-bar { gap: 4px; padding-top: 4px; }
+}
+@media (max-height: 480px) {
+  /* Keep the gallery and unlock form reachable when toolbar rows wrap. */
+  .arch-main-col { overflow-y: auto; }
+  .arch-main-col .arch-body { flex: 1 0 48dvh; }
+  .arch-main-col .arch-batch-bar.open { position: fixed; bottom: 6px; }
+}
 .arch-lock-gate {
   max-width: 360px;
   margin: 56px auto;

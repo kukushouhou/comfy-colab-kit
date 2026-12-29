@@ -12,7 +12,7 @@ Because Google Colab VMs are ephemeral, `/_gate/jobs`, `/prompt`, `/upload/image
 - **Hot Snapshots (`conn.backup()`)**: On job transitions, after archival, and during shutdown, the Gate uses SQLite's online `conn.backup()` API to create an atomic consistent snapshot (`gate.db` + `gate.db.meta.json`) and uploads it to `db/` in Google Drive (debounced by `DB_BACKUP_DEBOUNCE_S`). On a fresh host with a missing `gate.db`, startup restores the snapshot from Drive and verifies `PRAGMA quick_check == "ok"` before marking any previously `running` jobs as `interrupted`.
 - **Resumable Output Streaming**: Outputs are streamed directly from ComfyUI `/view` into Google Drive API v3 Resumable Uploads in **4 MiB (`4 * 1024 * 1024`) chunks** (a multiple of Drive's 256 KiB chunk requirement) without buffering large videos in RAM.
 - **Local Thumbnail Cache & Input Dedup**:
-  - `THUMBS_DIR` stores lightweight `<= 384px` WebP/JPEG thumbnails (via Pillow for images or `ffmpeg` frame-0 extraction for videos) so the Archive UI loads instantaneously while sleeping.
+  - `THUMBS_DIR` stores previews up to 384 px. PyAV reads a frame from archived video using seekable ranges, including MP4 files with the index at the end. There is no file-size cutoff for video. Pillow encodes the cover as WebP. Vault projects encrypt the stored cover. Requests for older videos create missing covers on demand.
   - Uploaded inputs are SHA-256 deduplicated in `inputs/<sha[:2]>/<sha><ext>` and cached locally so interrupted jobs automatically re-upload required inputs onto a replacement Colab VM before re-dispatching.
 
 ---
@@ -93,11 +93,15 @@ All routes require standard Gate authentication (Cloudflare Access JWT or Agent 
 | `GET /_gate/storage/status` | Storage backend (`gdrive` \| `local`), root folder ID, last DB backup timestamp, and errors. |
 | `POST /_gate/storage/backup` | Trigger an immediate hot `conn.backup()` snapshot and upload to storage. |
 | `GET /_gate/archive/profiles` | List profiles present in the archive with job counts. |
+| `GET /_gate/archive/media` | Browse a project by `project_id`, `tab`, `type`, `profile` and `q`. For the next batch, pass the two values from `next` as `before` and `before_id`. |
+| `POST /_gate/jobs/move` | Move selected `job_ids` and/or uploaded image `asset_ids` to `target_project_id`. A completed work entering a high-security vault takes its linked uploaded images from the same project. |
+| `POST /_gate/archive/assets/{asset_id}/pin?project_id=…` | Set `pinned` for an uploaded image. |
+| `DELETE /_gate/archive/assets/{asset_id}?project_id=…` | Remove an uploaded image from the project. Files needed for pending jobs and failed retries remain available to those jobs. |
 | `GET /_gate/jobs` | List jobs (`?profile=`, `?status=`, `?q=`, `?pinned=1`, `?limit=`, `?offset=`). |
 | `POST /_gate/jobs` | Enqueue a ComfyUI prompt graph (`{"prompt": {...}, "profile_id": "..."}`), works while sleeping. |
 | `POST /_gate/jobs/upload` | Upload and SHA-256 deduplicate an input image/file while sleeping or ready. |
 | `GET /_gate/jobs/{job_id}` | Fetch full job details, prompt graph, inputs, outputs, and error metadata. |
-| `POST /_gate/jobs/{job_id}/retry` | Re-queue a failed, canceled, interrupted, or completed job. |
+| `POST /_gate/jobs/{job_id}/retry` | Retry a failed job. Automatic recovery of interrupted jobs and resuming unfinished saves are independent. |
 | `POST /_gate/jobs/{job_id}/cancel` | Cancel a queued/interrupted job or interrupt a running job. |
 | `POST /_gate/jobs/{job_id}/pin` | Pin or unpin a job (`{"pinned": true \| false}`). |
 | `DELETE /_gate/jobs/{job_id}` | Delete job record (`?delete_files=1` also deletes unshared output blobs). |
