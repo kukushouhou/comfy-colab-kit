@@ -1967,7 +1967,7 @@ def apply_settings():
 
 
 HEARTBEAT_NODE = '''
-import json, os, time
+import asyncio, json, os, time
 from aiohttp import web
 from server import PromptServer
 HB = "/content/kit_heartbeat"
@@ -2092,6 +2092,65 @@ async def _kit_logs(request):
         "last_crash": last_crash,
     })
 
+# ComfyUI removes a socket by client id when its reader exits. After a
+# reconnect that id may already belong to a newer reader. Keep only the
+# latest live registration, including the negotiated preview capabilities.
+_kit_rejoined = {}
+_kit_previous_readers = {}
+
+
+def _resume_progress(sid, ws):
+    server = PromptServer.instance
+    if ws.closed or _kit_rejoined.get(sid, (None,))[0] is not ws or server.sockets.get(sid) is not ws:
+        return
+    # The pinned native server negotiates feature_flags in place.
+    _kit_rejoined[sid] = (ws, getattr(server, "sockets_metadata", {}).get(sid))
+    try:
+        if server.client_id != sid or server.last_node_id is None:
+            return
+        from comfy_execution.progress import get_progress_state
+        state = get_progress_state()
+        running, _ = server.prompt_queue.get_current_queue_volatile()
+        if not any(item[1] == state.prompt_id and item[3].get("client_id") == sid for item in running):
+            return
+        # Use the installed version's own serializer and workflow metadata.
+        # Replaying execution_start would erase progress for a running job.
+        state.handlers["webui"]._send_progress_state(state.prompt_id, state.nodes.copy())
+    except Exception:
+        # Older custom builds may only support the regular live messages.
+        # A missing snapshot must never interrupt the native connection.
+        pass
+
+
+async def _ws_prepared(request, response):
+    sid = request.query.get("clientId")
+    if sid and request.path in ("/ws", "/api/ws") and isinstance(response, web.WebSocketResponse):
+        previous = getattr(PromptServer.instance, "sockets", {}).get(sid)
+        if previous is not None and previous.task is not None:
+            # The first native connection can have a server-assigned id that
+            # was not present in the request URL.
+            _kit_previous_readers[previous.task] = sid
+        # Record ownership before prepare() returns. An old reader can pop the
+        # new registration before the next event loop callback has run.
+        _kit_rejoined[sid] = (response, {"feature_flags": {}})
+        asyncio.get_running_loop().call_soon(_resume_progress, sid, response)
+
+
+def _repair_rejoins(request):
+    sid = _kit_previous_readers.pop(request.task, None) or request.query.get("clientId")
+    current = _kit_rejoined.get(sid)
+    if not current:
+        return
+    server = PromptServer.instance
+    ws, metadata = current
+    if ws.closed or ws.task is request.task:
+        del _kit_rejoined[sid]
+    elif ws.prepared and sid not in server.sockets:
+        server.sockets[sid] = ws
+        if metadata is not None and hasattr(server, "sockets_metadata"):
+            server.sockets_metadata[sid] = metadata
+
+
 @web.middleware
 async def _touch_hb_mw(request, handler):
     # A watchdog probing its own queue is not evidence that the gate is alive.
@@ -2101,16 +2160,28 @@ async def _touch_hb_mw(request, handler):
         open(HB, "w").write(str(time.time()))
     except Exception:
         pass
+    if request.path in ("/ws", "/api/ws"):
+        try:
+            return await handler(request)
+        finally:
+            _repair_rejoins(request)
     return await handler(request)
 
 try:
     if hasattr(PromptServer.instance, "app") and _touch_hb_mw not in PromptServer.instance.app.middlewares:
         PromptServer.instance.app.middlewares.append(_touch_hb_mw)
+        PromptServer.instance.app.on_response_prepare.append(_ws_prepared)
 except Exception:
     pass
 
 @PromptServer.instance.routes.get("/kit/info")
 async def _info(request):
+    # On a page reload the native socket can receive its first snapshot before
+    # the embedded editor has subscribed. Retry once on the existing bootstrap
+    # request, sending only to the same live socket, not the HTTP caller.
+    sid = request.headers.get("X-Kit-Progress")
+    if sid and sid in _kit_rejoined:
+        _resume_progress(sid, _kit_rejoined[sid][0])
     return web.json_response(json.load(open(KIT)) if os.path.exists(KIT) else {})
 
 @PromptServer.instance.routes.get("/kit/workflow")
@@ -2779,6 +2850,8 @@ def main():
     cfg = PLAN["comfyui"]
     is_switch = bool(PLAN.get("in_place_switch"))
     if up() and not is_switch:
+        # Do not restart a live editor to install the resume hook. An older
+        # process continues with native events until its next normal setup.
         print("ComfyUI already running on this VM; skipping setup.", flush=True)
         print("KIT_READY " + json.dumps({"reused": True}), flush=True)
         return

@@ -1581,6 +1581,9 @@ def test_studio_pipeline_stages_monotonic_progress_and_video_mp():
 
     // Same-ID retry (comfy_prompt_id rotated by backend retry_job even when retries stays 0):
     // invalidates old cached plan & old `pid-1` exec, while PRESERVING live WS progress that already arrived for new `pid-1-retried`!
+    if (getLiveExecForJob({{ ...job1, comfy_prompt_id: "pid-1-retried" }}) !== null) {{
+      throw new Error("Reconnecting to a retry must not show the last attempt's progress");
+    }}
     const earlyRetryExec = ensureLiveExecBucket("pid-1-retried");
     earlyRetryExec.runningNodeId = "105:14";
     earlyRetryExec.liveStep = {{ nodeId: "105:14", value: 2, max: 8 }};

@@ -54,7 +54,7 @@ from .notify import (
 )
 from .plan import estimate_switch_delta
 from .profiles import Profile, load_all
-from .proxy import Proxy
+from .proxy import Proxy, is_progress_socket
 from .queue import JobManager, extract_prompt_text, is_poisoned_prompt_text
 from .session import REPO_ROOT, Session
 from .state import State
@@ -497,6 +497,12 @@ def _projects_payload_for_request(
     }
 
 
+def _touch_project_on_read(request: web.Request) -> bool:
+    # Reconnecting is not user activity. The vault independently retains
+    # in-flight work until it has been saved, even on a passive read.
+    return request.query.get("progress_sync") != "1"
+
+
 def _decrypt_jobs_for_session(request: web.Request, jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     db: GateDB = request.app[DB_KEY]
     vault: ProjectVaultManager = request.app[VAULT]
@@ -513,7 +519,7 @@ def _decrypt_jobs_for_session(request: web.Request, jobs: list[dict[str, Any]]) 
         proj = proj_cache[pid]
         if proj and proj.get("mode") == "vault":
             if pid not in dek_cache:
-                dek_cache[pid] = vault.get_read_dek(skey, proj, touch=True)
+                dek_cache[pid] = vault.get_read_dek(skey, proj, touch=_touch_project_on_read(request))
             j_view = jm.decrypt_job_for_view(j, dek_cache[pid])
         else:
             j_view = dict(j)
@@ -2186,7 +2192,7 @@ async def archive_media_route(request: web.Request) -> web.Response:
     if not proj:
         return err(404, "not_found", "项目不存在")
     skey = _vault_skey(request)
-    if not vault.is_unlocked(skey, proj, touch=True):
+    if not vault.is_unlocked(skey, proj, touch=_touch_project_on_read(request)):
         return err(423, "project_locked", "该项目已锁定")
     dek = vault.get_read_dek(skey, proj, touch=False) if proj["mode"] == "vault" else None
     tab, media_type = query.get("tab", "all"), query.get("type", "all")
@@ -2271,6 +2277,7 @@ async def list_jobs_route(request: web.Request) -> web.Response:
     vault: ProjectVaultManager = request.app[VAULT]
     skey = _vault_skey(request)
     q_params = request.query
+    touch = _touch_project_on_read(request)
     profile = q_params.get("profile") or None
     project_id = (q_params.get("project_id") or "").strip() or None
     status_f = q_params.get("status") or None
@@ -2281,14 +2288,14 @@ async def list_jobs_route(request: web.Request) -> web.Response:
         proj = db.get_project(project_id, include_secrets=False)
         if not proj:
             return err(404, "not_found", f"project {project_id!r} not found")
-        if not vault.is_unlocked(skey, proj, touch=True):
+        if not vault.is_unlocked(skey, proj, touch=touch):
             return web.json_response(
                 {"error": "project_locked", "project_id": project_id, "message": "该项目已锁定"},
                 status=423,
             )
         allowed_pids: set[str] | None = {project_id}
     else:
-        allowed_pids = vault.unlocked_project_ids(skey, all_projects, touch=True)
+        allowed_pids = vault.unlocked_project_ids(skey, all_projects, touch=touch)
 
     pinned_raw = (q_params.get("pinned") or "").strip().lower()
     pinned_f: bool | None = None
@@ -2340,7 +2347,8 @@ async def get_job_route(request: web.Request) -> web.Response:
     proj = db.get_project(job_pid, include_secrets=False)
     if job_pid != DEFAULT_PROJECT_ID and not proj:
         return err(404, "not_found", "项目不存在")
-    if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=True):
+    touch = _touch_project_on_read(request)
+    if proj and not request.app[VAULT].is_unlocked(_vault_skey(request), proj, touch=touch):
         return err(423, "project_locked", "该项目已锁定")
     return web.json_response(_decrypt_jobs_for_session(request, [job])[0])
 
@@ -2541,11 +2549,12 @@ async def archive_asset_route(request: web.Request) -> web.StreamResponse:
     if asset_pid != DEFAULT_PROJECT_ID and not proj:
         return err(404, "not_found", "项目不存在")
     is_protected = bool(proj and proj.get("mode") in ("passcode", "vault"))
-    if proj and not vault.is_unlocked(skey, proj, touch=True):
+    touch = _touch_project_on_read(request)
+    if proj and not vault.is_unlocked(skey, proj, touch=touch):
         return err(423, "project_locked", "该项目已锁定")
 
     is_enc = bool(asset.get("encrypted"))
-    dek = vault.get_read_dek(skey, proj, touch=True) if is_enc else None
+    dek = vault.get_read_dek(skey, proj, touch=touch) if is_enc else None
     if is_enc and not dek:
         return err(423, "project_locked", "该项目已锁定")
 
@@ -2648,11 +2657,12 @@ async def archive_thumb_route(request: web.Request) -> web.StreamResponse:
     if asset_pid != DEFAULT_PROJECT_ID and not proj:
         return err(404, "not_found", "项目不存在")
     is_protected = bool(proj and proj.get("mode") in ("passcode", "vault"))
-    if proj and not vault.is_unlocked(skey, proj, touch=True):
+    touch = _touch_project_on_read(request)
+    if proj and not vault.is_unlocked(skey, proj, touch=touch):
         return err(423, "project_locked", "该项目已锁定")
 
     is_enc = bool(asset.get("encrypted"))
-    dek = vault.get_read_dek(skey, proj, touch=True) if is_enc else None
+    dek = vault.get_read_dek(skey, proj, touch=touch) if is_enc else None
     if is_enc and not dek:
         return err(423, "project_locked", "该项目已锁定")
 
@@ -3039,7 +3049,8 @@ async def notifications_test_route(request: web.Request) -> web.Response:
 
 async def catch_all(request: web.Request) -> web.StreamResponse:
     s = request.app[SESSION]
-    s.touch()
+    if not is_progress_socket(request):
+        s.touch()
     if request.path in ("/", "/index.html") and request.query.get("embed") != "1":
         if request.app[SETTINGS].auto_stop.wake_on_visit and s.machine.state == State.SLEEPING:
             res_w = await s.wake(None, by=_ident(request).email, ip=get_client_ip(request))

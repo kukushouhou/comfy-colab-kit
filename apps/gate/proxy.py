@@ -25,7 +25,7 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 #: never forward the user's Access credentials to the backend
 STRIP_REQ = {"cf-access-jwt-assertion", "cf-access-authenticated-user-email", "cookie", "authorization",
              "cf-connecting-ip", "x-forwarded-for", "cf-ray", "cf-ipcountry", "cf-visitor"}
-OVERLAY_TAG = f'<script src="/_gate/static/overlay.js?v={__version__}-studio-load" defer></script>'
+OVERLAY_TAG = f'<script src="/_gate/static/overlay.js?v={__version__}-progress" defer></script>'
 KIT_INIT_PATH = "/extensions/kit_heartbeat/kit.js"
 
 
@@ -47,6 +47,12 @@ def inject_overlay(html: str) -> str:
         return html
     i = html.lower().rfind("</body>")
     return html[:i] + OVERLAY_TAG + html[i:] if i >= 0 else html + OVERLAY_TAG
+
+
+def is_progress_socket(req: web.Request) -> bool:
+    # An automatic reconnect is not a request to extend the idle deadline.
+    return (req.path in ("/ws", "/api/ws") and req.headers.get("Upgrade", "").lower() == "websocket"
+            and bool(req.query.get("clientId")))
 
 
 class Proxy:
@@ -192,7 +198,8 @@ class Proxy:
             return {"ok": False, "status": 0, "error": str(e)}
 
     async def handle(self, req: web.Request, *, session_key: str = "") -> web.StreamResponse:
-        self.on_activity()
+        if not is_progress_socket(req):
+            self.on_activity()
         if req.headers.get("Upgrade", "").lower() == "websocket":
             return await self._ws(req, session_key=session_key)
         c = await self.client()
@@ -255,11 +262,26 @@ class Proxy:
         try:
             # aiohttp builds its own handshake; forwarding the client's Sec-WebSocket-* headers duplicates them
             hdrs = {k: v for k, v in self._headers(req).items() if not k.lower().startswith("sec-websocket")}
-            async with c.ws_connect(url, headers=hdrs, heartbeat=30, max_msg_size=0) as ws_back:
+            # A tunnel can accept TCP but never answer the upgrade. Limit only
+            # the handshake, so the editor can retry even during a long render.
+            async with asyncio.timeout(15):
+                ws_back = await c.ws_connect(url, headers=hdrs, heartbeat=30, max_msg_size=0)
+            try:
                 async def pump(src, dst, is_client):
+                    first = is_client and is_progress_socket(req)
                     async for msg in src:
                         if is_client:
-                            self.on_activity()
+                            # The native client sends feature_flags on every open.
+                            hello = False
+                            if first and msg.type == aiohttp.WSMsgType.TEXT:
+                                first = False
+                                try:
+                                    obj = json.loads(msg.data)
+                                    hello = isinstance(obj, dict) and obj.get("type") == "feature_flags"
+                                except ValueError:
+                                    pass  # Non-JSON frames are still proxied unchanged.
+                            if not hello:
+                                self.on_activity()
                         if msg.type == aiohttp.WSMsgType.TEXT:
                             await dst.send_str(msg.data)
                         elif msg.type == aiohttp.WSMsgType.BINARY:
@@ -268,10 +290,17 @@ class Proxy:
                             break
                 tasks = [asyncio.create_task(pump(ws_client, ws_back, True)),
                          asyncio.create_task(pump(ws_back, ws_client, False))]
-                _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for t in pending:
-                    t.cancel()
-        except aiohttp.ClientError as e:
+                try:
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for t in tasks:
+                        t.cancel()
+                    # Either side can reset mid-write. The upgrade has already
+                    # succeeded, so finish both pumps and close, never send HTTP again.
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                await ws_back.close()
+        except (aiohttp.ClientError, TimeoutError) as e:
             log.warning("backend ws failed: %s", e)
         finally:
             self._ws_clients.discard(ws_entry)

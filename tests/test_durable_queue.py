@@ -84,9 +84,22 @@ class FakeComfyBackend:
         app.router.add_get("/api/history", self._history_all)
         app.router.add_get("/view", self._view)
         app.router.add_post("/interrupt", self._interrupt)
+        self._add_sockets(app)
         self._server = TestServer(app)
         await self._server.start_server()
         return self
+
+    def _add_sockets(self, app: web.Application) -> None:
+        async def connected(req):
+            ws = web.WebSocketResponse()
+            await ws.prepare(req)
+            await ws.send_json({"type": "status", "data": {"sid": req.query.get("clientId")}})
+            async for _ in ws:
+                pass
+            return ws
+
+        app.router.add_get("/ws", connected)
+        app.router.add_get("/api/ws", connected)
 
     async def close(self) -> None:
         for t in self._tasks:

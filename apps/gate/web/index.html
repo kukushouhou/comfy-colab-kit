@@ -2749,9 +2749,28 @@ function render(){
   }
   const targetUrl=`/?embed=1&p=${encodeURIComponent(curP||"kit")}&t=${Date.now()}`;
   const needFrameReload=!frame.src||frame.src==="about:blank"||!frame.src.includes("embed=1")||(curP&&render.mountedProfile&&render.mountedProfile!==curP);
+  const editorScope=JSON.stringify([S.session_started,curP,projectState.activeId]);
   if(needFrameReload){
+   // ComfyUI uses window.name as its WebSocket clientId, including on
+   // reconnect. Give this editor its own id before the first handshake.
+   const restoring=performance.getEntriesByType("navigation")[0]?.type==="reload";
+   // A newly opened tab can inherit sessionStorage. Only an actual reload
+   // in the same project and GPU session should reclaim this connection.
+   const saved=restoring&&sessionStorage.getItem("kit.editor.scope")===editorScope&&sessionStorage.getItem("kit.editor.id");
+   const id=saved&&/^kit-ws-[0-9a-f]{32}$/.test(saved)?saved:
+    "kit-ws-"+Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,"0")).join("");
+   // An iframe's name attribute does not rename its existing browsing context.
+   frame.contentWindow.name=id;
+   render.editorId=id;
    frame.src=targetUrl;
    render.mountedProfile=curP||"";
+  }
+  // A project can change without navigating the editor. Remember the current
+  // tab's active scope, never a connection from another open tab.
+  if(render.editorId&&(needFrameReload||render.editorScope!==editorScope)){
+   sessionStorage.setItem("kit.editor.id",render.editorId);
+   sessionStorage.setItem("kit.editor.scope",editorScope);
+   render.editorScope=editorScope;
   }
   document.title=`ComfyUI · ${curP||"Kit"}`;
 
@@ -2965,6 +2984,7 @@ function connect(){
  }
  const es=new EventSource("/_gate/events?cid="+encodeURIComponent(cid)+"&since="+logCursor);
  activeEventSource=es;
+ let resuming=false;
  es.addEventListener("state",e=>{
   const j=JSON.parse(e.data);
   if(j.state!==lastSt){
@@ -2972,6 +2992,20 @@ function connect(){
   }
   // Keep lock expiry visible without reloading cards or rescanning storage on heartbeats.
   applyGateStatus(j);
+  if(resuming&&es===activeEventSource){
+   resuming=false;
+   // A locked or sleeping workspace is cleared and fetched anew on entry.
+   if(S?.state==="ready"&&!S.private_task_gate?.locked){
+    window.kitStudio?.onJobEvent();
+    // Moves and deletions can be missed during the gap, even off the
+    // first page. Reconcile the visible range without losing scroll position.
+    archiveProjectCache.clear();
+    if(archiveModal?.open){
+     archiveInvalidated=true;
+     scheduleArchiveRefresh();
+    }
+   }
+  }
  });
  es.addEventListener("progress",e=>{if(S){S.progress=JSON.parse(e.data);render()}});
  es.addEventListener("job",e=>scheduleArchiveRefresh(JSON.parse(e.data)));
@@ -2982,7 +3016,7 @@ function connect(){
   if(window.kitStudio)window.kitStudio.onNotifyEvent(JSON.parse(e.data));
  });
  es.addEventListener("log",e=>{logCursor++;log(JSON.parse(e.data));});
- es.onerror=()=>{$("sub").textContent=t("reconnecting")}}
+ es.onerror=()=>{resuming=true;$("sub").textContent=t("reconnecting")}}
 
 // Archive & Queue + Lightbox Modals
 function enableDialogLightDismissFallback(dlg){
@@ -4238,14 +4272,19 @@ function archiveColumns(grid){
  return columns;
 }
 
-function setArchiveCover(wrap,asset,video){
+function previewSource(url,passive){
+ return passive&&url?.startsWith("/_gate/archive/")?url+(url.includes("?")?"&":"?")+"progress_sync=1":url;
+}
+
+function setArchiveCover(wrap,asset,video,passive){
  const img=document.createElement("img");
+ const full=previewSource(resolveAssetUrl(asset),passive);
  img.alt=asset.filename||"";
  img.decoding="async";
  img.onerror=()=>{
   // Invalid video covers must never cause a grid of original video downloads.
-  if(!video&&img.src!==new URL(resolveAssetUrl(asset),location.href).href){
-   img.src=resolveAssetUrl(asset);
+  if(!video&&img.src!==new URL(full,location.href).href){
+   img.src=full;
    return;
   }
   const placeholder=document.createElement("div");
@@ -4255,7 +4294,7 @@ function setArchiveCover(wrap,asset,video){
   if(card)card._signature=null;
   img.replaceWith(placeholder);
  };
- const url=asset.thumb_url||(video?"":resolveAssetUrl(asset));
+ const url=previewSource(asset.thumb_url,passive)||(video?"":full);
  wrap.appendChild(img);
  if(!url){img.onerror();return;}
  if(archThumbObserver){img.dataset.thumb=url;archThumbObserver.observe(img);}
@@ -4312,7 +4351,7 @@ function pruneHiddenArchiveSelection(visibleJobs){
  return [...archiveState.selected];
 }
 
-function renderArchiveGrid(appended=null){
+function renderArchiveGrid(appended=null,passive=false){
  const grid=$("arch-grid");
  const gate=$("arch-lock-gate");
  if(!grid)return;
@@ -4448,7 +4487,7 @@ function renderArchiveGrid(appended=null){
   const isVid=isVideoOutput(out0);
   const isAud=isAudioOutput(out0);
   mediaWrap.style.setProperty("--cover-ratio",ratio);
-  if(!isAud)setArchiveCover(mediaWrap,out0,isVid);
+  if(!isAud)setArchiveCover(mediaWrap,out0,isVid,passive);
   else mediaWrap.innerHTML=`<div class="arch-placeholder">${SVG_PLACEHOLDER_DEFAULT}<span>${escapeHtml(out0.filename||"Audio")}</span></div>`;
 
   const badgeTl=document.createElement("div");
@@ -4571,7 +4610,7 @@ function resetArchiveQuery(){
  renderArchiveGrid();
 }
 
-async function loadArchiveJobs(append=false){
+async function loadArchiveJobs(append=false,passive=false){
  const cur=getSelectedArchiveProject();
  const pid=cur?.id||"default";
  if(cur&&!cur.unlocked){
@@ -4593,6 +4632,7 @@ async function loadArchiveJobs(append=false){
  let appended=null;
  const depth=append?48:Math.max(48,archiveState.jobs.length);
  const params=new URLSearchParams({project_id:pid,tab:archiveState.tab,type:archiveState.mediaType,limit:Math.min(depth,200)});
+ if(passive)params.set("progress_sync","1");
  if(archiveState.profile)params.set("profile",archiveState.profile);
  if(archiveState.q)params.set("q",archiveState.q);
  if(append){
@@ -4605,6 +4645,7 @@ async function loadArchiveJobs(append=false){
   // Reconcile the entire visited range on a real mutation. Never concatenate a
   // cached tail: an older item may have moved to a project this session cannot see.
   const batch=data.items;
+  if(!Array.isArray(batch))throw new Error("Incomplete media list");
   while(!append&&data.next&&batch.length<depth){
    params.set("before",data.next[0]);
    params.set("before_id",data.next[1]);
@@ -4612,6 +4653,7 @@ async function loadArchiveJobs(append=false){
    params.set("limit",Math.min(depth-batch.length,200));
    const chunk=await api("/_gate/archive/media?"+params);
    if(!isCurrent()||key!==currentArchiveKey())return;
+   if(!Array.isArray(chunk.items))throw new Error("Incomplete media list");
    batch.push(...chunk.items);
    data.next=chunk.next;
   }
@@ -4673,7 +4715,7 @@ async function loadArchiveJobs(append=false){
     archScroll.getBoundingClientRect().left+32,archScroll.getBoundingClientRect().top+32
    )?.closest(".arch-card");
    const top=anchor&&anchor.getBoundingClientRect().top;
-   renderArchiveGrid(appended);
+   renderArchiveGrid(appended,passive);
    if(anchor?.isConnected)archScroll.scrollTop+=anchor.getBoundingClientRect().top-top;
    resumeArchiveRefresh();
   }
@@ -4717,7 +4759,7 @@ function scheduleArchiveRefresh(change){
    return;
   }
   pendingArchiveRefresh=archiveInvalidated=false;
-  loadArchiveJobs();
+  loadArchiveJobs(false,true);
  },250);
 }
 
@@ -5424,6 +5466,6 @@ setInterval(()=>{
 },10000);
 </script>
 <script src="/_gate/static/h3.js?v=0.10.15"></script>
-<script src="/_gate/static/studio.js?v=0.10.15"></script>
+<script src="/_gate/static/studio.js?v=0.10.16"></script>
 </body>
 </html>

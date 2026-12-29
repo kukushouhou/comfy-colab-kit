@@ -811,6 +811,7 @@ class JobManager:
         self._history_unavailable = False
         self._backup_task: asyncio.Task | None = None
         self._db_dirty: bool = False
+        self._db_revision = 0
         self._stopped: bool = False
         self._last_state: State = session.machine.state
         self._move_state: dict[str, Any] | None = None
@@ -1083,6 +1084,7 @@ class JobManager:
 
     # ── DB hot backup ─────────────────────────────────────────────────────────
     def mark_db_dirty(self) -> None:
+        self._db_revision += 1
         self._db_dirty = True
         if self._stopped:
             return
@@ -1096,9 +1098,11 @@ class JobManager:
     async def _debounced_backup(self) -> None:
         try:
             delay = self.settings.db_backup_debounce_s
-            if delay > 0:
-                await asyncio.sleep(delay)
-            await self.backup_now()
+            while self._db_dirty and not self._stopped:
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if not (await self.backup_now())["ok"]:
+                    break  # Leave failed saves dirty for the next change or shutdown.
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -1106,6 +1110,7 @@ class JobManager:
 
     async def backup_now(self) -> dict[str, Any]:
         async with self._backup_lock:
+            revision = self._db_revision
             snap_path = Path(self.settings.state_dir) / f"gate.db.snap.{uuid4().hex[:8]}.tmp"
             snap_fut: asyncio.Future[Any] | None = None
             try:
@@ -1117,7 +1122,9 @@ class JobManager:
                     "counts": self.db.count_jobs_by_status(),
                 }
                 ok = await self.store.backup_db(snap_path, meta)
-                if ok:
+                # A dispatch snapshot can finish uploading after the job has
+                # already been archived. Only acknowledge the captured revision.
+                if ok and revision == self._db_revision:
                     self._db_dirty = False
                 return {"ok": ok, "backend": self.store.backend_name, "meta": meta}
             finally:
@@ -3445,7 +3452,12 @@ class JobManager:
             dispatch_pid = _canonical_uuid(None if job.get("comfy_prompt_id") else job.get("client_prompt_id"))
             # Persist the association before sending. A lost receipt must not cause a
             # private result to be imported into the default project as an unknown job.
-            self.db.update_job_status(job_id, "running", comfy_prompt_id=dispatch_pid)
+            assigned = self.db.update_job_status(job_id, "running", comfy_prompt_id=dispatch_pid)
+            self.mark_db_dirty()
+            if dispatch_pid != (job.get("comfy_prompt_id") or job.get("client_prompt_id")):
+                # A slow input restore can let the UI read the old attempt id
+                # from the first running event. Resync before progress arrives.
+                self._publish_job_event(assigned)
             payload: dict[str, Any] = {
                 "prompt": prompt_to_send,
                 "prompt_id": dispatch_pid,
@@ -3510,7 +3522,9 @@ class JobManager:
                 return
             comfy_pid = str((p_out or {}).get("prompt_id") or dispatch_pid)
             if comfy_pid != dispatch_pid:
-                self.db.update_job_status(job_id, "running", comfy_prompt_id=comfy_pid)
+                assigned = self.db.update_job_status(job_id, "running", comfy_prompt_id=comfy_pid)
+                self.mark_db_dirty()
+                self._publish_job_event(assigned)
 
             # Step C: Poll /history/{comfy_pid}
             missing_from_queue_streak = 0

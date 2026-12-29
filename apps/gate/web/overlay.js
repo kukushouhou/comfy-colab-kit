@@ -17,7 +17,7 @@
     if (event.target?.tagName === "SCRIPT" || event.error) editorFailed = true;
   }, true);
   let graphInstall = Promise.resolve();
-  let apiBound = false;
+  let apiBound = null;
   let currentExecNodeId = "";
   let currentPromptId = "";
 
@@ -83,12 +83,12 @@
   }
 
   function bindApiEvents() {
-    if (apiBound) return;
     const api = comfyApi();
-    if (!api || typeof api.addEventListener !== "function") return;
-    apiBound = true;
+    if (!api || apiBound === api || typeof api.addEventListener !== "function") return;
+    apiBound = api;
     for (const evName of ["progress", "progress_state", "executing", "executed", "execution_start", "execution_error", "status"]) {
       api.addEventListener(evName, (ev) => {
+        if (api !== apiBound) return;
         const detail = ev?.detail ?? null;
         if (evName === "execution_start") {
           currentPromptId = typeof detail === "object" && detail !== null ? String(detail.prompt_id || "") : "";
@@ -199,6 +199,7 @@
       });
     }
     api.addEventListener("b_preview", (ev) => {
+      if (api !== apiBound) return;
       const blob = ev?.detail;
       if (blob instanceof Blob) {
         notifyParent("comfy_preview_blob", {
@@ -1247,7 +1248,9 @@
 
       const api = comfyApi();
       const body = {
-        client_id: api?.clientId || sessionStorage.getItem("kit.client_id") || undefined,
+        // The parent event stream's id has no ComfyUI socket. Use only the
+        // identity that the native editor actually supplied on /ws.
+        client_id: api?.clientId || window.name || undefined,
         workflow_id: activeWorkflowId || undefined,
         disable_enhancer: Boolean(options.disableEnhancer) || undefined,
         prompt: compiled.output,
@@ -1282,6 +1285,19 @@
   };
 
   window.__kitBridge = bridge;
+  bindApiEvents();
+
+  // When the browser comes back online a half-open socket can still look
+  // connected. Let ComfyUI recreate it without changing the graph or job.
+  function resumeConnection() {
+    bindApiEvents();
+    const api = comfyApi();
+    if (api?.socket?.readyState === 1 && typeof api.reconnectSocket === "function") {
+      Promise.resolve(api.reconnectSocket()).catch(() => {}); // Native close handling still retries.
+    }
+  }
+  window.addEventListener?.("online", resumeConnection);
+  window.addEventListener?.("pageshow", e => { if (e.persisted) resumeConnection(); });
 
   async function openDefault() {
     if (defaultOpened) return;
@@ -1293,7 +1309,10 @@
     bindApiEvents();
     defaultOpened = true;
     try {
-      const info = await (await fetch("/kit/info", { cache: "no-store" })).json();
+      // A reload may have missed the native socket's first progress_state.
+      const sid = comfyApi()?.clientId || window.name;
+      const headers = /^kit-ws-[a-f0-9]{32}$/.test(sid) ? { "X-Kit-Progress": sid } : {};
+      const info = await (await fetch("/kit/info", { cache: "no-store", headers })).json();
       if (info?.default_workflow) {
         const wfId = String(info.default_workflow).replace(/\.json$/i, "");
         let wf = await fetchWorkflowJson(info.default_workflow);

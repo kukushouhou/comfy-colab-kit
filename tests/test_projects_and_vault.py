@@ -226,6 +226,17 @@ async def test_vault_zero_plaintext_at_rest_vs_passcode_plaintext_files(tmp_path
                 assert b"WEBP" not in data
 
             # 3. Unlocked session reads decrypted prompt, PNG output, and WebP thumbnail from RAM
+            before_sync = dict(app[VAULT]._session_unlocks)
+            resumed = await client.get(f"/_gate/jobs?project_id={vt_id}&progress_sync=1")
+            record = (await resumed.json())["jobs"][0]
+            assert record["prompt_text"] == secret_prompt
+            detail = await client.get(f"/_gate/jobs/{record['id']}?progress_sync=1")
+            assert (await detail.json())["prompt_text"] == secret_prompt
+            assert (await client.get(f"/_gate/archive/media?project_id={vt_id}&progress_sync=1")).status == 200
+            for kind in ("assets", "thumbs"):
+                media = await client.get(f"/_gate/archive/{kind}/{record['outputs'][0]['id']}?progress_sync=1")
+                assert media.status == 200 and await media.read()
+            assert app[VAULT]._session_unlocks == before_sync
             jobs_r = await client.get(f"/_gate/jobs?project_id={vt_id}")
             assert jobs_r.status == 200
             jobs_list = (await jobs_r.json())["jobs"]
@@ -1065,6 +1076,7 @@ async def test_private_gpu_task_gate_blocks_other_browsers_ws_and_masks_locked_c
 
                 # Open a live WebSocket from Browser B before Browser A switches to private project
                 ws_b = await sess_b.ws_connect(f"{base}/ws")
+                assert (await ws_b.receive_json(timeout=3))["type"] == "status"
                 assert not ws_b.closed
 
                 # 2. Browser A creates & activates a private project while holding the GPU
@@ -1114,6 +1126,7 @@ async def test_private_gpu_task_gate_blocks_other_browsers_ws_and_masks_locked_c
                     f"{base}/?embed=1",
                     f"{base}/_gate/projects",
                     f"{base}/_gate/jobs",
+                    f"{base}/_gate/jobs?progress_sync=1",
                     f"{base}/_gate/archive/library",
                     f"{base}/_gate/profiles",
                     f"{base}/history",

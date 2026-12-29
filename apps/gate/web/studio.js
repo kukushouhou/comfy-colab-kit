@@ -7577,21 +7577,26 @@
   }
 
   // ── Easy Mode: Hero Preview Stage + Horizontal Output History Filmstrip ──
-  async function refreshEasyJobs(invalidate = false) {
+  async function refreshEasyJobs(invalidate = false, passive = false) {
     const projId = currentActiveProjectId();
     const reqSeq = (st._jobsReqSeq || 0) + 1;
     st._jobsReqSeq = reqSeq;
     try {
       const activePid = currentStatus()?.profile || "";
       const params = new URLSearchParams({ limit: "40", project_id: projId });
+      if (passive) params.set("progress_sync", "1");
       if (activePid) params.set("profile", activePid);
       const res = await gateApi(`/_gate/jobs?${params.toString()}`);
       if (reqSeq !== st._jobsReqSeq || projId !== currentActiveProjectId() || currentStatus()?.private_task_gate?.locked) return;
-      st.jobs = Array.isArray(res.jobs) ? res.jobs : [];
-      renderStageAndFilmstrip();
+      // A truncated response is not evidence of an empty queue.
+      if (!Array.isArray(res.jobs)) throw new Error("Incomplete job list");
+      st.jobs = res.jobs;
+      st._missedJobUpdate = false;
+      renderStageAndFilmstrip(false, passive);
     } catch (err) {
       if (reqSeq !== st._jobsReqSeq || projId !== currentActiveProjectId() || currentStatus()?.private_task_gate?.locked) return;
-      if (err && err.status === 423) {
+      if (err && [403, 404, 423].includes(err.status)) {
+        st._missedJobUpdate = false;
         st.jobs = [];
         st.selectedJobId = "";
         st._filmstripSig = "";
@@ -7601,6 +7606,8 @@
         // A hidden project's notification doesn't invalidate unrelated history.
         st._initialJobsFetched = false;
         window.showToast?.(isZh() ? "作品列表加载失败，请刷新。" : "Refresh to reload the media list.");
+      } else {
+        st._missedJobUpdate = true;
       }
     }
   }
@@ -8116,8 +8123,8 @@
     // when a private task locks the gate), while ComfyUI binary `b_preview` frames carry no `prompt_id`;
     // keeping the `!st.livePreviewPid` fallback preserves live preview immediately after a mid-run page refresh.
     if (!st.livePreviewPid) return st.livePreviewUrl;
+    if (job.comfy_prompt_id) return st.livePreviewPid === job.comfy_prompt_id ? st.livePreviewUrl : "";
     if (
-      (job.comfy_prompt_id && st.livePreviewPid === job.comfy_prompt_id) ||
       (job.client_prompt_id && st.livePreviewPid === job.client_prompt_id) ||
       st.livePreviewPid === job.id
     ) {
@@ -8340,7 +8347,7 @@
     const reqSeq = (st._jobPipelineSeq[jobId] || 0) + 1;
     st._jobPipelineSeq[jobId] = reqSeq;
     st._fetchingJobPipelines.add(jobId);
-    gateApi(`/_gate/jobs/${encodeURIComponent(jobId)}`)
+    gateApi(`/_gate/jobs/${encodeURIComponent(jobId)}?progress_sync=1`)
       .then((full) => {
         if (
           reqEpoch !== (st._pipelineReqEpoch || 0) ||
@@ -8430,8 +8437,9 @@
 
   function getLiveExecForJob(job) {
     if (!job || job.status !== "running") return null;
-    if (job.comfy_prompt_id && st.liveExecByPid[job.comfy_prompt_id]) {
-      return st.liveExecByPid[job.comfy_prompt_id];
+    if (job.comfy_prompt_id) {
+      // On retry the stable handle can still point at a finished attempt.
+      return st.liveExecByPid[job.comfy_prompt_id] || null;
     }
     if (job.client_prompt_id && st.liveExecByPid[job.client_prompt_id]) {
       return st.liveExecByPid[job.client_prompt_id];
@@ -8842,7 +8850,8 @@
     });
   }
 
-  function renderStageAndFilmstrip(progressOnly = false) {
+  function renderStageAndFilmstrip(progressOnly = false, passive = false) {
+    const preview = url => passive ? window.previewSource(url, true) : url;
     const heroEl = $("easy-hero-viewport");
     const stripEl = $("easy-filmstrip");
     const fnameEl = $("easy-stage-fname");
@@ -8912,8 +8921,8 @@
         const out0 = outs[0];
         if (!out0) return;
         const isVid = isVideoMimeOrName(out0.mime, out0.filename);
-        const fullSrc = out0.url || `/_gate/archive/assets/${encodeURIComponent(out0.id)}`;
-        const thumbSrc = out0.thumb_url || (isVid || out0.has_thumb ? `/_gate/archive/thumbs/${encodeURIComponent(out0.id)}` : fullSrc);
+        const fullSrc = preview(out0.url || `/_gate/archive/assets/${encodeURIComponent(out0.id)}`);
+        const thumbSrc = preview(out0.thumb_url || (isVid || out0.has_thumb ? `/_gate/archive/thumbs/${encodeURIComponent(out0.id)}` : "")) || fullSrc;
         filmParts.push(`
           <button type="button" class="easy-thumb-btn ${isSel ? "active" : ""}" data-job-id="${esc(hj.id)}" data-out-idx="0" title="${esc(out0.filename || "")}">
             ${isVid
@@ -9226,14 +9235,14 @@
     heroEl.dataset.zoomAssetTitle = `${out.filename || "output"}${metaEl?.textContent ? ` · ${metaEl.textContent}` : ""}`;
 
     const player = isVid && heroEl.querySelector("video");
-    if (player && player.getAttribute("src") === assetUrl) {
+    if (player && (player.getAttribute("src") === assetUrl || player.getAttribute("src") === assetUrl + "?progress_sync=1")) {
       // Refresh banners without restarting playback on every status update.
       heroEl.querySelectorAll(".easy-live-overlay,.easy-warn-overlay").forEach((el) => el.remove());
       if (warnBanner || liveBanner) heroEl.insertAdjacentHTML("beforeend", warnBanner + liveBanner);
     } else {
       heroEl.innerHTML = (isVid
-        ? `<video src="${esc(assetUrl)}" controls playsinline loop preload="${curJob.workflow_id === "h3-continue" ? "metadata" : "none"}" ${out.thumb_url ? `poster="${esc(out.thumb_url)}"` : ""}></video>`
-        : `<img class="easy-zoom-img" src="${esc(assetUrl)}" alt="${esc(out.filename || "")}">`) + zoomBarHtml + warnBanner + liveBanner;
+        ? `<video src="${esc(preview(assetUrl))}" controls playsinline loop preload="${curJob.workflow_id === "h3-continue" ? "metadata" : "none"}" ${out.thumb_url ? `poster="${esc(preview(out.thumb_url))}"` : ""}></video>`
+        : `<img class="easy-zoom-img" src="${esc(preview(assetUrl))}" alt="${esc(out.filename || "")}">`) + zoomBarHtml + warnBanner + liveBanner;
     }
 
     if (isVid && curJob.workflow_id === "h3-continue" && metaEl) {
@@ -10324,6 +10333,7 @@
   }
 
   function resetProfileStudioState() {
+    st._missedJobUpdate = false;
     st.preparedBridge = st.replacedBridge = st.plainLoading = null;
     st.formProject = "";
     st.plainIsolating = false;
@@ -10585,6 +10595,10 @@
           }
         }
         renderOnDemandFetchUi();
+        if (st._missedJobUpdate) {
+          st._missedJobUpdate = false;
+          refreshEasyJobs(false, true);
+        }
         if (st.mode === "easy") {
           if (!st.widgets.length && preparingStudio()) syncEasyFormFromBridge();
           else if (curFetching > 0 || fetchJustEnded || modelsNewlyReady) renderWorkflowTabs();
@@ -10616,6 +10630,7 @@
       }
     },
     onProjectChanged() {
+      st._missedJobUpdate = false;
       $("easy-fs-close")?.click();
       $("easy-fs-img")?.removeAttribute("src");
       st._workflowPick = null;
@@ -10694,8 +10709,8 @@
       }
     },
     onJobEvent() {
-      if (currentStatus()?.state === "ready") {
-        refreshEasyJobs();
+      if (currentStatus()?.state === "ready" && !currentStatus()?.private_task_gate?.locked) {
+        refreshEasyJobs(false, true);
       }
     },
     onNotifyEvent(payload) {
@@ -10724,7 +10739,7 @@
       st._libraryRefreshTimer = setTimeout(() => {
         if (currentStatus()?.private_task_gate?.locked) return;
         if (st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0) refreshAssetLibrary();
-        if (st._refreshMovedJobs && currentStatus()?.state === "ready") refreshEasyJobs(true);
+        if (st._refreshMovedJobs && currentStatus()?.state === "ready") refreshEasyJobs(true, true);
         st._refreshMovedJobs = false;
       }, 200);
     },
