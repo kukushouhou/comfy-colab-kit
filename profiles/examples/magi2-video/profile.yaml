@@ -4,8 +4,8 @@
 id: magi2-video
 family: MAGI-2
 vendor: Sand AI
-title: MAGI-2 482B 省空间版
-short_title: QTIP 1.5-bit 省空间版
+title: MAGI-2 482B 省显存版
+short_title: 省显存版
 quant: QTIP-1.5
 description: 4820亿 MoE 原生有声视频 · 6步 DMD2 加速 · 文生/首帧/主体参考 · 需大磁盘与至少 24GB 显存
 accelerator: A100
@@ -308,7 +308,7 @@ app_default: magi2-t2v-6step
 variants:
 - id: magi2-video-qtip2
   title: MAGI-2 482B 标准版
-  short_title: QTIP 2-bit 标准版
+  short_title: 标准版
   quant: QTIP-2
   description: 4820亿 MoE QTIP 2-bit 单文件（127.84 GB）· 更高画质 · 推荐 A100 / G4 / H100
   accelerator: A100

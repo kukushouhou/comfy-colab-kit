@@ -855,10 +855,10 @@ variants:
     fun-controlnet-union: fun-controlnet-union-2-0-bf16
   model_aliases_by_gpu: {}
 - id: minimax-h3-video-singularity-v3
-  title: MiniMax-H3-Video Singularity V3 版
-  short_title: Singularity V3 版
+  title: MiniMax-H3-Video 电影动作版
+  short_title: 电影动作版
   quant: INT8
-  description: 社区新版 Singularity V3 精简 INT8 融合底模 · 双声道有声 · 主体参考 / 首帧 / 角色替换 · 至少 40GB 显存
+  description: 强化打斗动作、电影光影与模糊参考图细节（Singularity V3）· 双声道有声 · 至少 40GB 显存
   accelerator: A100
   high_mem: true
   fallback_accelerators:
@@ -868,10 +868,10 @@ variants:
     dit-triprism-int8: dit-singularity-v3-int8
   model_aliases_by_gpu: {}
 - id: minimax-h3-video-singularity-v3-heretic
-  title: MiniMax-H3-Video Singularity V3 低审查版
-  short_title: Singularity V3 低审查版
+  title: MiniMax-H3-Video 电影动作低审查版
+  short_title: 电影动作低审查版
   quant: INT8
-  description: Ultra-Heretic 低审查 32B 视觉编码器 + Singularity V3 精简 INT8 融合底模 · 至少 40GB 显存
+  description: 低审查 32B 视觉编码器 + 电影动作融合底模（Singularity V3）· 强化打斗与光影细节 · 至少 40GB 显存
   accelerator: A100
   high_mem: true
   fallback_accelerators:
