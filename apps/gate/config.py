@@ -157,6 +157,7 @@ class Settings:
         "profiles/examples/ltx-video",
         "profiles/examples/ltx25-video",
         "profiles/examples/hunyuan-video",
+        "profiles/examples/magi2-video",
         "profiles/examples/pan2-video",
         "profiles/examples/seedvr2-upscale",
         "profiles/examples/sd-latest",

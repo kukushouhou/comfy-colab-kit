@@ -172,6 +172,24 @@ models:
   license: Apache-2.0
   sha256: eb05383cb4b71228bbeb959f4468431a93ab25d0399054b317f399be114d08f9
   size_gb: 30.54
+- id: wan22-s2v-14b-fp8
+  dest: diffusion_models/wan2.2_s2v_14B_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_s2v_14B_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: 140e75af5534ac3d91e710d9df756f7032addd64b341ba2c1c70e3e6da9aa216
+  size_gb: 15.27
+- id: wan22-s2v-14b-bf16
+  dest: diffusion_models/wan2.2_s2v_14B_bf16.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/diffusion_models/wan2.2_s2v_14B_bf16.safetensors
+  license: Apache-2.0
+  sha256: a61c103c1e0118123a222af1b8bbd0bc5d6b6bda70e6b182c653c4a16908692e
+  size_gb: 30.35
+- id: wav2vec2-audio-encoder
+  dest: audio_encoders/wav2vec2_large_english_fp16.safetensors
+  url: hf://Comfy-Org/Wan-2.2/split_files/audio_encoders/wav2vec2_large_english_fp16.safetensors
+  license: Apache-2.0
+  sha256: f0017a43ea57ef6b3d4866be607844bbd8cada6d30966f7d70044ed0d63d3f9e
+  size_gb: 0.59
 workflows:
 - id: wan22-14b-i2v
   title: 首帧图生视频（Wan 2.2 14B 双专家 · 4步加速）
@@ -389,13 +407,53 @@ workflows:
       - 固定画面编号
     outputs:
     - 699
+- id: wan22-14b-s2v
+  title: 音频驱动说话/唱歌视频（Wan 2.2 S2V-14B · 4步加速）
+  short_title: 音频驱动 S2V
+  source: https://huggingface.co/Comfy-Org/Wan-2.2
+  license: MIT template; weights Apache-2.0 (Alibaba Wan Team)
+  file: workflows/official_video_wan2_2_14B_s2v.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_wan2_2_14B_s2v.json
+  upstream_sha256: f0ec22f94538a0f345e78997b65bb93d46faf909f9d61811bb93471516d60a7c
+  optional: true
+  models:
+  - wan22-s2v-14b-fp8
+  - wav2vec2-audio-encoder
+  - wan22-t2v-lora-high
+  - umt5-xxl-fp8
+  - wan21-vae
+  app:
+    inputs:
+    - - 52
+      - image
+      - 人物参考图 (Reference Image)
+    - - 58
+      - audio
+      - 驱动音频 (Audio)
+    - - 6
+      - text
+      - 提示词
+    - - 7
+      - text
+      - 反向提示词
+    - - 93
+      - width
+      - 视频宽度 (Width)
+    - - 93
+      - height
+      - 视频高度 (Height)
+    - - 3
+      - seed
+      - 随机种子 (Seed)
+    outputs:
+    - 113
 app_default: wan22-14b-i2v
 variants:
 - id: wan22-14b-fp16
   title: Wan 2.2 14B 满血高精版
   short_title: 14B 满血高精版
   quant: FP16
-  description: 无损 FP16 双专家 + 无损 BF16 Wan-Animate 2 + 无损 UMT5 FP16 · 至少 48GB 显存
+  description: 无损 FP16 双专家 + 无损 BF16 Wan-Animate 2 / S2V + 无损 UMT5 FP16 · 至少 48GB 显存
   accelerator: A100
   high_mem: true
   fallback_accelerators:
@@ -407,4 +465,5 @@ variants:
     wan22-t2v-high-fp8: wan22-t2v-high-fp16
     wan22-t2v-low-fp8: wan22-t2v-low-fp16
     wan-animate2-distill-int8: wan-animate2-distill-bf16
+    wan22-s2v-14b-fp8: wan22-s2v-14b-bf16
     umt5-xxl-fp8: umt5-xxl-fp16

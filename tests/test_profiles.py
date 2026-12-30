@@ -46,10 +46,10 @@ def test_examples_parse(path):
 def test_three_example_profiles():
     assert sorted(p.parent.name for p in EXAMPLES) == [
         "flux-klein", "flux-klein-9b", "hunyuan-video", "krea-2",
-        "longcat-avatar", "ltx-video", "ltx25-video", "ming-image",
-        "minimax-h3-image", "minimax-h3-video", "moss-image", "pan2-video",
-        "qwen-image", "sd-latest", "seedvr2-upscale", "sensenova-u1",
-        "wan-ltx-video", "wan22-14b", "z-image",
+        "longcat-avatar", "ltx-video", "ltx25-video", "magi2-video",
+        "ming-image", "minimax-h3-image", "minimax-h3-video", "moss-image",
+        "pan2-video", "qwen-image", "sd-latest", "seedvr2-upscale",
+        "sensenova-u1", "wan-ltx-video", "wan22-14b", "z-image",
     ]
 
 
@@ -342,6 +342,8 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         "minimax-h3-video-heretic-w4a8": ("MiniMax-H3-Video", "W4A8", 41.34, {"dit-triprism-w4a8", "te-heretic-int8", "sol-vae-int8", "video-vae-int8", "audio-vae"}),
         "minimax-h3-video-heretic": ("MiniMax-H3-Video", "INT8", 52.92, {"dit-triprism-int8", "te-heretic-int8", "sol-vae-fp16", "video-vae-fp16", "audio-vae"}),
         "minimax-h3-video-heretic-bf16": ("MiniMax-H3-Video", "BF16", 76.34, {"dit-triprism-int8", "te-heretic-bf16", "sol-vae-fp16", "video-vae-fp16", "audio-vae"}),
+        "minimax-h3-video-singularity-v3": ("MiniMax-H3-Video", "INT8", 42.9, {"dit-singularity-v3-int8", "q3vl-nvfp4", "sol-vae-fp16", "video-vae-fp16", "audio-vae"}),
+        "minimax-h3-video-singularity-v3-heretic": ("MiniMax-H3-Video", "INT8", 52.84, {"dit-singularity-v3-int8", "te-heretic-int8", "sol-vae-fp16", "video-vae-fp16", "audio-vae"}),
         "moss-image-w4a8": ("MOSS-Image", "W4A8", 21.98, {"sft-bf16", "te-w4a8", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
         "moss-image-bf16-full": ("MOSS-Image", "BF16", 33.12, {"sft-bf16", "te-bf16", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
         "moss-image-heretic": ("MOSS-Image", "W4A8", 21.98, {"sft-bf16", "te-heretic-w4a8", "vae", "deband-l37-41", "deband-l32-36", "lodestones-8step-as-lora", "akhaliq-4step-v2"}),
@@ -365,6 +367,17 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         "ming-image-bf16": ("Ming-Image", "BF16", 45.97, {"ming-design-bf16", "ming-ling-mini-int8", "ming-vae-bf16", "qwen38-27b-w4a8"}),
         "seedvr2-upscale-7b": ("SeedVR2", "INT8", 8.23, {"seedvr2-7b-int8", "seedvr2-ema-vae"}),
         "seedvr2-upscale-7b-fp16": ("SeedVR2", "FP16", 15.82, {"seedvr2-7b-fp16", "seedvr2-ema-vae"}),
+        "magi2-video-qtip2": (
+            "MAGI-2", "QTIP-2", 146.01,
+            {
+                "magi2-qtip-2bit", "magi2-audio-stats", "magi2-te-qwen35-27b",
+                "qwen35-27b-config", "qwen35-27b-tokenizer", "qwen35-27b-tokenizer-cfg",
+                "qwen35-27b-vocab", "qwen35-27b-merges", "qwen35-27b-chat-template",
+                "magi2-turbo-vae", "magi2-turbo-vae-cfg", "magi2-ear-vae",
+                "magi2-ear-vae-cfg", "magi2-ear-vae-model-cfg", "magi2-ear-vae-v2-cfg",
+                "magi2-dmd2-lora",
+            },
+        ),
     }
     for vid, (fam, quant, wake_gb, expected_core_ids) in expected_variants.items():
         assert vid in ok, vid

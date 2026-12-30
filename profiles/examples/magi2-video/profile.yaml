@@ -1,0 +1,320 @@
+# Sand AI MAGI-2 (482B MoE Audio-Video) profile for Colab A100-80G / G4 / H100 (primary) & L4 fallback.
+# Community ComfyUI nodes & workflows by alisson-anjos/MAGI-2-ComfyUI (MAGI Model Community License v1.0, referenced by pinned URL).
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: magi2-video
+family: MAGI-2
+vendor: Sand AI
+title: MAGI-2 482B 省空间版
+short_title: QTIP 1.5-bit 省空间版
+quant: QTIP-1.5
+description: 4820亿 MoE 原生有声视频 · 6步 DMD2 加速 · 文生/首帧/主体参考 · 需大磁盘与至少 24GB 显存
+accelerator: A100
+high_mem: true
+fallback_accelerators:
+- G4
+- H100
+- L4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: b123640
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '1.5'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.62.4
+model_aliases:
+  qtip_2bit_sharded: magi2-qtip-15-mix
+custom_nodes:
+- id: magi2-comfyui
+  url: https://github.com/alisson-anjos/MAGI-2-ComfyUI
+  ref: a92c0639ae37c652f9bc5b9f0ce36981a2070bf6
+  license: MAGI Model Community License Agreement v1.0
+models:
+- id: magi2-qtip-15-mix
+  dest: diffusion_models/magi2_qtip_15_mix.safetensors
+  url: hf://Alissonerdx/MAGI-2-ComfyUI/magi2_qtip_15_mix.safetensors
+  license: MAGI Model Community License Agreement v1.0
+  sha256: fbfdf9f0b21447e9c88a08aa9744eb0f328697b619ae06d1ca29df98b67e9e74
+  size_gb: 105.34
+  core: true
+- id: magi2-audio-stats
+  dest: diffusion_models/audio_latent_stats.safetensors
+  url: hf://Alissonerdx/MAGI-2-ComfyUI/audio_latent_stats.safetensors
+  license: MAGI Model Community License Agreement v1.0
+  sha256: 5a8b278f115f7dc8e4ef2a3a6b3e49037e380383d6c8f2d9e715eaa44098ff2d
+  size_gb: 0.01
+  core: true
+- id: magi2-te-qwen35-27b
+  dest: text_encoders/qwen3.5_27b_w4a8_int.safetensors
+  url: hf://Alissonerdx/MAGI-2-ComfyUI/qwen3.5_27b_w4a8_int.safetensors
+  license: Apache-2.0
+  sha256: 418b9f9d3cf36605cb4c2b25449d2e8dc68c3f8ea404d7acbf0622a75dd9c9cb
+  size_gb: 17.0
+  core: true
+- id: qwen35-27b-config
+  dest: text_encoders/Qwen3.5-27B/config.json
+  url: hf://Qwen/Qwen3.5-27B/config.json
+  license: Apache-2.0
+  size_gb: 0.01
+  core: true
+- id: qwen35-27b-tokenizer
+  dest: text_encoders/Qwen3.5-27B/tokenizer.json
+  url: hf://Qwen/Qwen3.5-27B/tokenizer.json
+  license: Apache-2.0
+  sha256: 5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42
+  size_gb: 0.01
+  core: true
+- id: qwen35-27b-tokenizer-cfg
+  dest: text_encoders/Qwen3.5-27B/tokenizer_config.json
+  url: hf://Qwen/Qwen3.5-27B/tokenizer_config.json
+  license: Apache-2.0
+  size_gb: 0.01
+  core: true
+- id: qwen35-27b-vocab
+  dest: text_encoders/Qwen3.5-27B/vocab.json
+  url: hf://Qwen/Qwen3.5-27B/vocab.json
+  license: Apache-2.0
+  size_gb: 0.01
+  core: true
+- id: qwen35-27b-merges
+  dest: text_encoders/Qwen3.5-27B/merges.txt
+  url: hf://Qwen/Qwen3.5-27B/merges.txt
+  license: Apache-2.0
+  size_gb: 0.01
+  core: true
+- id: qwen35-27b-chat-template
+  dest: text_encoders/Qwen3.5-27B/chat_template.jinja
+  url: hf://Qwen/Qwen3.5-27B/chat_template.jinja
+  license: Apache-2.0
+  size_gb: 0.01
+  core: true
+- id: magi2-turbo-vae
+  dest: vae/turbo_vae/model.safetensors
+  url: hf://sand-ai/MAGI-2-TurboVAED/model.safetensors
+  license: MAGI Model Community License Agreement v1.0
+  sha256: 7cb0c2478cbfa51d34634a290cbb17b4f8225708370d0f21d3f468d20c542b94
+  size_gb: 0.4
+  core: true
+- id: magi2-turbo-vae-cfg
+  dest: vae/turbo_vae/config.json
+  url: hf://sand-ai/MAGI-2-TurboVAED/config.json
+  license: MAGI Model Community License Agreement v1.0
+  size_gb: 0.01
+  core: true
+- id: magi2-ear-vae
+  dest: vae/ear_vae/pretrained_weight/ear_vae_44k.pyt
+  url: hf://earlab/EAR_VAE/pretrained_weight/ear_vae_44k.pyt
+  license: Apache-2.0
+  sha256: 0362dc7e96566869747dbe079b0a6d71c090b0a3a5d5077779e7be17c096d9d5
+  size_gb: 0.55
+  core: true
+- id: magi2-ear-vae-cfg
+  dest: vae/ear_vae/config.json
+  url: hf://earlab/EAR_VAE/config.json
+  license: Apache-2.0
+  size_gb: 0.01
+  core: true
+- id: magi2-ear-vae-model-cfg
+  dest: vae/ear_vae/config/model_config.json
+  url: hf://earlab/EAR_VAE/config/model_config.json
+  license: Apache-2.0
+  size_gb: 0.01
+  core: true
+- id: magi2-ear-vae-v2-cfg
+  dest: vae/ear_vae/config/ear_vae_v2.json
+  url: hf://earlab/EAR_VAE/config/ear_vae_v2.json
+  license: Apache-2.0
+  size_gb: 0.01
+  core: true
+- id: magi2-dmd2-lora
+  dest: loras/magi2_dmd2_v3_4-6step_WIP_g0042.safetensors
+  url: hf://Alissonerdx/MAGI-2-ComfyUI/loras/magi2_dmd2_v3_4-6step_WIP_g0042.safetensors
+  license: MAGI Model Community License Agreement v1.0
+  sha256: 585b6825aece1ddd41f399cbbce8c6ce0b1e72c09ab2717adb2a31f92e521091
+  size_gb: 0.11
+  core: true
+- id: wan22-vae-pth
+  dest: vae/Wan2.2_VAE.pth
+  url: hf://Wan-AI/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+  license: Apache-2.0
+  sha256: 20eb789667fa5e60e7516bf509512f6cb61f01b0aa0695eadaea930c13892b36
+  size_gb: 2.63
+# ── Higher-quality QTIP 2-bit shelf used by magi2-video-qtip2 variant ──
+- id: magi2-qtip-2bit
+  dest: diffusion_models/magi2_qtip_2bit.safetensors
+  url: hf://Alissonerdx/MAGI-2-ComfyUI/magi2_qtip_2bit.safetensors
+  license: MAGI Model Community License Agreement v1.0
+  sha256: b04a9b47def13389c554f50eee032012e999ada9c9e2eada3140543764373eb2
+  size_gb: 127.84
+workflows:
+- id: magi2-t2v-6step
+  title: 极速文生有声视频（6步 DMD2 加速 · 482B MoE）
+  short_title: 6步文生视频
+  source: https://github.com/alisson-anjos/MAGI-2-ComfyUI
+  license: MAGI Model Community License Agreement v1.0 (link-only, pinned commit)
+  url: https://raw.githubusercontent.com/alisson-anjos/MAGI-2-ComfyUI/a92c0639ae37c652f9bc5b9f0ce36981a2070bf6/examples/t2v_dmd2_6step_clean.json
+  upstream_sha256: e76716b093a7cb612fedf915e40893af7915072c1d8d27e31b882465320dc288
+  custom_nodes:
+  - magi2-comfyui
+  models: &magi2_core
+  - magi2-qtip-15-mix
+  - magi2-audio-stats
+  - magi2-te-qwen35-27b
+  - qwen35-27b-config
+  - qwen35-27b-tokenizer
+  - qwen35-27b-tokenizer-cfg
+  - qwen35-27b-vocab
+  - qwen35-27b-merges
+  - qwen35-27b-chat-template
+  - magi2-turbo-vae
+  - magi2-turbo-vae-cfg
+  - magi2-ear-vae
+  - magi2-ear-vae-cfg
+  - magi2-ear-vae-model-cfg
+  - magi2-ear-vae-v2-cfg
+  - magi2-dmd2-lora
+  app:
+    inputs:
+    - - 2
+      - prompt
+      - 提示词（含画面与声音描述）
+    - - 3
+      - seconds
+      - 视频时长秒数 (Seconds)
+    - - 4
+      - seed
+      - 随机种子 (Seed)
+    outputs:
+    - 7
+- id: magi2-t2v
+  title: 标准文生有声视频（16步高画质 · 482B MoE）
+  short_title: 标准文生视频
+  source: https://github.com/alisson-anjos/MAGI-2-ComfyUI
+  license: MAGI Model Community License Agreement v1.0 (link-only, pinned commit)
+  url: https://raw.githubusercontent.com/alisson-anjos/MAGI-2-ComfyUI/a92c0639ae37c652f9bc5b9f0ce36981a2070bf6/examples/t2v_clean.json
+  upstream_sha256: b77ba0beef401e9cdd41a0f4c09d56a69ceb32731f98eb2dc216c00371f3ec05
+  custom_nodes:
+  - magi2-comfyui
+  models: *magi2_core
+  app:
+    inputs:
+    - - 2
+      - prompt
+      - 提示词（含画面与声音描述）
+    - - 3
+      - seconds
+      - 视频时长秒数 (Seconds)
+    - - 4
+      - seed
+      - 随机种子 (Seed)
+    outputs:
+    - 7
+- id: magi2-i2v
+  title: 首帧图生有声视频（I2V · 482B MoE）
+  short_title: 首帧图生视频
+  source: https://github.com/alisson-anjos/MAGI-2-ComfyUI
+  license: MAGI Model Community License Agreement v1.0 (link-only, pinned commit)
+  url: https://raw.githubusercontent.com/alisson-anjos/MAGI-2-ComfyUI/a92c0639ae37c652f9bc5b9f0ce36981a2070bf6/examples/i2v_low_vram.json
+  upstream_sha256: fa9dbc0f07194a7b40e4af835266a1326df263de0c63b5d3bbeab5190c0b0910
+  optional: true
+  custom_nodes:
+  - magi2-comfyui
+  models:
+  - magi2-qtip-15-mix
+  - magi2-audio-stats
+  - magi2-te-qwen35-27b
+  - qwen35-27b-config
+  - qwen35-27b-tokenizer
+  - qwen35-27b-tokenizer-cfg
+  - qwen35-27b-vocab
+  - qwen35-27b-merges
+  - qwen35-27b-chat-template
+  - magi2-turbo-vae
+  - magi2-turbo-vae-cfg
+  - magi2-ear-vae
+  - magi2-ear-vae-cfg
+  - magi2-ear-vae-model-cfg
+  - magi2-ear-vae-v2-cfg
+  - wan22-vae-pth
+  app:
+    inputs:
+    - - 8
+      - image
+      - 起始帧参考图 (Start Image)
+    - - 2
+      - prompt
+      - 提示词（含画面与声音描述）
+    - - 3
+      - seconds
+      - 视频时长秒数 (Seconds)
+    - - 4
+      - seed
+      - 随机种子 (Seed)
+    outputs:
+    - 7
+- id: magi2-r2v
+  title: 主体参考有声视频（Ref2V · 482B MoE）
+  short_title: 主体参考视频
+  source: https://github.com/alisson-anjos/MAGI-2-ComfyUI
+  license: MAGI Model Community License Agreement v1.0 (link-only, pinned commit)
+  url: https://raw.githubusercontent.com/alisson-anjos/MAGI-2-ComfyUI/a92c0639ae37c652f9bc5b9f0ce36981a2070bf6/examples/r2v_low_vram.json
+  upstream_sha256: df49ddf683fd4266fdc98154f9bded04459d587cbd3e8660c98171e194f8415f
+  optional: true
+  custom_nodes:
+  - magi2-comfyui
+  models:
+  - magi2-qtip-15-mix
+  - magi2-audio-stats
+  - magi2-te-qwen35-27b
+  - qwen35-27b-config
+  - qwen35-27b-tokenizer
+  - qwen35-27b-tokenizer-cfg
+  - qwen35-27b-vocab
+  - qwen35-27b-merges
+  - qwen35-27b-chat-template
+  - magi2-turbo-vae
+  - magi2-turbo-vae-cfg
+  - magi2-ear-vae
+  - magi2-ear-vae-cfg
+  - magi2-ear-vae-model-cfg
+  - magi2-ear-vae-v2-cfg
+  - wan22-vae-pth
+  app:
+    inputs:
+    - - 8
+      - image
+      - 主体参考图 (Reference Image)
+    - - 2
+      - prompt
+      - 提示词（含 ref_1 与声音描述）
+    - - 3
+      - seconds
+      - 视频时长秒数 (Seconds)
+    - - 4
+      - seed
+      - 随机种子 (Seed)
+    outputs:
+    - 7
+app_default: magi2-t2v-6step
+variants:
+- id: magi2-video-qtip2
+  title: MAGI-2 482B 标准版
+  short_title: QTIP 2-bit 标准版
+  quant: QTIP-2
+  description: 4820亿 MoE QTIP 2-bit 单文件（127.84 GB）· 更高画质 · 推荐 A100 / G4 / H100
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    magi2-qtip-15-mix: magi2-qtip-2bit

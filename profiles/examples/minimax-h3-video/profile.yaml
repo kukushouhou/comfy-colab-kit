@@ -60,6 +60,12 @@ models:
   sha256: 75e7dbd540aaac8a14545fc01780da3c9940b89aed2c523f2f7786d36558540f
   size_gb: 19.61
   core: true
+- id: dit-singularity-v3-int8
+  dest: diffusion_models/Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors
+  url: hf://DataifyResearch/Minimax-h3_Singularity_V3/Minimax-h3_Singularity_ref2va_v3_pruned_int8.safetensors
+  license: minimax-h3-community-license-agreement
+  sha256: 3aa181e678330a715906865a68e6189fcc1202498092e9b98fe2e7eec095230c
+  size_gb: 19.53
 - id: dit-triprism-tiny
   dest: diffusion_models/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_h3tiny17b_int8_convrot.safetensors
   url: hf://OliviaRossi/Minimax-H3-Sulphur3-10Erosmax-SingularityV2-TriPrism-TurboFusion/Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_h3tiny17b_int8_convrot.safetensors
@@ -847,4 +853,31 @@ variants:
   models_map:
     q3vl-nvfp4: te-heretic-bf16
     fun-controlnet-union: fun-controlnet-union-2-0-bf16
+  model_aliases_by_gpu: {}
+- id: minimax-h3-video-singularity-v3
+  title: MiniMax-H3-Video Singularity V3 版
+  short_title: Singularity V3 版
+  quant: INT8
+  description: 社区新版 Singularity V3 精简 INT8 融合底模 · 双声道有声 · 主体参考 / 首帧 / 角色替换 · 至少 40GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    dit-triprism-int8: dit-singularity-v3-int8
+  model_aliases_by_gpu: {}
+- id: minimax-h3-video-singularity-v3-heretic
+  title: MiniMax-H3-Video Singularity V3 低审查版
+  short_title: Singularity V3 低审查版
+  quant: INT8
+  description: Ultra-Heretic 低审查 32B 视觉编码器 + Singularity V3 精简 INT8 融合底模 · 至少 40GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    dit-triprism-int8: dit-singularity-v3-int8
+    q3vl-nvfp4: te-heretic-int8
   model_aliases_by_gpu: {}
