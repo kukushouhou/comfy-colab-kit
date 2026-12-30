@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: sd-latest
 family: Stable Diffusion 3.5
+vendor: Stability AI
 title: SD 3.5 Large
 quant: FP8
 description: 80亿大杯 20步高画质 / 8步 TurboX 加速 · 可选 2.5B 中杯 4步极速 · 至少 16GB 显存

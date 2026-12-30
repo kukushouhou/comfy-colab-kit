@@ -105,7 +105,7 @@ workflows:
 - **`model_aliases_by_gpu`**: Maps GPU tier → `{upstream_filename: model_id}` (merged over `model_aliases` inside `build_plan(..., actual_accelerator=...)` once allocation succeeds), so a 24 GB `L4` fallback downloads only its compatible smaller checkpoint (`core: true`) instead of an 80 GB/96 GB tier model.
 - **Workflow `fixed_models`** defaults to `false`. Set it to `true` when a workflow requires specific weights on every GPU. Its declared model dependencies bypass variant `models_map` substitutions and GPU overrides. Its loader filenames bypass profile-wide aliases. Per-workflow widget overrides still apply.
 - **Workflow `overrides_by_gpu`**: Optional per-workflow map of GPU tier → `[{node, widget_index, value}]`, merged over `overrides` inside `build_plan(..., actual_accelerator=...)` (matching keys `(node, widget_index)` overwrite base overrides). Ideal for scaling default `megapixels` or step counts automatically based on the GPU actually allocated.
-- **First-class Precision & Edition Tiers (`variants`) & Optional Style Tags (`tags`)**: A single `profile.yaml` can declare a `variants:` list of derived profiles (e.g. `INT8`, `NVFP4`, `BF16`, or `Heretic` uncensored editions) that share the base directory's workflows and model catalog while swapping weights via `models_map`. `load_all()` expands every variant into a first-class selectable profile sharing the same `family`, automatically populating the two-level cascading model selector on the Wake page, per-GPU queue picker, and Background Upgrade modal without duplicating workflow JSON files. Profiles (and individual variants) may also set an optional `tags:` list (e.g. `["偏写实"]`, `["卡通/二次元"]`) to display specialization tags next to the automatically derived modality badges (`图片`, `视频`, `有声`, `3D`).
+- **First-class Precision & Edition Tiers (`variants`), Creator Badge (`vendor`) & Optional Style Tags (`tags`)**: A single `profile.yaml` can declare a `variants:` list of derived profiles (e.g. `INT8`, `NVFP4`, `BF16`, or `Heretic` uncensored editions) that share the base directory's workflows and model catalog while swapping weights via `models_map`. `load_all()` expands every variant into a first-class selectable profile sharing the same `family`, automatically populating the two-level cascading model selector on the Wake page, per-GPU queue picker, and Background Upgrade modal without duplicating workflow JSON files. Profiles (and individual variants, which inherit the base value by default) may also set an optional `vendor:` string (e.g. `MiniMax`, `Black Forest Labs`, `阿里巴巴 · 通义`) shown in the cascading selector header and family list, as well as an optional `tags:` list (e.g. `["偏写实"]`, `["卡通/二次元"]`) displayed alongside modality badges (`图片`, `视频`, `有声`, `3D`).
 
 ---
 
@@ -127,6 +127,7 @@ To create your own model profile (e.g. for a custom Flux or SDXL setup):
    ```yaml
    id: my-model
    family: My Model
+   vendor: My Studio
    title: My Custom Model Setup
    quant: FP8
    description: 4-step fast text-to-image and instruction editing

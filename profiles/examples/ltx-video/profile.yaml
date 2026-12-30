@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: ltx-video
 family: LTX-2.3
+vendor: Lightricks
 title: LTX-2.3 标准版
 short_title: 标准版
 quant: FP8

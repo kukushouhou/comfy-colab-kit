@@ -621,6 +621,19 @@
     return (mods || []).map((m) => `<span class="kit-mod-tag kit-mod-${esc(m)}">${esc(modalityLabel(m))}</span>`).join("");
   }
 
+  function deriveFamilyVendor(famGroup) {
+    for (const p of (famGroup?.items || [])) {
+      const v = String(p?.vendor || "").trim();
+      if (v) return v;
+    }
+    return "";
+  }
+
+  function renderVendorTagHtml(vendor) {
+    const v = String(vendor || "").trim();
+    return v ? `<span class="kit-vendor-tag">${esc(v)}</span>` : "";
+  }
+
   function renderStyleTagsHtml(tags) {
     return (Array.isArray(tags) ? tags : [])
       .map((s) => String(s || "").trim())
@@ -797,12 +810,14 @@
     const l2 = $("kit-cascade-l2");
     if (!ctx || !l2 || !famGroup) return;
     const shared = allTiersShareWorkflows(famGroup);
+    const famVendorHtml = renderVendorTagHtml(deriveFamilyVendor(famGroup));
     const famModsHtml = renderModalityTagsHtml(deriveFamilyModalities(famGroup));
     const famStyleHtml = renderStyleTagsHtml(deriveFamilyStyleTags(famGroup));
     l2.innerHTML = `
       <div class="kit-cas-head">
         <span class="kit-cas-head-left">
           <span>${esc(famGroup.name)}</span>
+          ${famVendorHtml}
           ${famModsHtml}
           ${famStyleHtml}
         </span>
@@ -850,6 +865,7 @@
           <button type="button" class="kit-cas-back" id="kit-cas-back-btn">← ${isZh() ? "返回模型列表" : "Back"}</button>
           <span class="kit-cas-head-left">
             <span>${esc(famGroup.name)}</span>
+            ${renderVendorTagHtml(deriveFamilyVendor(famGroup))}
             ${renderModalityTagsHtml(deriveFamilyModalities(famGroup))}
             ${renderStyleTagsHtml(deriveFamilyStyleTags(famGroup))}
           </span>
@@ -907,6 +923,7 @@
         const badgeHtml = g.items.length > 1
           ? `<span class="kit-cas-fam-cnt">${isZh() ? `${g.items.length} 档` : `${g.items.length}`}</span>`
           : (g.items[0].quant ? `<span class="kit-quant-badge">${esc(g.items[0].quant)}</span>` : "");
+        const vendorHtml = renderVendorTagHtml(deriveFamilyVendor(g));
         const modHtml = renderModalityTagsHtml(deriveFamilyModalities(g));
         const styleHtml = renderStyleTagsHtml(deriveFamilyStyleTags(g));
         return `
@@ -918,7 +935,7 @@
                 <span class="kit-cas-fam-cnt">›</span>
               </span>
             </span>
-            <span class="kit-cas-fam-tags">${modHtml}${styleHtml}</span>
+            <span class="kit-cas-fam-tags">${vendorHtml}${modHtml}${styleHtml}</span>
           </button>
         `;
       }).join("")}

@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: seedvr2-upscale
 family: SeedVR2
+vendor: 字节跳动 · Seed
 title: SeedVR2 3B 极速超分版
 short_title: 3B 极速版
 quant: INT8

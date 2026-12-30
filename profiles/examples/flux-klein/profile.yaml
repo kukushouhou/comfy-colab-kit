@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: flux-klein
 family: FLUX.2 Klein
+vendor: Black Forest Labs
 title: FLUX.2 Klein 4B
 short_title: 4B 轻量版
 quant: FP8

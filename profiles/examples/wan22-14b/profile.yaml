@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: wan22-14b
 family: Wan 2.2
+vendor: 阿里巴巴 · 通义万相
 title: Wan 2.2 14B 加速版
 short_title: 14B 加速版
 quant: FP8

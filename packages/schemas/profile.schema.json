@@ -111,6 +111,10 @@
       "type": "string",
       "description": "Model family name used for first-level UI menu grouping (e.g. MiniMax-H3-Image, Qwen-Image 2.1)."
     },
+    "vendor": {
+      "type": "string",
+      "description": "Model creator or company badge shown in the picker header (e.g. 阿里巴巴 · 通义, MiniMax, Black Forest Labs)."
+    },
     "title": {
       "type": "string",
       "description": "Full edition or variant display name used outside the cascading family menu."
@@ -476,6 +480,9 @@
             "$ref": "#/$defs/id"
           },
           "family": {
+            "type": "string"
+          },
+          "vendor": {
             "type": "string"
           },
           "title": {

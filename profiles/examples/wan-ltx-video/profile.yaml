@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: wan-ltx-video
 family: Wan 2.2
+vendor: 阿里巴巴 · 通义万相
 title: Wan 2.2 5B 轻量版
 short_title: 5B 轻量版
 quant: FP16

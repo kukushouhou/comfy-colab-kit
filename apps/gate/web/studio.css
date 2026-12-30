@@ -3723,7 +3723,8 @@ dialog.notify-dialog::backdrop {
   flex-shrink: 0;
 }
 .kit-mod-tag,
-.kit-style-tag {
+.kit-style-tag,
+.kit-vendor-tag {
   display: inline-flex;
   align-items: center;
   padding: 0 5px;
@@ -3761,6 +3762,12 @@ dialog.notify-dialog::backdrop {
   color: var(--muted);
   border: 1px solid var(--line2);
 }
+.kit-vendor-tag {
+  font-weight: 600;
+  background: rgba(99, 102, 241, 0.16);
+  color: #a5b4fc;
+  border: 1px solid rgba(99, 102, 241, 0.34);
+}
 :root[data-theme=light] .kit-mod-img {
   background: #eff6ff;
   color: #1d4ed8;
@@ -3785,6 +3792,11 @@ dialog.notify-dialog::backdrop {
   background: #f1f5f9;
   color: #475569;
   border-color: #cbd5e1;
+}
+:root[data-theme=light] .kit-vendor-tag {
+  background: #eef2ff;
+  color: #4338ca;
+  border-color: #c7d2fe;
 }
 .kit-cas-wf-strip {
   padding: 7px 9px;

@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: z-image
 family: Z-Image
+vendor: 阿里巴巴 · 通义
 title: Z-Image 极速版
 short_title: 极速版
 quant: INT8

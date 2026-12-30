@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: flux-klein-9b
 family: FLUX.2 Klein
+vendor: Black Forest Labs
 title: FLUX.2 Klein 9B
 short_title: 9B 高配版
 quant: FP8
@@ -81,6 +82,12 @@ models:
   url: hf://Comfy-Org/Flux-2-Klein-9B/split_files/text_encoders/qwen_3_8b.safetensors
   license: Apache-2.0
   sha256: f0ff9239d56269ca1d05e5f86da6a79fac111af464955681f11c7ab0ec5ef6c1
+  size_gb: 15.26
+- id: qwen3-8b-uncensored
+  dest: text_encoders/qwen_3_8b_uncensored.safetensors
+  url: hf://ponpoke/flux2-klein-9b-uncensored-text-encoder/model.safetensors
+  license: other (community uncensored Qwen3-8B text encoder)
+  # Upstream HF repo masks LFS oid on this file; omit sha256 to avoid false mismatch.
   size_gb: 15.26
 workflows:
 - id: flux2-klein-9b-t2i
@@ -202,3 +209,17 @@ variants:
     flux2-klein-9b-fp8: flux2-klein-9b-bf16
     flux2-klein-base-9b-fp8: flux2-klein-base-9b-bf16
     qwen3-8b-fp8: qwen3-8b-bf16
+- id: flux-klein-9b-heretic
+  title: FLUX.2 Klein 9B 低审查版
+  short_title: 9B 低审查版
+  quant: BF16
+  description: 无损 BF16 9B 底模 + 社区去审查 Qwen3-8B 文本编码器 · 文生图与多图编辑 · 至少 40GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    flux2-klein-9b-fp8: flux2-klein-9b-bf16
+    flux2-klein-base-9b-fp8: flux2-klein-base-9b-bf16
+    qwen3-8b-fp8: qwen3-8b-uncensored

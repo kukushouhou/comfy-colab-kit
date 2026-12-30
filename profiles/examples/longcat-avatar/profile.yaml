@@ -4,6 +4,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: longcat-avatar
 family: LongCat-Avatar 1.6
+vendor: 美团 LongCat
 title: LongCat-Video-Avatar 1.6
 short_title: 加速版
 quant: INT8

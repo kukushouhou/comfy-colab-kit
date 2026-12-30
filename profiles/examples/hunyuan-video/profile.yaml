@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: hunyuan-video
 family: HunyuanVideo 1.5
+vendor: 腾讯混元
 title: HunyuanVideo 1.5 720p 标准版
 short_title: 720p 标准版
 quant: FP16

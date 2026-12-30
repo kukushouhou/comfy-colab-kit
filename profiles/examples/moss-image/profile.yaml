@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: moss-image
 family: MOSS-Image
+vendor: 复旦 OpenMOSS
 title: MOSS-Image 标准版
 short_title: 标准版
 quant: BF16
@@ -141,6 +142,12 @@ models:
   sha256: 7e6e9f08d598f829cb940e60ac0c698e1f1c27a47daffd7e598cd78c78b4cc53
   size_gb: 17.98
   # Unquantized shared text encoder / enhancer (max fidelity).
+- id: te-heretic-w4a8
+  dest: text_encoders/qwen3.5_9b_heretic_v2_w4a8_gptq.safetensors
+  url: hf://MidFR-CAI/Qwen3.5-9B-heretic-v2-ComfyUI-W4A8/qwen3.5_9b_heretic_v2_w4a8_gptq.safetensors
+  license: apache-2.0
+  sha256: 38c5bbba05c0d1c40a208094f3bd83c55688e88e16c8949d161368e0c6041ac9
+  size_gb: 6.84
 custom_nodes:
 - id: moss-image-edit
   url: https://github.com/Chenkin-x/ComfyUI-Moss-Image-Edit
@@ -509,3 +516,14 @@ variants:
   - L4
   models_map:
     te-int8: te-bf16
+- id: moss-image-heretic
+  title: MOSS-Image 低审查版
+  short_title: 低审查版
+  quant: W4A8
+  description: 16位高精底模 + Heretic v2 低审查 Qwen3.5 9B 编码器 · 启动更轻 · 至少 24GB 显存
+  accelerator: L4
+  fallback_accelerators:
+  - A100
+  - G4
+  models_map:
+    te-int8: te-heretic-w4a8

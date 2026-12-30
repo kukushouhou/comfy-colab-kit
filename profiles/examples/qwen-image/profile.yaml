@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: qwen-image
 family: Qwen-Image 2.1
+vendor: 阿里巴巴 · 通义
 title: Qwen-Image 2.1 标准版
 short_title: 标准版
 quant: INT8
@@ -100,6 +101,12 @@ models:
   sha256: 68bdc82bc1b66851162ae656225e7e2068166b603db19bd5d5a3b90eb12669a9
   size_gb: 16.33
   # Max-fidelity main text encoder (largest; TE offload keeps it usable on L4).
+- id: q21-omni-int8
+  dest: diffusion_models/qwen-image-2.1-omni-v0.2-INT8-ConvRot-comfy.safetensors
+  url: hf://chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized/omni_v0.2/qwen-image-2.1-omni-v0.2-INT8-ConvRot-comfy.safetensors
+  license: qwen-research license (community uncensored omni fine-tune)
+  sha256: ba67cd41420dece1c922005af206dc3fd0dba095870a36922b2de7de7dc69d24
+  size_gb: 6.76
 workflows:
 - id: qwen21-turbo-t2i
   title: 极速文生图（Turbo 蒸馏加速 INT8 · 官方模板）
@@ -257,3 +264,15 @@ variants:
   - L4
   models_map:
     q3vl-te: q3vl-8b-bf16
+- id: qwen-image-uncensored
+  title: Qwen-Image 2.1 低审查版
+  short_title: 低审查版
+  quant: INT8
+  description: 社区热门 Omni v0.2 低审查 INT8 底模 · 文生图与指令改图 · 至少 24GB 显存
+  accelerator: L4
+  fallback_accelerators:
+  - A100
+  - G4
+  models_map:
+    q21-turbo-int8: q21-omni-int8
+    q21-int8: q21-omni-int8

@@ -149,6 +149,7 @@ class Profile:
     high_mem: bool = False
     model_aliases_by_gpu: dict[str, dict[str, str]] = field(default_factory=dict)
     family: str = ""
+    vendor: str = ""
     short_title: str = ""
     quant: str = ""
     description: str = ""
@@ -236,6 +237,7 @@ class Profile:
         return {
             "id": self.id,
             "family": eff_family,
+            "vendor": self.vendor,
             "title": self.title,
             "short_title": self.short_title,
             "quant": self.quant,
@@ -454,6 +456,9 @@ def parse_profile(data: dict, path: Path) -> Profile:
     raw_family = data.get("family", "")
     if not isinstance(raw_family, str):
         raise ProfileError(f"{pid}.family must be a string")
+    raw_vendor = data.get("vendor", "")
+    if not isinstance(raw_vendor, str):
+        raise ProfileError(f"{pid}.vendor must be a string")
     raw_quant = data.get("quant", "")
     if not isinstance(raw_quant, str):
         raise ProfileError(f"{pid}.quant must be a string")
@@ -470,6 +475,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
         high_mem=raw_high_mem,
         model_aliases_by_gpu=gpu_aliases,
         family=raw_family.strip(),
+        vendor=raw_vendor.strip(),
         short_title=raw_short_title.strip(),
         quant=raw_quant.strip(),
         description=raw_desc.strip(),
@@ -505,6 +511,9 @@ def parse_profile(data: dict, path: Path) -> Profile:
         vfamily_raw = vraw.get("family", base_profile.family)
         if not isinstance(vfamily_raw, str):
             raise ProfileError(f"{vctx}.family must be a string")
+        vvendor_raw = vraw.get("vendor", base_profile.vendor)
+        if not isinstance(vvendor_raw, str):
+            raise ProfileError(f"{vctx}.vendor must be a string")
         vquant_raw = vraw.get("quant", base_profile.quant)
         if not isinstance(vquant_raw, str):
             raise ProfileError(f"{vctx}.quant must be a string")
@@ -512,6 +521,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
         if not isinstance(vdesc_raw, str):
             raise ProfileError(f"{vctx}.description must be a string")
         vfamily = vfamily_raw.strip()
+        vvendor = vvendor_raw.strip()
         vquant = vquant_raw.strip()
         vdesc = vdesc_raw.strip()
         if "tags" in vraw:
@@ -611,6 +621,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
             base_profile,
             id=vid,
             family=vfamily,
+            vendor=vvendor,
             title=vtitle,
             short_title=vshort_raw.strip(),
             quant=vquant,

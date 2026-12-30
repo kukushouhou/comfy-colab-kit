@@ -3,6 +3,7 @@
 # yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
 id: ltx25-video
 family: LTX-2.5
+vendor: Lightricks
 title: LTX-2.5 蒸馏版
 short_title: 蒸馏版
 quant: INT8
