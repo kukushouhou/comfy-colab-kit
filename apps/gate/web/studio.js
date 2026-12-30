@@ -923,7 +923,6 @@
         const badgeHtml = g.items.length > 1
           ? `<span class="kit-cas-fam-cnt">${isZh() ? `${g.items.length} 档` : `${g.items.length}`}</span>`
           : (g.items[0].quant ? `<span class="kit-quant-badge">${esc(g.items[0].quant)}</span>` : "");
-        const vendorHtml = renderVendorTagHtml(deriveFamilyVendor(g));
         const modHtml = renderModalityTagsHtml(deriveFamilyModalities(g));
         const styleHtml = renderStyleTagsHtml(deriveFamilyStyleTags(g));
         return `
@@ -935,7 +934,7 @@
                 <span class="kit-cas-fam-cnt">›</span>
               </span>
             </span>
-            <span class="kit-cas-fam-tags">${vendorHtml}${modHtml}${styleHtml}</span>
+            <span class="kit-cas-fam-tags">${modHtml}${styleHtml}</span>
           </button>
         `;
       }).join("")}
