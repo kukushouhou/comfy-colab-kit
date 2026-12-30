@@ -1,0 +1,195 @@
+# Krea-2 Turbo (INT8 / NVFP4 / BF16) profile for Colab L4, A100, G4 & H100.
+# Official Comfy-Org templates (MIT, vendored unchanged); weights from Comfy-Org/Krea-2 (krea-2-community-license).
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: krea-2
+family: Krea-2
+title: Krea-2 Turbo 标准版
+short_title: 标准版
+quant: INT8
+description: Krea-2 Turbo 极速出图（INT8）· 内置提示词增强与风格参考生图 · 至少 24GB 显存
+accelerator: L4
+high_mem: false
+fallback_accelerators:
+- A100
+- G4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: b123640
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '0.5'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.62.4
+models:
+- id: krea2-turbo-int8
+  dest: diffusion_models/krea2_turbo_int8_convrot.safetensors
+  url: hf://Comfy-Org/Krea-2/diffusion_models/krea2_turbo_int8_convrot.safetensors
+  license: krea-2-community-license
+  sha256: 8e4eeda70dd5037ab1ba2bef6b417f9f901e26093117cf397f741fc1fdaaf3f1
+  size_gb: 12.57
+  core: true
+- id: qwen3vl-4b-fp8
+  dest: text_encoders/qwen3vl_4b_fp8_scaled.safetensors
+  url: hf://Comfy-Org/Krea-2/text_encoders/qwen3vl_4b_fp8_scaled.safetensors
+  license: Apache-2.0
+  sha256: 54bd5144df0bbc25dd6ccadfcb826b521445a1b06ae5a42570bdd2974ca87094
+  size_gb: 4.88
+  core: true
+- id: qwen-image-vae
+  dest: vae/qwen_image_vae.safetensors
+  url: hf://Comfy-Org/Krea-2/vae/qwen_image_vae.safetensors
+  license: Apache-2.0
+  sha256: a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f
+  size_gb: 0.24
+  core: true
+- id: krea2-lora-darkbrush
+  dest: loras/krea2_darkbrush.safetensors
+  url: hf://Comfy-Org/Krea-2/loras/krea2_darkbrush.safetensors
+  license: krea-2-community-license
+  sha256: f47c4316dd93af66e0518c93b582f459571d4925b519133770c73a52cd5db7c6
+  size_gb: 0.44
+  core: true
+- id: krea2-lora-style-ref
+  dest: loras/krea2_style_reference.safetensors
+  url: hf://Comfy-Org/Krea-2/loras/krea2_style_reference.safetensors
+  license: krea-2-community-license
+  sha256: f50df5a9e62e4be8aa926a63dd5bb1a64770c4004f763c1208007ae13daa82b8
+  size_gb: 0.43
+- id: krea2-turbo-nvfp4
+  dest: diffusion_models/krea2_turbo_nvfp4.safetensors
+  url: hf://Comfy-Org/Krea-2/diffusion_models/krea2_turbo_nvfp4.safetensors
+  license: krea-2-community-license
+  sha256: 61527003b2d537055494d01bc8efe51d6e86e64192ba23e3721a5647231fe394
+  size_gb: 7.15
+- id: qwen3vl-4b-int8
+  dest: text_encoders/qwen3vl_4b_int8_convrot.safetensors
+  url: hf://Comfy-Org/Krea-2/text_encoders/qwen3vl_4b_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: 32de113cbf8282b02cbff0794b637b9d6676da09314a1db5a30bcea9bf4ee01c
+  size_gb: 4.52
+- id: krea2-turbo-bf16
+  dest: diffusion_models/krea2_turbo_bf16.safetensors
+  url: hf://Comfy-Org/Krea-2/diffusion_models/krea2_turbo_bf16.safetensors
+  license: krea-2-community-license
+  sha256: 78bbf8f4165eda19cea3cb06c78089221932a39e2eed8af9da741f942c47ffb3
+  size_gb: 24.48
+- id: qwen3vl-4b-bf16
+  dest: text_encoders/qwen3vl_4b_bf16.safetensors
+  url: hf://Comfy-Org/Krea-2/text_encoders/qwen3vl_4b_bf16.safetensors
+  license: Apache-2.0
+  sha256: 36f3ff447ef59201722e8f9ce6020c9819fdcfba6aa2608c4e09b1c0ce114e34
+  size_gb: 8.27
+workflows:
+- id: krea2-t2i
+  title: 极速文生图（Krea-2 Turbo · 内置提示词增强）
+  short_title: 极速文生图
+  source: https://huggingface.co/Comfy-Org/Krea-2
+  license: MIT template; weights krea-2-community-license
+  file: workflows/official_image_krea2_turbo_t2i_int8.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_krea2_turbo_t2i_int8.json
+  upstream_sha256: 8684a5a86d2c33beabce32f6c74f94c4c8289e1ea5828de008148ebfa8de2d9d
+  models:
+  - krea2-turbo-int8
+  - qwen3vl-4b-fp8
+  - qwen-image-vae
+  - krea2-lora-darkbrush
+  app:
+    inputs:
+    - - 30
+      - value
+      - 提示词
+    - - 30
+      - value_1
+      - 自动润色提示词
+    - - 49
+      - aspect_ratio
+      - 画面比例
+    - - 49
+      - megapixels
+      - 画面清晰度
+    - - 30
+      - seed_1
+      - 固定画面编号
+    - - 30
+      - value_3
+      - 启用风格 LoRA
+    - - 30
+      - strength_model_1
+      - 风格 LoRA 强度
+    outputs:
+    - 29
+- id: krea2-style-ref
+  title: 风格参考生图（Krea-2 Turbo Style Reference）
+  short_title: 风格参考生图
+  source: https://huggingface.co/Comfy-Org/Krea-2
+  license: MIT template; weights krea-2-community-license
+  file: workflows/official_image_krea2_turbo_int8_image_style_reference.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_krea2_turbo_int8_image_style_reference.json
+  upstream_sha256: 3e0487aeb8c160b6c38547bff3d9b6d85c8bed06bf79d185d60e94f1a560ff75
+  models:
+  - krea2-turbo-int8
+  - qwen3vl-4b-fp8
+  - qwen-image-vae
+  - krea2-lora-style-ref
+  app:
+    inputs:
+    - - 69
+      - image
+      - 风格参考图
+    - - 30
+      - value_2
+      - 提示词
+    - - 30
+      - value
+      - 自动润色提示词
+    - - 71
+      - aspect_ratio
+      - 画面比例
+    - - 71
+      - megapixels
+      - 画面清晰度
+    - - 30
+      - strength_model_1
+      - 风格参考强度
+    - - 30
+      - noise_seed
+      - 固定画面编号
+    outputs:
+    - 29
+app_default: krea2-t2i
+variants:
+- id: krea-2-nvfp4
+  title: Krea-2 Turbo 省显存版
+  short_title: 省显存版
+  quant: NVFP4
+  description: Krea-2 Turbo NVFP4 极速量化（7.15 GB 主模型）+ INT8 编码器 · L4 极速唤醒 · 至少 16GB 显存
+  accelerator: L4
+  high_mem: false
+  fallback_accelerators:
+  - A100
+  - G4
+  models_map:
+    krea2-turbo-int8: krea2-turbo-nvfp4
+    qwen3vl-4b-fp8: qwen3vl-4b-int8
+- id: krea-2-bf16
+  title: Krea-2 Turbo 满血高精版
+  short_title: 满血高精版
+  quant: BF16
+  description: Krea-2 Turbo 无损 BF16（24.48 GB）+ Qwen3-VL 4B BF16 · 最高画质 · 至少 40GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    krea2-turbo-int8: krea2-turbo-bf16
+    qwen3vl-4b-fp8: qwen3vl-4b-bf16

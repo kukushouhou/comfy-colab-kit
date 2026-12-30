@@ -10,7 +10,7 @@ description: 默认 Turbo 极速 / 可切标准高画质 · 文生图与改图 �
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
-  commit: bc5f880
+  commit: b123640
   args:
   - --preview-method
   - auto
@@ -24,7 +24,7 @@ comfyui:
     TORCH_CUDNN_V8_API: '1'
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
-  package: comfyui-frontend-package==1.57.1
+  package: comfyui-frontend-package==1.62.4
 models:
 - id: q21-turbo-int8
   dest: diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors

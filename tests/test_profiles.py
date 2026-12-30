@@ -42,9 +42,11 @@ def test_examples_parse(path):
 
 def test_three_example_profiles():
     assert sorted(p.parent.name for p in EXAMPLES) == [
-        "flux-klein", "hunyuan-video", "longcat-avatar", "ltx-video",
-        "ltx25-video", "minimax-h3-image", "minimax-h3-video", "moss-image",
-        "qwen-image", "sd-latest", "wan-ltx-video", "wan22-14b",
+        "flux-klein", "flux-klein-9b", "hunyuan-video", "krea-2",
+        "longcat-avatar", "ltx-video", "ltx25-video", "ming-image",
+        "minimax-h3-image", "minimax-h3-video", "moss-image", "pan2-video",
+        "qwen-image", "sd-latest", "seedvr2-upscale", "sensenova-u1",
+        "wan-ltx-video", "wan22-14b", "z-image",
     ]
 
 
@@ -348,6 +350,14 @@ def test_variants_expand_into_first_class_profiles_and_plans():
         "ltx25-video-nvfp4": ("LTX-2.5", "NVFP4", 39.24, {"ltx25-distilled-nvfp4", "ltx25-gemma4-12b-int8", "gemma4-e2b-int8", "ltx25-video-vae", "ltx25-audio-vae", "ltx25-spatial-upscaler"}),
         "ltx25-video-bf16": ("LTX-2.5", "BF16", 71.07, {"ltx25-distilled-bf16", "ltx25-gemma4-12b-bf16", "gemma4-e2b-int8", "ltx25-video-vae", "ltx25-audio-vae", "ltx25-spatial-upscaler"}),
         "hunyuan-video-fp8": ("HunyuanVideo 1.5", "FP8", 19.26, {"hy15-480p-t2v-fp8", "qwen25-vl-7b-fp8", "byt5-small-fp16", "hy15-vae-fp16"}),
+        "flux-klein-9b-bf16": ("FLUX.2 Klein", "BF16", 32.48, {"flux2-klein-base-9b-bf16", "flux2-vae", "qwen3-8b-bf16"}),
+        "krea-2-nvfp4": ("Krea-2", "NVFP4", 12.35, {"krea2-lora-darkbrush", "krea2-turbo-nvfp4", "qwen-image-vae", "qwen3vl-4b-int8"}),
+        "krea-2-bf16": ("Krea-2", "BF16", 33.43, {"krea2-lora-darkbrush", "krea2-turbo-bf16", "qwen-image-vae", "qwen3vl-4b-bf16"}),
+        "z-image-bf16": ("Z-Image", "BF16", 19.26, {"flux-ae", "qwen3-4b-bf16", "z-image-turbo-bf16"}),
+        "sensenova-u1-bf16": ("SenseNova-U1", "BF16", 42.51, {"sensenova-pe-t2i-int8", "sensenova-u16-8step-lora", "sensenova-u16-bf16"}),
+        "ming-image-bf16": ("Ming-Image", "BF16", 45.97, {"ming-design-bf16", "ming-ling-mini-int8", "ming-vae-bf16", "qwen38-27b-w4a8"}),
+        "seedvr2-upscale-7b": ("SeedVR2", "INT8", 8.23, {"seedvr2-7b-int8", "seedvr2-ema-vae"}),
+        "seedvr2-upscale-7b-fp16": ("SeedVR2", "FP16", 15.82, {"seedvr2-7b-fp16", "seedvr2-ema-vae"}),
     }
     for vid, (fam, quant, wake_gb, expected_core_ids) in expected_variants.items():
         assert vid in ok, vid

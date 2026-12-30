@@ -4,12 +4,13 @@
 id: flux-klein
 family: FLUX.2 Klein
 title: FLUX.2 Klein 4B
+short_title: 4B 轻量版
 quant: FP8
 description: 40亿轻量 · 4步蒸馏极速与20步基础版 · 文生图/改图 · 附 FLUX.1 Schnell · 至少 16GB 显存
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
-  commit: bc5f880
+  commit: b123640
   args:
   - --preview-method
   - auto
@@ -23,7 +24,7 @@ comfyui:
     TORCH_CUDNN_V8_API: '1'
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
-  package: comfyui-frontend-package==1.57.1
+  package: comfyui-frontend-package==1.62.4
 models:
 - id: flux2-klein-4b-fp8
   dest: diffusion_models/flux-2-klein-4b-fp8.safetensors

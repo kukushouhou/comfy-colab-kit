@@ -10,7 +10,7 @@ description: 16位高精底模 + 抗色带 DeBand · 4~25步多档 · 海报排�
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
-  commit: bc5f880
+  commit: b123640
   args:
   - --preview-method
   - auto
@@ -25,7 +25,7 @@ comfyui:
     TORCH_CUDNN_V8_API: '1'
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
-  package: comfyui-frontend-package==1.57.1
+  package: comfyui-frontend-package==1.62.4
 # One shared base, text encoder and VAE for every workflow (best quality that fits a 24 GB L4 together:
 # SFT bf16 10.2 GB + Qwen3.5-9B int8 9.8 GB + VAE 0.3 GB). Upstream workflow JSONs stay unmodified; at install time
 # setup.py rewrites any loader widget naming a key below to the file of the mapped model (subgraphs included).
@@ -144,6 +144,7 @@ models:
 custom_nodes:
 - id: moss-image-edit
   url: https://github.com/Chenkin-x/ComfyUI-Moss-Image-Edit
+  ref: b3377be990c0fa296459a20a4503dda40c045b4b
   license: GPL-3.0
 workflows:
 - id: matlowai-deband-int8

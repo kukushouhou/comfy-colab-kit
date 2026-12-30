@@ -14,7 +14,7 @@ fallback_accelerators:
 - H100
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
-  commit: f40a4fb
+  commit: b123640
   args:
   - --preview-method
   - auto
@@ -28,7 +28,7 @@ comfyui:
     TORCH_CUDNN_V8_API: '1'
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
-  package: comfyui-frontend-package==1.59.15
+  package: comfyui-frontend-package==1.62.4
 model_aliases:
   ltx-video-2b-v0.9.safetensors: ltxv-2b
   t5xxl_fp16.safetensors: t5-fp8

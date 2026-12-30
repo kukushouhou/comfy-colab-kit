@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VIDEO = load_profile(ROOT / "profiles/examples/minimax-h3-video")
 IMAGE = load_profile(ROOT / "profiles/examples/minimax-h3-image")
 SETTINGS = Settings.from_env({"AUTH_DISABLED": "true"})
-REFERENCES = {"h3-i2v": [114], "h3-extend": [114], "h3-controlnet": [718], "h3-r2v": [137, 139]}
+REFERENCES = {"h3-i2v": [114], "h3-extend": [114], "h3-controlnet": [718], "h3-r2v": [137, 139], "h3-character-swap": [137]}
 
 
 def _check_links(g, nodes):
@@ -83,7 +83,7 @@ def test_real_video_templates_expose_the_same_live_inputs_in_both_views(monkeypa
             assert nodes[115]["type"] == "KitH3Resolution"
             ratio = "16:9 (Widescreen)" if wid == "h3-controlnet" else "original"
             assert nodes[115]["widgets_values"] == [ratio, mp]
-        if wid in ("h3-r2v", "h3-controlnet"):
+        if wid in ("h3-r2v", "h3-controlnet", "h3-character-swap"):
             assert source(136, "prompt") == [9101, 0] and 138 not in nodes
             assert nodes[132]["widgets_values"] == [5]
             assert source(136, "length") == [131, 1]

@@ -1,0 +1,97 @@
+# FastPAN2 8-step Video (INT8) profile for Colab A100, G4 & H100.
+# Official Comfy-Org template (MIT, vendored unchanged); weights Apache-2.0 from Comfy-Org/PAN2 & Comfy-Org/Qwen3.8-27B.
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: pan2-video
+family: PAN2
+title: FastPAN2 图生视频加速版
+short_title: 加速版
+quant: INT8
+description: FastPAN2 8步稀疏注意力图生视频（INT8）· 内置镜头脚本改写 · 24fps 流畅输出 · 至少 40GB 显存
+accelerator: A100
+high_mem: true
+fallback_accelerators:
+- G4
+- H100
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: b123640
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '1.0'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.62.4
+models:
+- id: fastpan2-int8
+  dest: diffusion_models/fastpan2_int8_convrot.safetensors
+  url: hf://Comfy-Org/PAN2/diffusion_models/fastpan2_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: 885b5f00a06b9489a0a6a9de75b0809772e1103a311bbccb6452b27dc64437f2
+  size_gb: 25.58
+  core: true
+- id: qwen35-9b-int8
+  dest: text_encoders/qwen3.5_9b_int8_convrot.safetensors
+  url: hf://Comfy-Org/PAN2/text_encoders/qwen3.5_9b_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: 32e3787472f708fa5f83624acbf5ef23f7fc89c439e05065ea57cfe5a97f025a
+  size_gb: 9.08
+  core: true
+- id: wan22-vae
+  dest: vae/wan2.2_vae.safetensors
+  url: hf://Comfy-Org/PAN2/vae/wan2.2_vae.safetensors
+  license: Apache-2.0
+  sha256: e40321bd36b9709991dae2530eb4ac303dd168276980d3e9bc4b6e2b75fed156
+  size_gb: 1.31
+  core: true
+- id: qwen38-27b-w4a8
+  dest: text_encoders/qwen3.8_27b_w4a8.safetensors
+  url: hf://Comfy-Org/Qwen3.8-27B/text_encoders/qwen3.8_27b_w4a8.safetensors
+  license: Apache-2.0
+  sha256: 9b992a8f6142e6bad602ecc7bab1a56580483c2651824dd0ae64c346e08f60a5
+  size_gb: 16.1
+  core: true
+workflows:
+- id: fastpan2-i2v
+  title: 首帧图生视频（FastPAN2 · 8步稀疏注意力）
+  short_title: 首帧图生视频
+  source: https://huggingface.co/Comfy-Org/PAN2
+  license: MIT template; weights Apache-2.0
+  file: workflows/official_video_fastpan2.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/video_fastpan2.json
+  upstream_sha256: 2b1a8167b4922386ec5e4364f68507e0c360d270450754ed89501af62b0870af
+  models:
+  - fastpan2-int8
+  - qwen35-9b-int8
+  - wan22-vae
+  - qwen38-27b-w4a8
+  app:
+    inputs:
+    - - 5
+      - image
+      - 首帧参考图
+    - - 6
+      - value
+      - 视频提示词
+    - - 7
+      - value
+      - 视频时长（秒）
+    - - 16
+      - width
+      - 视频宽度
+    - - 16
+      - height
+      - 视频高度
+    - - 17
+      - seed
+      - 固定画面编号
+    outputs:
+    - 20
+app_default: fastpan2-i2v

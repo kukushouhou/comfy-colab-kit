@@ -12,7 +12,7 @@ description: 4位量化省显存 · 视觉理解 Qwen3-VL 32B · 文生图与多
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
-  commit: ede4e5f
+  commit: b123640
   args:
   - --preview-method
   - auto
@@ -26,7 +26,7 @@ comfyui:
     TORCH_CUDNN_V8_API: '1'
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
-  package: comfyui-frontend-package==1.59.1
+  package: comfyui-frontend-package==1.62.4
 model_aliases:
   minimax_h3_image_pruned_int8_convrot.safetensors: dit-w4a8
 models:

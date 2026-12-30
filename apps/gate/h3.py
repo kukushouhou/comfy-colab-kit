@@ -11,7 +11,7 @@ IMAGE_FAMILY = "MiniMax-H3-Image"
 VIDEO_FAMILY = "MiniMax-H3-Video"
 FETCH_ID = "@h3-enhancer"  # The @ prefix is outside the workflow ID grammar.
 VIDEO_WORKFLOWS = {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet", "h3-t2v",
-                   "h3-continue", "h3-extender-latent"}
+                   "h3-continue", "h3-extender-latent", "h3-character-swap"}
 
 
 def uses_prompt_node(wid: str, inputs: list | tuple) -> bool:

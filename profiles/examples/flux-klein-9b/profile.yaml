@@ -1,0 +1,204 @@
+# FLUX.2 Klein 9B profile for Colab L4 (24 GB VRAM, FP8) and A100/G4/H100 (BF16 variant).
+# Official Comfy-Org templates (MIT, vendored unchanged); weights are referenced by URL from Black Forest Labs, Comfy-Org & Unsloth.
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: flux-klein-9b
+family: FLUX.2 Klein
+title: FLUX.2 Klein 9B
+short_title: 9B 高配版
+quant: FP8
+description: 90亿高配 · 4步蒸馏极速 / 20步基础高画质 / KV-Cache 多图编辑 · 文生图与精准改图 · 至少 24GB 显存
+accelerator: L4
+fallback_accelerators:
+- A100
+- G4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: b123640
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '0.5'
+  settings: {}
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.62.4
+model_aliases:
+  full_encoder_small_decoder.safetensors: flux2-vae
+models:
+- id: flux2-klein-9b-fp8
+  dest: diffusion_models/flux-2-klein-9b-fp8.safetensors
+  url: hf://black-forest-labs/FLUX.2-klein-9b-fp8/flux-2-klein-9b-fp8.safetensors
+  license: 'FLUX Non-Commercial License (gated: accept on HF, set HF_TOKEN_FILE)'
+  size_gb: 8.79
+  core: true
+  gated: true
+- id: flux2-klein-base-9b-fp8
+  dest: diffusion_models/flux-2-klein-base-9b-fp8.safetensors
+  url: hf://black-forest-labs/FLUX.2-klein-base-9b-fp8/flux-2-klein-base-9b-fp8.safetensors
+  license: 'FLUX Non-Commercial License (gated: accept on HF, set HF_TOKEN_FILE)'
+  size_gb: 8.91
+  core: true
+  gated: true
+- id: qwen3-8b-fp8
+  dest: text_encoders/qwen_3_8b_fp8mixed.safetensors
+  url: hf://Comfy-Org/Flux-2-Klein-9B/split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors
+  license: Apache-2.0
+  sha256: abad16806e0cbabc54e0325d6565847443fe396d5f0be38bb3cd3fe75a1201d6
+  size_gb: 8.07
+  core: true
+- id: flux2-vae
+  dest: vae/flux2-vae.safetensors
+  url: hf://Comfy-Org/Flux-2-Klein-9B/split_files/vae/flux2-vae.safetensors
+  license: Apache-2.0
+  sha256: 868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3
+  size_gb: 0.31
+  core: true
+- id: flux2-klein-9b-kv-fp8
+  dest: diffusion_models/flux-2-klein-9b-kv-fp8.safetensors
+  url: hf://black-forest-labs/FLUX.2-klein-9b-kv-fp8/flux-2-klein-9b-kv-fp8.safetensors
+  license: FLUX Non-Commercial License
+  sha256: 33f7da5625a00798349a719742999d3c7dd20c1a7eda14663922c363640728f1
+  size_gb: 9.14
+- id: flux2-klein-9b-bf16
+  dest: diffusion_models/flux-2-klein-9b.safetensors
+  url: hf://unsloth/FLUX.2-klein-9B/flux-2-klein-9b.safetensors
+  license: FLUX Non-Commercial License
+  sha256: 0975d6b77b5f510b99547d6724a208e36527df654e8f6134f59ece3f9f30da58
+  size_gb: 16.91
+- id: flux2-klein-base-9b-bf16
+  dest: diffusion_models/flux-2-klein-base-9b.safetensors
+  url: hf://unsloth/FLUX.2-klein-base-9B/flux-2-klein-base-9b.safetensors
+  license: FLUX Non-Commercial License
+  sha256: 4a54fad7f5f741b99eee217198daac20b8d8e515e2a1f5b064fd51cf074f95bd
+  size_gb: 16.91
+- id: qwen3-8b-bf16
+  dest: text_encoders/qwen_3_8b.safetensors
+  url: hf://Comfy-Org/Flux-2-Klein-9B/split_files/text_encoders/qwen_3_8b.safetensors
+  license: Apache-2.0
+  sha256: f0ff9239d56269ca1d05e5f86da6a79fac111af464955681f11c7ab0ec5ef6c1
+  size_gb: 15.26
+workflows:
+- id: flux2-klein-9b-t2i
+  title: 文生图（90亿参数 9B · 20步高画质）
+  source: https://huggingface.co/Comfy-Org/Flux-2-Klein-9B
+  license: MIT template; weights FLUX Non-Commercial
+  file: workflows/image_flux2_text_to_image_9b.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_flux2_text_to_image_9b.json
+  upstream_sha256: 4d73f7c4d51c7b6a19c18c90ccc9177ede512b986cf24763b784fa275db97b63
+  models:
+  - flux2-klein-base-9b-fp8
+  - qwen3-8b-fp8
+  - flux2-vae
+  app:
+    inputs:
+    - - 75
+      - text
+      - 提示词
+    - - 75
+      - value
+      - 图像宽度
+    - - 75
+      - value_1
+      - 图像高度
+    - - 75
+      - noise_seed
+      - 固定画面编号
+    outputs:
+    - 9
+- id: flux2-klein-9b-edit-distilled
+  title: 极速指令改图（4步蒸馏 Distilled 9B）
+  source: https://huggingface.co/black-forest-labs/FLUX.2-klein-9b-fp8
+  license: MIT template; weights FLUX Non-Commercial
+  file: workflows/image_flux2_klein_image_edit_9b_distilled.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_flux2_klein_image_edit_9b_distilled.json
+  upstream_sha256: ba18ac2f985bfe71255c439e869cc9a8514941e0d3b84cdd3deb43114e04b7cd
+  models:
+  - flux2-klein-9b-fp8
+  - qwen3-8b-fp8
+  - flux2-vae
+  app:
+    inputs:
+    - - 76
+      - image
+      - 参考图
+    - - 75
+      - text
+      - 提示词
+    - - 75
+      - noise_seed
+      - 固定画面编号
+    outputs:
+    - 9
+- id: flux2-klein-9b-edit-base
+  title: 高画质指令改图（20步基础版 Base 9B）
+  source: https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9b-fp8
+  license: MIT template; weights FLUX Non-Commercial
+  file: workflows/image_flux2_klein_image_edit_9b_base.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_flux2_klein_image_edit_9b_base.json
+  upstream_sha256: 2d135c5a16972e4536e928f892958179d20189cd1e311b28e51f98314174050a
+  models:
+  - flux2-klein-base-9b-fp8
+  - qwen3-8b-fp8
+  - flux2-vae
+  app:
+    inputs:
+    - - 76
+      - image
+      - 参考图
+    - - 75
+      - text
+      - 提示词
+    - - 75
+      - noise_seed
+      - 固定画面编号
+    outputs:
+    - 9
+- id: flux2-klein-9b-kv-edit
+  title: KV-Cache 双图融合编辑（4步极速 9B KV）
+  source: https://huggingface.co/black-forest-labs/FLUX.2-klein-9b-kv-fp8
+  license: MIT template; weights FLUX Non-Commercial
+  file: workflows/image_flux2_klein_9b_kv_image_edit.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_flux2_klein_9b_kv_image_edit.json
+  upstream_sha256: 1449ced25897ce3a495d024313b6aca3fec0f3348f52e7f40ccd6a274f6e0e2a
+  optional: true
+  models:
+  - flux2-klein-9b-kv-fp8
+  - qwen3-8b-fp8
+  - flux2-vae
+  app:
+    inputs:
+    - - 76
+      - image
+      - 参考图 1
+    - - 81
+      - image
+      - 参考图 2
+    - - 135
+      - text
+      - 提示词
+    - - 125
+      - noise_seed
+      - 固定画面编号
+    outputs:
+    - 94
+app_default: flux2-klein-9b-t2i
+variants:
+- id: flux-klein-9b-bf16
+  title: FLUX.2 Klein 9B 满血版
+  short_title: 9B 满血版
+  quant: BF16
+  description: 无损 BF16 9B 底模 + 无损 BF16 Qwen3-8B 文本编码器（免鉴权镜像）· 最高画质 · 至少 40GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    flux2-klein-9b-fp8: flux2-klein-9b-bf16
+    flux2-klein-base-9b-fp8: flux2-klein-base-9b-bf16
+    qwen3-8b-fp8: qwen3-8b-bf16

@@ -14,7 +14,7 @@ fallback_accelerators:
 - L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
-  commit: f40a4fb
+  commit: b123640
   args:
   - --preview-method
   - auto
@@ -28,7 +28,7 @@ comfyui:
     TORCH_CUDNN_V8_API: '1'
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
-  package: comfyui-frontend-package==1.59.15
+  package: comfyui-frontend-package==1.62.4
 model_aliases:
   umt5_xxl_fp16.safetensors: umt5-xxl-fp8
 models:

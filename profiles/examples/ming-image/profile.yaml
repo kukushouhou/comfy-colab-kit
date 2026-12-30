@@ -1,0 +1,153 @@
+# Ming-Image 0.2 Design (INT8 / BF16) profile for Colab L4, A100, G4 & H100.
+# Official Comfy-Org templates (MIT, vendored unchanged); weights MIT (Comfy-Org/Ming-Image) + Apache-2.0 (Qwen3.8-27B).
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: ming-image
+family: Ming-Image
+title: Ming-Image 设计标准版
+short_title: 设计标准版
+quant: INT8
+description: 蚂蚁 Ming-Image 0.2 Design 平面设计与排版生图/改图（INT8）· 精准中英文文字渲染 · 至少 24GB 显存
+accelerator: L4
+high_mem: false
+fallback_accelerators:
+- A100
+- G4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: b123640
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '0.5'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.62.4
+models:
+- id: ming-design-int8
+  dest: diffusion_models/ming_image_0.2_design_int8_convrot.safetensors
+  url: hf://Comfy-Org/Ming-Image/diffusion_models/ming_image_0.2_design_int8_convrot.safetensors
+  license: MIT
+  sha256: 40732a86d99e47df8decc99acdee45ee42fd5d7ea6d3c70d5b6d40ec999a55a1
+  size_gb: 5.75
+  core: true
+- id: ming-ling-mini-int8
+  dest: text_encoders/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors
+  url: hf://Comfy-Org/Ming-Image/text_encoders/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors
+  license: MIT
+  sha256: ea4403f8b20a46585273e277ea3ce505e0b96469e0b6ff3e9884654691fd9310
+  size_gb: 18.17
+  core: true
+- id: ming-vae-bf16
+  dest: vae/ming_image_vae_bf16.safetensors
+  url: hf://Comfy-Org/Ming-Image/vae/ming_image_vae_bf16.safetensors
+  license: MIT
+  sha256: 7f5bed402dc8c77dc2e0ab1929a85d4df433b7cf7b599dfa8c353da98db0b90a
+  size_gb: 0.24
+  core: true
+- id: qwen38-27b-w4a8
+  dest: text_encoders/qwen3.8_27b_w4a8.safetensors
+  url: hf://Comfy-Org/Qwen3.8-27B/text_encoders/qwen3.8_27b_w4a8.safetensors
+  license: Apache-2.0
+  sha256: 9b992a8f6142e6bad602ecc7bab1a56580483c2651824dd0ae64c346e08f60a5
+  size_gb: 16.1
+  core: true
+- id: ming-design-bf16
+  dest: diffusion_models/ming_image_0.2_design_bf16.safetensors
+  url: hf://Comfy-Org/Ming-Image/diffusion_models/ming_image_0.2_design_bf16.safetensors
+  license: MIT
+  sha256: a1c168101f77348673a22106e81c5e3247a14035c1ce4f90a166af394fcabb03
+  size_gb: 11.46
+workflows:
+- id: ming-design-t2i
+  title: 平面设计文生图（Ming-Image 0.2 Design）
+  short_title: 平面设计生图
+  source: https://huggingface.co/Comfy-Org/Ming-Image
+  license: MIT template & Ming weights; Apache-2.0 Qwen3.8 PE
+  file: workflows/official_image_ming_image_01_design_t2i.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_ming_image_01_design_t2i.json
+  upstream_sha256: 7d16d4141760e8f530533213f5f20ab84e7c312f0a6d8024a425b828d3ef83a2
+  models:
+  - ming-design-int8
+  - ming-ling-mini-int8
+  - ming-vae-bf16
+  - qwen38-27b-w4a8
+  app:
+    inputs:
+    - - 80
+      - value_2
+      - 设计提示词
+    - - 75
+      - aspect_ratio
+      - 画面比例
+    - - 75
+      - megapixels
+      - 画面清晰度
+    - - 80
+      - switch
+      - 自动润色提示词
+    - - 80
+      - steps
+      - 采样步数
+    - - 80
+      - noise_seed
+      - 固定画面编号
+    outputs:
+    - 84
+- id: ming-design-edit
+  title: 平面设计改图与排版（Ming-Image 0.2 Design）
+  short_title: 平面设计改图
+  source: https://huggingface.co/Comfy-Org/Ming-Image
+  license: MIT template & Ming weights
+  file: workflows/official_image_ming_image_01_design_image_edit.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_ming_image_01_design_image_edit.json
+  upstream_sha256: 022a7c43c28fbf59fa8e98421a32e111603bea1497f0c9463e71f3dd14e51636
+  models:
+  - ming-design-int8
+  - ming-ling-mini-int8
+  - ming-vae-bf16
+  app:
+    inputs:
+    - - 49
+      - image
+      - 待编辑原图
+    - - 93
+      - high_level_description
+      - 整体设计描述
+    - - 93
+      - background
+      - 背景与环境描述
+    - - 93
+      - aesthetics
+      - 风格与氛围关键词
+    - - 93
+      - lighting
+      - 光影描述
+    - - 80
+      - steps
+      - 采样步数
+    - - 80
+      - noise_seed
+      - 固定画面编号
+    outputs:
+    - 344
+app_default: ming-design-t2i
+variants:
+- id: ming-image-bf16
+  title: Ming-Image 设计高精版
+  short_title: 设计高精版
+  quant: BF16
+  description: 蚂蚁 Ming-Image 0.2 Design 无损 BF16 主模型（11.46 GB）· 平面设计与文字排版最高精度 · 至少 40GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    ming-design-int8: ming-design-bf16

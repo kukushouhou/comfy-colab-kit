@@ -1,0 +1,179 @@
+# SeedVR2 Native 3B/7B Video & Image Upscale profile for Colab L4, A100, G4 & H100.
+# Official Comfy-Org templates (MIT, vendored unchanged); weights Apache-2.0 from Comfy-Org/SeedVR2.
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: seedvr2-upscale
+family: SeedVR2
+title: SeedVR2 3B 极速超分版
+short_title: 3B 极速版
+quant: INT8
+description: 字节 SeedVR2 原生零插件视频与图片超分修复（3B INT8）· 单步扩散放大与色彩校正 · 至少 16GB 显存
+accelerator: L4
+high_mem: false
+fallback_accelerators:
+- A100
+- G4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: b123640
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '0.5'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.62.4
+models:
+- id: seedvr2-3b-int8
+  dest: diffusion_models/seedvr2_3b_int8_convrot.safetensors
+  url: hf://Comfy-Org/SeedVR2/diffusion_models/seedvr2_3b_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: c3dec8bcc5916843a8a858572970597462e1f2dc598d6dfd818f6cd40f53a157
+  size_gb: 3.22
+  core: true
+- id: seedvr2-ema-vae
+  dest: vae/seedvr2_ema_vae_fp16.safetensors
+  url: hf://Comfy-Org/SeedVR2/vae/seedvr2_ema_vae_fp16.safetensors
+  license: Apache-2.0
+  sha256: 20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1
+  size_gb: 0.47
+  core: true
+- id: seedvr2-7b-int8
+  dest: diffusion_models/seedvr2_7b_int8_convrot.safetensors
+  url: hf://Comfy-Org/SeedVR2/diffusion_models/seedvr2_7b_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: 5aa0d25fc9d35e449b659d0c9a5dcb22e2a4fa04032101b95a39da42b32c1be6
+  size_gb: 7.76
+- id: seedvr2-7b-fp16
+  dest: diffusion_models/seedvr2_7b_fp16.safetensors
+  url: hf://Comfy-Org/SeedVR2/diffusion_models/seedvr2_7b_fp16.safetensors
+  license: Apache-2.0
+  sha256: 2742ca6fee63bc5cc1773f426dd4b07b78cad27f51c9ea5cd42b035e6b592252
+  size_gb: 15.35
+workflows:
+- id: seedvr2-3b-video
+  title: 视频超分修复（SeedVR2 3B INT8 · 支持片段裁切与分块）
+  short_title: 视频超分
+  source: https://huggingface.co/Comfy-Org/SeedVR2
+  license: MIT template; weights Apache-2.0
+  file: workflows/official_utility_seedvr2_3b_int8_upscale_video.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/utility_seedvr2_3b_int8_upscale_video.json
+  upstream_sha256: 014ca81879e26bd8b412db7a7786d6d55e4633ac72fed6f560e7e9ba20bae429
+  models:
+  - seedvr2-3b-int8
+  - seedvr2-ema-vae
+  app:
+    inputs:
+    - - 73
+      - file
+      - 待超分视频
+    - - 66
+      - resize_type.multiplier_1
+      - 放大倍率
+    - - 66
+      - switch
+      - 裁切视频片段
+    - - 66
+      - start_time
+      - 起始时间（秒）
+    - - 66
+      - duration
+      - 截取时长（秒）
+    - - 66
+      - value
+      - 分块显存优化
+    - - 66
+      - color_correction_method
+      - 色彩校正方式
+    - - 66
+      - seed_1
+      - 固定画面编号
+    outputs:
+    - 76
+- id: seedvr2-3b-image
+  title: 图片超分修复（SeedVR2 3B INT8）
+  short_title: 图片超分 3B
+  source: https://huggingface.co/Comfy-Org/SeedVR2
+  license: MIT template; weights Apache-2.0
+  file: workflows/official_utility_seedvr2_3b_int8_upscale_image.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/utility_seedvr2_3b_int8_upscale_image.json
+  upstream_sha256: ea27b9ddf8cb697a068814bb83e54e28f7098490066d191926a942f0ff460e66
+  models:
+  - seedvr2-3b-int8
+  - seedvr2-ema-vae
+  app:
+    inputs:
+    - - 1
+      - image
+      - 待超分图片
+    - - 66
+      - resize_type.multiplier
+      - 放大倍率
+    - - 66
+      - color_correction_method
+      - 色彩校正方式
+    - - 66
+      - seed
+      - 固定画面编号
+    outputs:
+    - 9
+- id: seedvr2-7b-image
+  title: 高清图片超分修复（SeedVR2 7B INT8）
+  short_title: 图片超分 7B
+  source: https://huggingface.co/Comfy-Org/SeedVR2
+  license: MIT template; weights Apache-2.0
+  file: workflows/official_utility_seedvr2_7b_int8_upscale_image.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/utility_seedvr2_7b_int8_upscale_image.json
+  upstream_sha256: 7adfee6658f29aa8ceec1a7f4acb4826de064152358f040ac460535efcdf1448
+  models:
+  - seedvr2-7b-int8
+  - seedvr2-ema-vae
+  app:
+    inputs:
+    - - 1
+      - image
+      - 待超分图片
+    - - 66
+      - resize_type.multiplier
+      - 放大倍率
+    - - 66
+      - color_correction_method
+      - 色彩校正方式
+    - - 66
+      - seed
+      - 固定画面编号
+    outputs:
+    - 9
+app_default: seedvr2-3b-video
+variants:
+- id: seedvr2-upscale-7b
+  title: SeedVR2 7B 高清超分版
+  short_title: 7B 高清版
+  quant: INT8
+  description: 字节 SeedVR2 7B INT8 视频与图片超分（7.76 GB）· 更强细节还原 · 至少 24GB 显存
+  accelerator: L4
+  high_mem: false
+  fallback_accelerators:
+  - A100
+  - G4
+  models_map:
+    seedvr2-3b-int8: seedvr2-7b-int8
+- id: seedvr2-upscale-7b-fp16
+  title: SeedVR2 7B 无损高精版
+  short_title: 7B 无损版
+  quant: FP16
+  description: 字节 SeedVR2 7B 无损 FP16（15.35 GB）· 最高清晰度视频与图片超分 · 至少 40GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    seedvr2-3b-int8: seedvr2-7b-fp16
+    seedvr2-7b-int8: seedvr2-7b-fp16

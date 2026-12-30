@@ -9,7 +9,7 @@ description: 80亿大杯 20步高画质 / 8步 TurboX 加速 · 可选 2.5B 中�
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
-  commit: bc5f880
+  commit: b123640
   args:
   - --preview-method
   - auto
@@ -23,7 +23,7 @@ comfyui:
     TORCH_CUDNN_V8_API: '1'
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
-  package: comfyui-frontend-package==1.57.1
+  package: comfyui-frontend-package==1.62.4
 models:
 - id: sd35l-fp8
   dest: checkpoints/sd3.5_large_fp8_scaled.safetensors

@@ -1069,7 +1069,7 @@ def test_minimax_h3_video_dual_vae_prepare_across_top_and_subgraph_workflows(mon
             by_id = {n["id"]: n for n in g["nodes"]}
             linear_inputs = g["extra"]["linearData"]["inputs"]
             wid = wf["id"]
-            if wid in ("h3-r2v", "h3-controlnet", "h3-extender-latent", "h3-continue"):
+            if wid in ("h3-r2v", "h3-controlnet", "h3-extender-latent", "h3-continue", "h3-character-swap"):
                 vae_nid = 5 if wid in ("h3-extender-latent", "h3-continue") else 119
                 vnode = by_id[vae_nid]
                 assert vnode["widgets_values"][0] == expected_sol, (wid, accel)
@@ -1093,7 +1093,7 @@ def test_minimax_h3_video_dual_vae_prepare_across_top_and_subgraph_workflows(mon
                 inner_vae = next(sn for sn in sg["nodes"] if sn["id"] == inner_id)
                 assert inner_vae["widgets_values"][0] == expected_sol, (wid, accel)
             # Audio VAE node must remain untouched
-            if wid in ("h3-r2v", "h3-controlnet"):
+            if wid in ("h3-r2v", "h3-controlnet", "h3-character-swap"):
                 assert by_id[120]["widgets_values"][0] == "minimax_h3_audio_vae_fp32.safetensors"
             elif wid in ("h3-extender-latent", "h3-continue"):
                 assert by_id[6]["widgets_values"][0] == "minimax_h3_audio_vae_fp32.safetensors"

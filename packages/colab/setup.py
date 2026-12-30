@@ -1637,7 +1637,7 @@ def _sync_hunyuan_metadata(g, nodes, wf):
 
 
 H3_VIDEO_WORKFLOWS = {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet", "h3-t2v",
-                      "h3-continue", "h3-extender-latent"}
+                      "h3-continue", "h3-extender-latent", "h3-character-swap"}
 
 
 def _uses_h3_video_adapter(wf):
@@ -1783,7 +1783,7 @@ def _apply_h3(g, wf):
         for i, image in enumerate(images, 1):
             _h3_link(g, image, selector, f"image_{i}")
 
-    if wid in ("h3-r2v", "h3-controlnet"):
+    if wid in ("h3-r2v", "h3-controlnet", "h3-character-swap"):
         pos = nodes[138]["pos"]
     elif wid in ("h3-continue", "h3-extender-latent"):
         pos = [-1280, 5060 if wid == "h3-continue" else 5520]
@@ -1793,7 +1793,7 @@ def _apply_h3(g, wf):
                          ["", False, enhancer.get("filename", "")])
     for i, image in enumerate(images, 1):
         _h3_link(g, image, prompt, f"image_{i}")
-    if wid in ("h3-r2v", "h3-controlnet"):
+    if wid in ("h3-r2v", "h3-controlnet", "h3-character-swap"):
         # Replace only the source of the existing prompt link, keeping its native destination.
         old = nodes[138]
         g["nodes"].remove(old)
@@ -2282,7 +2282,7 @@ def _h3_videos():
 def _check_running_h3_nodes(videos):
     """Installed Python files do not add nodes to an already running ComfyUI process."""
     names = {"KitH3Prompt"}
-    if videos & {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet"}:
+    if videos & {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet", "h3-character-swap"}:
         names.add("KitH3Resolution")
     if videos & {"h3-continue", "h3-extender-latent"}:
         names.update(("MiniMaxH3Extender", "MiniMaxH3MotionContextDiskFinalDecode", "KitH3VideoOutput"))

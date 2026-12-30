@@ -88,7 +88,7 @@ def test_h3_public_catalog_installer_and_downloader_agree(pid, expected):
 def test_video_sources_and_promoted_inputs_for_each_boot_selection():
     raw = {w["id"]: w for w in VIDEO.raw["workflows"]}
     assert VIDEO.app_default == "h3-r2v"
-    assert len(raw) == 7 and VIDEO.total_size_gb(accelerator="A100") == 49.11
+    assert len(raw) == 8 and VIDEO.total_size_gb(accelerator="A100") == 49.11
     assert raw["h3-extend"]["title"] == "末帧续拍（图片）"
     assert raw["h3-continue"]["title"] == "视频续接"
     assert raw["h3-extender-latent"]["title"] == "视频动作参考"
@@ -112,9 +112,10 @@ def test_video_sources_and_promoted_inputs_for_each_boot_selection():
         fetch = build_fetch_plan(VIDEO, SETTINGS, [wid], "A100")
         assert [w["id"] for w in fetch["workflows"]] == [wid]
         assert fetch["workflows"][0]["h3_enhancer"] == plan["h3_enhancer"]
-        assert not {"relayvsr-x2", "relayvsr-vae", "h3-latent-upscaler", "pe-27b"} & {
-            m["id"] for m in fetch["models"]
-        }
+        forbidden = {"relayvsr-x2", "relayvsr-vae", "pe-27b"} | (
+            set() if wid == "h3-character-swap" else {"h3-latent-upscaler"}
+        )
+        assert not forbidden & {m["id"] for m in fetch["models"]}
     for p, ids in ((VIDEO, [FETCH, "unknown"]), (VIDEO, ["h3-enhancer"]), (IMAGE, [FETCH])):
         with pytest.raises(ValueError):
             build_fetch_plan(p, SETTINGS, ids)
@@ -240,7 +241,7 @@ async def test_fetch_accepts_the_entire_public_pending_list(tmp_path):
         await session.wake(VIDEO.id, accelerator="A100")
         await session._task
         pending = (await (await client.get("/_gate/status")).json())["models"]["on_demand"]
-        assert set(pending) == {FETCH, "h3-controlnet", "h3-t2v"}
+        assert set(pending) == {FETCH, "h3-controlnet", "h3-t2v", "h3-character-swap"}
         plans = []
 
         async def capture(name, src, dst):
@@ -255,10 +256,10 @@ async def test_fetch_accepts_the_entire_public_pending_list(tmp_path):
         assert not session.on_demand and not session.fetch_error
         plan, = plans
         assert plan["fetch_ids"] == pending
-        assert {w["id"] for w in plan["workflows"]} == {"h3-controlnet", "h3-t2v"}
+        assert {w["id"] for w in plan["workflows"]} == {"h3-controlnet", "h3-t2v", "h3-character-swap"}
         ids = [m["id"] for m in plan["models"]]
         assert len(ids) == len(set(ids))
-        assert set(ids) == {m.id for m in VIDEO.models_for(["h3-controlnet", "h3-t2v"])} | {"pe-27b"}
+        assert set(ids) == {m.id for m in VIDEO.models_for(["h3-controlnet", "h3-t2v", "h3-character-swap"])} | {"pe-27b"}
         await session.stop("test")
 
 

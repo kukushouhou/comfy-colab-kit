@@ -1,0 +1,203 @@
+# Z-Image (Turbo / Base / Fun-ControlNet-Union) profile for Colab L4, A100 & G4.
+# Official Comfy-Org templates (MIT, vendored unchanged); weights Apache-2.0.
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: z-image
+family: Z-Image
+title: Z-Image 极速版
+short_title: 极速版
+quant: INT8
+description: 阿里 Z-Image 6B 极速文生图（Turbo INT8）· 可切标准高画质与 ControlNet 构图控制 · 至少 16GB 显存
+accelerator: L4
+high_mem: false
+fallback_accelerators:
+- A100
+- G4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: b123640
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '0.5'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.62.4
+model_aliases:
+  qwen_3_4b.safetensors: qwen3-4b-fp8
+  z_image_turbo_bf16.safetensors: z-image-turbo-int8
+models:
+- id: z-image-turbo-int8
+  dest: diffusion_models/z_image_turbo_int8_convrot.safetensors
+  url: hf://Comfy-Org/z_image_turbo/split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: be517ebd47c912a5626a588e1aeea43e6be4a43c0cdcd2b48a2a780d9f358635
+  size_gb: 5.78
+  core: true
+- id: qwen3-4b-fp8
+  dest: text_encoders/qwen_3_4b_fp8_mixed.safetensors
+  url: hf://Comfy-Org/z_image_turbo/split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors
+  license: Apache-2.0
+  sha256: 72450b19758172c5a7273cf7de729d1c17e7f434a104a00167624cba94f68f15
+  size_gb: 5.25
+  core: true
+- id: flux-ae
+  dest: vae/ae.safetensors
+  url: hf://Comfy-Org/z_image_turbo/split_files/vae/ae.safetensors
+  license: Apache-2.0
+  sha256: afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38
+  size_gb: 0.31
+  core: true
+- id: z-image-base-int8
+  dest: diffusion_models/z_image_int8_convrot.safetensors
+  url: hf://Comfy-Org/z_image/split_files/diffusion_models/z_image_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: eb2b470694fbd9778f15efd309000ea0091312c018c10a352c120b1da9bf4279
+  size_gb: 5.78
+- id: z-image-fun-controlnet
+  dest: model_patches/Z-Image-Turbo-Fun-Controlnet-Union.safetensors
+  url: hf://alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union/Z-Image-Turbo-Fun-Controlnet-Union.safetensors
+  license: Apache-2.0
+  sha256: 86c085c0d7853f12ce5183499934b54d08371c60f549c5a6b20615cd23989388
+  size_gb: 2.89
+- id: z-image-turbo-bf16
+  dest: diffusion_models/z_image_turbo_bf16.safetensors
+  url: hf://Comfy-Org/z_image_turbo/split_files/diffusion_models/z_image_turbo_bf16.safetensors
+  license: Apache-2.0
+  sha256: 2407613050b809ffdff18a4ac99af83ea6b95443ecebdf80e064a79c825574a6
+  size_gb: 11.46
+- id: z-image-base-bf16
+  dest: diffusion_models/z_image_bf16.safetensors
+  url: hf://Comfy-Org/z_image/split_files/diffusion_models/z_image_bf16.safetensors
+  license: Apache-2.0
+  sha256: 996a67d3ff666946b1c25cbc16d1b1918b6cc0ac166309e23fe3b3d830263dee
+  size_gb: 11.46
+- id: qwen3-4b-bf16
+  dest: text_encoders/qwen_3_4b.safetensors
+  url: hf://Comfy-Org/z_image_turbo/split_files/text_encoders/qwen_3_4b.safetensors
+  license: Apache-2.0
+  sha256: 6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a
+  size_gb: 7.49
+workflows:
+- id: z-image-turbo-t2i
+  title: 极速文生图（Z-Image Turbo 6B）
+  short_title: 极速文生图
+  source: https://huggingface.co/Comfy-Org/z_image_turbo
+  license: MIT template; weights Apache-2.0
+  file: workflows/official_image_z_image_turbo_int8.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_z_image_turbo_int8.json
+  upstream_sha256: 50627ccb3305422ba9298287ecec6be8cbf937307aac7face0a65cf9cae1de48
+  models:
+  - z-image-turbo-int8
+  - qwen3-4b-fp8
+  - flux-ae
+  app:
+    inputs:
+    - - 57
+      - text
+      - 提示词
+    - - 57
+      - width
+      - 图像宽度
+    - - 57
+      - height
+      - 图像高度
+    - - 57
+      - steps
+      - 采样步数
+    - - 57
+      - seed
+      - 固定画面编号
+    outputs:
+    - 9
+- id: z-image-base-t2i
+  title: 标准高画质文生图（Z-Image Base 6B）
+  short_title: 标准高画质
+  source: https://huggingface.co/Comfy-Org/z_image
+  license: MIT template; weights Apache-2.0
+  file: workflows/official_image_z_image_int8.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_z_image_int8.json
+  upstream_sha256: d62b82583921cfe9f4dd09e1f28b2ccf6c113f631648a5126996ce03ec1de984
+  models:
+  - z-image-base-int8
+  - qwen3-4b-fp8
+  - flux-ae
+  app:
+    inputs:
+    - - 76
+      - text
+      - 提示词
+    - - 76
+      - text_1
+      - 不想出现的内容
+    - - 94
+      - aspect_ratio
+      - 画面比例
+    - - 94
+      - megapixels
+      - 画面清晰度
+    - - 76
+      - steps_1
+      - 采样步数
+    - - 76
+      - cfg_1
+      - 提示词贴合度
+    - - 76
+      - seed
+      - 固定画面编号
+    outputs:
+    - 95
+- id: z-image-controlnet
+  title: 构图控制生图（Z-Image Turbo Fun ControlNet Union）
+  short_title: 构图控制
+  source: https://huggingface.co/alibaba-pai/Z-Image-Turbo-Fun-Controlnet-Union
+  license: MIT template; weights Apache-2.0
+  file: workflows/official_image_z_image_turbo_fun_union_controlnet.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_z_image_turbo_fun_union_controlnet.json
+  upstream_sha256: 09ceb04829cfa0185f31f0bc9a01634602f74a9a280a4b8e6c206ab6aa559afb
+  models:
+  - z-image-turbo-int8
+  - qwen3-4b-fp8
+  - flux-ae
+  - z-image-fun-controlnet
+  app:
+    inputs:
+    - - 58
+      - image
+      - 构图参考图
+    - - 70
+      - text
+      - 提示词
+    - - 57
+      - low_threshold
+      - 边缘检测低阈值
+    - - 57
+      - high_threshold
+      - 边缘检测高阈值
+    - - 70
+      - seed
+      - 固定画面编号
+    outputs:
+    - 9
+app_default: z-image-turbo-t2i
+variants:
+- id: z-image-bf16
+  title: Z-Image 高精版
+  short_title: 高精版
+  quant: BF16
+  description: 阿里 Z-Image 6B 无损 BF16 + 无损 Qwen3-4B · 极速 Turbo / 标准高画质 / ControlNet 构图控制 · 至少 24GB 显存
+  accelerator: L4
+  high_mem: false
+  fallback_accelerators:
+  - A100
+  - G4
+  models_map:
+    z-image-turbo-int8: z-image-turbo-bf16
+    z-image-base-int8: z-image-base-bf16
+    qwen3-4b-fp8: qwen3-4b-bf16

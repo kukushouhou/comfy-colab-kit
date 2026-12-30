@@ -10,7 +10,7 @@ description: 50亿轻量快速 · 附 Wan 2.1 1.3B · 文生/图生无声视频 
 accelerator: L4
 comfyui:
   repo: https://github.com/comfyanonymous/ComfyUI
-  commit: bc5f880
+  commit: b123640
   args:
   - --preview-method
   - auto
@@ -23,7 +23,7 @@ comfyui:
     TORCH_CUDNN_V8_API: '1'
     TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
 frontend:
-  package: comfyui-frontend-package==1.57.1
+  package: comfyui-frontend-package==1.62.4
 models:
 - id: wan22-ti2v-5b
   dest: diffusion_models/wan2.2_ti2v_5B_fp16.safetensors

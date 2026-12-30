@@ -1,0 +1,159 @@
+# SenseNova-U1.6 8B MoT (INT8 / BF16) profile for Colab L4, A100, G4 & H100.
+# Official Comfy-Org templates (MIT, vendored unchanged); weights Apache-2.0 from Comfy-Org/SenseNova-U1.
+# yaml-language-server: $schema=../../../packages/schemas/profile.schema.json
+id: sensenova-u1
+family: SenseNova-U1
+title: SenseNova-U1 加速版
+short_title: 加速版
+quant: INT8
+description: 商汤 SenseNova-U1.6 8B 统一生图与改图（INT8）· 内置提示词增强、8步加速与自我反思精修 · 至少 24GB 显存
+accelerator: L4
+high_mem: false
+fallback_accelerators:
+- A100
+- G4
+comfyui:
+  repo: https://github.com/comfyanonymous/ComfyUI
+  commit: b123640
+  args:
+  - --preview-method
+  - auto
+  - --reserve-vram
+  - '0.5'
+  settings:
+    Comfy.LinkRenderMode: 2
+  env:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDA_MODULE_LOADING: LAZY
+    TORCH_CUDNN_V8_API: '1'
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: '1'
+frontend:
+  package: comfyui-frontend-package==1.62.4
+models:
+- id: sensenova-u16-int8
+  dest: checkpoints/sensenova_u1.6_8b_mot_int8_convrot.safetensors
+  url: hf://Comfy-Org/SenseNova-U1/checkpoints/sensenova_u1.6_8b_mot_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: f6e5dc3bfb2023c3d009a8134b8dea8481551afb21b4a03b0e40ce7c651b6f78
+  size_gb: 16.42
+  core: true
+- id: sensenova-u16-8step-lora
+  dest: loras/sensenova_u1.6_8b_mot_8step_lora_bf16.safetensors
+  url: hf://Comfy-Org/SenseNova-U1/loras/sensenova_u1.6_8b_mot_8step_lora_bf16.safetensors
+  license: Apache-2.0
+  sha256: e37315e45125c53b3aeccaf99a58343409a0b7b344454a8978d29d993bb9b2c5
+  size_gb: 0.76
+  core: true
+- id: sensenova-pe-t2i-int8
+  dest: text_encoders/qwen3.5_9b_sensenova_u1.6_pe_t2i_int8_convrot.safetensors
+  url: hf://Comfy-Org/SenseNova-U1/text_encoders/qwen3.5_9b_sensenova_u1.6_pe_t2i_int8_convrot.safetensors
+  license: Apache-2.0
+  sha256: f346be992f0a839a3181ef36086f1be552c8630a0fc8d3b52a0a86a4d1d13401
+  size_gb: 9.09
+  core: true
+- id: qwen21-pe-i2i-int8
+  dest: text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors
+  url: hf://Comfy-Org/Qwen-Image-2.1/text_encoders/qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors
+  license: qwen-research license (see model card; check commercial use)
+  sha256: 32707d01b427e488af252b95c551989aad59f9fec611a694f5db6bde7f0f1f6c
+  size_gb: 8.82
+- id: sensenova-u16-bf16
+  dest: checkpoints/sensenova_u1.6_8b_mot_bf16.safetensors
+  url: hf://Comfy-Org/SenseNova-U1/checkpoints/sensenova_u1.6_8b_mot_bf16.safetensors
+  license: Apache-2.0
+  sha256: 196861c46c63b1461dfb132ec8010d79ac80fe28e729cc5cceab7a282bb6af88
+  size_gb: 32.66
+workflows:
+- id: sensenova-u16-t2i
+  title: 文生图（SenseNova-U1.6 8B · 8步加速/自我精修）
+  short_title: 文生图
+  source: https://huggingface.co/Comfy-Org/SenseNova-U1
+  license: MIT template; weights Apache-2.0
+  file: workflows/official_image_sensenova_u16_t2i.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_sensenova_u16_t2i.json
+  upstream_sha256: 616734fbfe61481a8248e8563bb36728bc99213dda52b5bbcda7c731eaf3bb73
+  models:
+  - sensenova-u16-int8
+  - sensenova-u16-8step-lora
+  - sensenova-pe-t2i-int8
+  overrides:
+  - node: 34
+    widget_index: 0
+    value: true
+  app:
+    inputs:
+    - - 64
+      - value
+      - 提示词
+    - - 60
+      - value
+      - 自动润色提示词
+    - - 42
+      - aspect_ratio
+      - 画面比例
+    - - 42
+      - megapixels
+      - 画面清晰度
+    - - 34
+      - value
+      - 8步加速模式
+    - - 75
+      - value
+      - 自我反思精修
+    - - 7
+      - value
+      - 固定画面编号
+    outputs:
+    - 24
+- id: sensenova-u16-edit
+  title: 图像编辑（SenseNova-U1.6 8B · 8步加速/自我精修）
+  short_title: 图像编辑
+  source: https://huggingface.co/Comfy-Org/SenseNova-U1
+  license: MIT template; weights Apache-2.0 + qwen-research PE
+  file: workflows/official_image_sensenova_u16_image_edit.json
+  upstream_url: https://raw.githubusercontent.com/Comfy-Org/workflow_templates/main/templates/image_sensenova_u16_image_edit.json
+  upstream_sha256: f297772552471a7e8f41e6460ce23ebb68a8327be8740298c5e84fd2102b5bcd
+  models:
+  - sensenova-u16-int8
+  - sensenova-u16-8step-lora
+  - qwen21-pe-i2i-int8
+  overrides:
+  - node: 34
+    widget_index: 0
+    value: true
+  app:
+    inputs:
+    - - 79
+      - image
+      - 待编辑原图
+    - - 64
+      - value
+      - 编辑指令
+    - - 60
+      - value
+      - 自动润色提示词
+    - - 34
+      - value
+      - 8步加速模式
+    - - 75
+      - value
+      - 自我反思精修
+    - - 7
+      - value
+      - 固定画面编号
+    outputs:
+    - 24
+app_default: sensenova-u16-t2i
+variants:
+- id: sensenova-u1-bf16
+  title: SenseNova-U1 满血高精版
+  short_title: 满血高精版
+  quant: BF16
+  description: 商汤 SenseNova-U1.6 8B 无损 BF16（32.66 GB）· 文生图与图像编辑 · 至少 48GB 显存
+  accelerator: A100
+  high_mem: true
+  fallback_accelerators:
+  - G4
+  - H100
+  models_map:
+    sensenova-u16-int8: sensenova-u16-bf16
