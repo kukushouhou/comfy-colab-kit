@@ -70,7 +70,9 @@ from .vault import (
     create_passcode_hash,
     create_vault_envelope,
     decrypt_bytes,
+    normalize_project_name,
     open_decrypted_output_stream,
+    validate_project_secret,
 )
 
 log = logging.getLogger("gate")
@@ -473,9 +475,25 @@ def _projects_payload_for_request(
     raw_projects = db.list_projects(include_secrets=False)
     active_pid = _resolve_active_project_id(request, explicit_pid=override_active_pid)
     vault.set_active_project_id(skey, active_pid)
-    items: list[dict[str, Any]] = []
+
+    # Fold same-name high-security vaults into a single entry with no hint of siblings.
+    folded_projects: list[tuple[dict[str, Any], bool]] = []
+    vault_group_pos: dict[str, int] = {}
     for p in raw_projects:
         unlocked = vault.is_unlocked(skey, p, touch=False)
+        if p.get("mode") == "vault":
+            norm_name = normalize_project_name(p.get("name"))
+            if norm_name in vault_group_pos:
+                pos = vault_group_pos[norm_name]
+                _prev_p, prev_unlocked = folded_projects[pos]
+                if unlocked and not prev_unlocked:
+                    folded_projects[pos] = (p, True)
+                continue
+            vault_group_pos[norm_name] = len(folded_projects)
+        folded_projects.append((p, unlocked))
+
+    items: list[dict[str, Any]] = []
+    for p, unlocked in folded_projects:
         item = {
             "id": p["id"],
             "name": p["name"],
@@ -1878,33 +1896,92 @@ async def create_project_route(request: web.Request) -> web.Response:
 
     db: GateDB = request.app[DB_KEY]
     vault: ProjectVaultManager = request.app[VAULT]
+    skey = _vault_skey(request)
+    client_ip = get_client_ip(request)
     pid = f"prj_{secrets.token_hex(6)}"
     pw_hash = ""
     envelope = ""
     raw_dek: bytes | None = None
 
-    try:
-        if mode == "passcode":
-            pw_hash = await asyncio.get_running_loop().run_in_executor(None, create_passcode_hash, secret)
-        elif mode == "vault":
-            envelope, raw_dek = await asyncio.get_running_loop().run_in_executor(
-                None, create_vault_envelope, secret, pid
-            )
-        proj = db.create_project(
-            name,
-            mode=mode,
-            color=color,
-            password_hash=pw_hash,
-            vault_envelope=envelope,
-            project_id=pid,
-        )
-    except ValueError as ve:
-        return err(400, "bad_request", str(ve))
+    if mode == "vault":
+        # Serialize vault creation so concurrent same-name requests cannot bypass passphrase
+        # collision checks or mount two same-name vaults simultaneously.
+        async with vault.create_lock:
+            try:
+                validate_project_secret(secret, min_len=6)
+                if name:
+                    existing_same_name = db.list_projects_by_name(name, include_secrets=True)
+                    if existing_same_name:
+                        if any(str(ep.get("mode") or "open") != "vault" for ep in existing_same_name):
+                            raise ValueError("已存在同名项目")
+                        blocked, status_code, msg = await asyncio.get_running_loop().run_in_executor(
+                            None,
+                            lambda: vault.check_vault_group_secret_collision(
+                                name,
+                                existing_same_name,
+                                secret,
+                                client_ip=client_ip,
+                                session_key=skey,
+                            ),
+                        )
+                        if blocked:
+                            return err(
+                                status_code,
+                                "invalid_project_secret" if status_code == 429 else "bad_request",
+                                msg,
+                            )
+                envelope, raw_dek = await asyncio.get_running_loop().run_in_executor(
+                    None, create_vault_envelope, secret, pid
+                )
+                proj = db.create_project(
+                    name,
+                    mode=mode,
+                    color=color,
+                    password_hash=pw_hash,
+                    vault_envelope=envelope,
+                    project_id=pid,
+                )
+            except ValueError as ve:
+                return err(400, "bad_request", str(ve))
 
-    skey = _vault_skey(request)
-    vault.mount_created_project(skey, proj, dek=raw_dek, set_active=set_active)
-    if set_active and mode in ("passcode", "vault"):
-        vault.set_gpu_project(pid)
+            # Re-read the latest same-name group inside create_lock right before mounting so
+            # sibling_active is never decided on a stale pre-await snapshot.
+            latest_same_name = db.list_projects_by_name(name, include_secrets=False)
+            sibling_active = vault.has_active_sibling_vault(latest_same_name, exclude_pid=pid)
+            if sibling_active:
+                # Keep the already-active sibling untouched and leave the newly created sibling locked.
+                # `raw_dek` is an immutable bytes object returned by create_vault_envelope (never mounted
+                # into `_vault_deks`), so dropping the reference without ctypes memory mutation is intentional.
+                raw_dek = None
+                request.app[JOBS].mark_db_dirty()
+                payload = _projects_payload_for_request(request)
+                return web.json_response(
+                    {"project": {**proj, "unlocked": False}, "active_project_id": payload["active_project_id"]},
+                    status=201,
+                )
+
+            vault.mount_created_project(skey, proj, dek=raw_dek, set_active=set_active)
+            if set_active:
+                vault.set_gpu_project(pid)
+    else:
+        try:
+            if mode == "passcode":
+                pw_hash = await asyncio.get_running_loop().run_in_executor(None, create_passcode_hash, secret)
+            proj = db.create_project(
+                name,
+                mode=mode,
+                color=color,
+                password_hash=pw_hash,
+                vault_envelope=envelope,
+                project_id=pid,
+            )
+        except ValueError as ve:
+            return err(400, "bad_request", str(ve))
+
+        vault.mount_created_project(skey, proj, dek=None, set_active=set_active)
+        if set_active and mode == "passcode":
+            vault.set_gpu_project(pid)
+
     request.app[JOBS].mark_db_dirty()
     payload = _projects_payload_for_request(
         request, override_active_pid=(pid if set_active else None)
@@ -1958,31 +2035,57 @@ async def unlock_project_route(request: web.Request) -> web.Response:
     set_active = bool(body.get("set_active", False))
     skey = _vault_skey(request)
     client_ip = get_client_ip(request)
-    ok, msg = await asyncio.get_running_loop().run_in_executor(
-        None,
-        lambda: vault.unlock_project(
-            skey, proj, secret, client_ip=client_ip, set_active=set_active
-        ),
-    )
+    real_pid = pid
+    if proj.get("mode") == "vault":
+        # Share `vault.create_lock` with vault creation so concurrent unlocks or unlock+create
+        # on the same-name group are strictly serialized and can never enable two siblings at once.
+        async with vault.create_lock:
+            candidates = [
+                p
+                for p in db.list_projects_by_name(str(proj["name"]), include_secrets=True)
+                if p.get("mode") == "vault"
+            ]
+            if not candidates:
+                candidates = [proj]
+            ok, msg, matched_proj = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: vault.unlock_vault_group(
+                    skey,
+                    str(proj["name"]),
+                    candidates,
+                    secret,
+                    client_ip=client_ip,
+                    set_active=set_active,
+                ),
+            )
+            if ok and matched_proj is not None:
+                real_pid = str(matched_proj["id"])
+    else:
+        ok, msg = await asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: vault.unlock_project(
+                skey, proj, secret, client_ip=client_ip, set_active=set_active
+            ),
+        )
     if not ok:
         status_code = 429 if "分钟" in msg else 401
         return err(status_code, "invalid_project_secret", msg)
     # Wake dispatcher in case deferred vault jobs were waiting for DEK
     request.app[JOBS]._wake_event.set()
     if set_active and proj.get("mode") in ("passcode", "vault"):
-        vault.set_gpu_project(pid)
+        vault.set_gpu_project(real_pid)
     payload = _projects_payload_for_request(
-        request, override_active_pid=(pid if set_active else None)
+        request, override_active_pid=(real_pid if set_active else None)
     )
     _sync_private_gpu_gate(request.app, force_broadcast=True)
-    item = next((x for x in payload["projects"] if x["id"] == pid), None)
+    item = next((x for x in payload["projects"] if x["id"] == real_pid), None)
     resp = web.json_response({
         "ok": True,
         "project": item,
         "active_project_id": payload["active_project_id"],
     })
     if set_active:
-        _set_active_project_cookie(request, resp, pid)
+        _set_active_project_cookie(request, resp, real_pid)
     return resp
 
 

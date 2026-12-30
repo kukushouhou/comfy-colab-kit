@@ -13,6 +13,7 @@ from typing import Any, AsyncIterator
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .db import normalize_project_name
 from .local_auth import LoginAttemptLimiter, hash_password, verify_password
 from .storage import ArchiveStore, parse_range_header
 
@@ -551,6 +552,7 @@ class ProjectVaultManager:
         self._gpu_project_id: str = ""
         self._last_private_gate_pid: str = ""
         self.limiter = LoginAttemptLimiter(max_failures=5, window_s=900.0, lock_s=900.0)
+        self.create_lock = asyncio.Lock()
 
     def _now(self, now: float | None = None) -> float:
         return time.time() if now is None else float(now)
@@ -668,6 +670,172 @@ class ProjectVaultManager:
             return True, ""
 
         return False, "未知项目模式"
+
+    def is_project_active_anywhere(
+        self,
+        project: dict[str, Any] | None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Return True if the project is unlocked in any session or still holds in-flight custody."""
+        if not project:
+            return False
+        mode = str(project.get("mode") or "open")
+        if mode == "open":
+            return True
+        pid = str(project.get("id") or "")
+        if not pid:
+            return False
+        t = self._now(now)
+        self._maybe_wipe_dek(pid, now=t)
+        alive_sessions = self._prune_expired_sessions_for(pid, t)
+        if alive_sessions > 0 or bool(self._inflight_jobs.get(pid)):
+            return True
+        return mode == "vault" and pid in self._vault_deks
+
+    def has_active_sibling_vault(
+        self,
+        siblings: list[dict[str, Any]],
+        *,
+        exclude_pid: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """Return True if any other vault in the same-name group is currently active/in-use."""
+        t = self._now(now)
+        ex = str(exclude_pid or "")
+        for p in siblings:
+            if str(p.get("mode") or "open") != "vault":
+                continue
+            pid = str(p.get("id") or "")
+            if not pid or pid == ex:
+                continue
+            if self.is_project_active_anywhere(p, now=t):
+                return True
+        return False
+
+    @staticmethod
+    def vault_group_rate_key(
+        group_name: str, *, client_ip: str = "", session_key: str = ""
+    ) -> str:
+        # Reuse existing client_ip/session_key bucketing (same trust boundary as login & passcode
+        # limiters) so trusted reverse proxies isolate real clients without breaking local/test flows.
+        norm_name = normalize_project_name(group_name)
+        return f"vgrp:{norm_name}:{client_ip or session_key or 'local'}"
+
+    def check_vault_group_secret_collision(
+        self,
+        group_name: str,
+        existing_same_name: list[dict[str, Any]],
+        secret: str,
+        *,
+        client_ip: str = "",
+        session_key: str = "",
+        now: float | None = None,
+    ) -> tuple[bool, int, str]:
+        """Check whether `secret` collides with any existing vault in the same-name group.
+
+        Shares the group's `vgrp:` anti-brute-force limiter and evaluates all envelopes without
+        short-circuiting so `POST /_gate/projects` cannot act as an unthrottled password oracle.
+        Returns `(blocked, http_status, error_message)`.
+        """
+        t = self._now(now)
+        rate_key = self.vault_group_rate_key(group_name, client_ip=client_ip, session_key=session_key)
+        create_probe_key = f"vcreate:{normalize_project_name(group_name)}:{client_ip or session_key or 'local'}"
+        for key in (rate_key, create_probe_key):
+            locked_s = self.limiter.check_locked(key, now=t)
+            if locked_s > 0:
+                mins = max(1, int(math.ceil(locked_s / 60.0)))
+                return True, 429, f"尝试失败次数过多，请 {mins} 分钟后再试"
+
+        collided = False
+        for ep in existing_same_name:
+            if str(ep.get("mode") or "open") != "vault":
+                continue
+            if unwrap_vault_envelope(secret, str(ep["id"]), str(ep.get("vault_envelope") or "")) is not None:
+                collided = True
+
+        # Throttle repeated same-name vault creation probes so POST /_gate/projects cannot be used
+        # as an unthrottled password oracle even when guesses miss (201).
+        _c_rem, c_lock_s = self.limiter.record_failure(create_probe_key, now=t)
+
+        if collided:
+            _rem, l_s = self.limiter.record_failure(rate_key, now=t)
+            if l_s > 0 or c_lock_s > 0:
+                return True, 429, "密钥连续错误过多，已临时锁定 15 分钟"
+            # Generic duplicate-name error so password collisions do not leak sibling existence.
+            return True, 400, "已存在同名项目"
+
+        if c_lock_s > 0:
+            return True, 429, "尝试失败次数过多，请 15 分钟后再试"
+
+        return False, 200, ""
+
+    def unlock_vault_group(
+        self,
+        session_key: str,
+        group_name: str,
+        candidates: list[dict[str, Any]],
+        secret: str,
+        *,
+        client_ip: str = "",
+        set_active: bool = False,
+        now: float | None = None,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Unlock a vault from a same-name vault group by matching passphrase.
+
+        Uses one shared rate-limit key for the whole same-name group and enforces mutual
+        exclusion across sessions and in-flight jobs without revealing sibling vaults.
+        """
+        t = self._now(now)
+        vault_cands = [p for p in candidates if str(p.get("mode") or "open") == "vault"]
+        if not vault_cands:
+            return False, "未知项目模式", None
+
+        eff_name = group_name or str(vault_cands[0].get("name") or "")
+        rate_key = self.vault_group_rate_key(eff_name, client_ip=client_ip, session_key=session_key)
+        locked_s = self.limiter.check_locked(rate_key, now=t)
+        if locked_s > 0:
+            mins = max(1, int(math.ceil(locked_s / 60.0)))
+            return False, f"尝试失败次数过多，请 {mins} 分钟后再试", None
+
+        # Evaluate all candidates to avoid timing side-channels between sibling vaults.
+        # Passphrase uniqueness is enforced under `create_lock` (and rename forbids duplicates),
+        # so at most one candidate can match in steady state.
+        matched_proj: dict[str, Any] | None = None
+        matched_dek: bytes | None = None
+        for cand in vault_cands:
+            cid = str(cand["id"])
+            dek = unwrap_vault_envelope(secret, cid, str(cand.get("vault_envelope") or ""))
+            if dek is not None and matched_proj is None:
+                matched_proj = cand
+                matched_dek = dek
+
+        if matched_proj is None or matched_dek is None:
+            rem, l_s = self.limiter.record_failure(rate_key, now=t)
+            if l_s > 0:
+                return False, "密钥连续错误过多，已临时锁定 15 分钟", None
+            return False, f"密钥错误（剩余 {rem} 次尝试机会）", None
+
+        pid = str(matched_proj["id"])
+        # Same-name vaults cannot be enabled simultaneously; refuse with the same generic
+        # wrong-key response and record a failure so remaining-attempt counts do not become an
+        # oracle revealing that a sibling vault exists and is currently active.
+        if self.has_active_sibling_vault(vault_cands, exclude_pid=pid, now=t):
+            rem, l_s = self.limiter.record_failure(rate_key, now=t)
+            if l_s > 0:
+                return False, "密钥连续错误过多，已临时锁定 15 分钟", None
+            return False, f"密钥错误（剩余 {rem} 次尝试机会）", None
+
+        # Preserve standard consecutive-failure semantics on successful unlock (not resetting only
+        # when siblings exist would create a side-channel revealing sibling presence).
+        self.limiter.reset(rate_key)
+        if pid not in self._vault_deks:
+            self._vault_deks[pid] = bytearray(matched_dek)
+        if session_key:
+            self._session_unlocks[(session_key, pid)] = t
+            if set_active:
+                self._session_active_project[session_key] = pid
+        return True, "", matched_proj
 
     def is_unlocked(
         self,

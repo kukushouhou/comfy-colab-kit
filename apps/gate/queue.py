@@ -2719,6 +2719,14 @@ class JobManager:
             for digest in reserved:
                 self._release_input(digest)
 
+        # Migrate any non-terminal in-flight job custody (e.g. interrupted jobs eligible for auto-retry)
+        # off src_pid so moving a job out of a vault never leaves a stale _inflight_jobs lock behind.
+        # Standalone reference uploads (`media_kind == "reference"`) have no job lifecycle and must
+        # never be registered as in-flight jobs.
+        self.vault.release_inflight_job(src_pid, jid)
+        if dest_is_vault and job.get("media_kind") != "reference" and not self._is_terminal_job_state(job):
+            self.vault.register_inflight_job(dest_pid, jid)
+
         await self.collect_retired_inputs()
         return True
 

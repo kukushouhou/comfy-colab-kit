@@ -1223,3 +1223,307 @@ async def test_private_gpu_task_gate_blocks_other_browsers_ws_and_masks_locked_c
         finally:
             await server.close()
 
+
+@pytest.mark.asyncio
+async def test_same_name_decoy_vaults_folding_dispatch_mutex_and_isolation(tmp_path: Path) -> None:
+    """Same-name high-security vaults: unlimited count, distinct passphrases, single folded UI entry,
+    password-based unlock dispatch, cross-session & in-flight mutual exclusion, unified rate limit,
+    and isolated deletion.
+    """
+    async with FakeComfyBackend(output_bytes=REAL_PNG) as backend:
+        app = _build_ready_gate(tmp_path, backend.base_url)
+        await _force_ready(app, backend.base_url)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            base = str(server.make_url("/")).rstrip("/")
+            jar_a = aiohttp.CookieJar(unsafe=True)
+            jar_b = aiohttp.CookieJar(unsafe=True)
+            async with (
+                aiohttp.ClientSession(cookie_jar=jar_a) as sess_a,
+                aiohttp.ClientSession(cookie_jar=jar_b) as sess_b,
+            ):
+                # 1. Create an open project & a passcode project; neither may share names with vault
+                async with sess_a.post(f"{base}/_gate/projects", json={"name": "普通库", "mode": "open"}) as r:
+                    assert r.status == 201
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "普通库", "mode": "vault", "secret": "vault-open-dup"},
+                ) as r:
+                    assert r.status == 400
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "密码库", "mode": "passcode", "secret": "1234", "set_active": False},
+                ) as r:
+                    assert r.status == 201
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "密码库", "mode": "vault", "secret": "vault-pc-dup"},
+                ) as r:
+                    assert r.status == 400
+
+                # 2. Create primary vault "隐蔽库" (auto-unlocked and active in sess_a)
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "隐蔽库", "mode": "vault", "secret": "real-strong-key-999", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    v1_data = await r.json()
+                    v1_id = v1_data["project"]["id"]
+                    assert v1_data["project"]["unlocked"] is True
+                    assert v1_data["active_project_id"] == v1_id
+
+                # Cannot create open/passcode with same name as existing vault
+                async with sess_a.post(f"{base}/_gate/projects", json={"name": "隐蔽库", "mode": "open"}) as r:
+                    assert r.status == 400
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "隐蔽库", "mode": "passcode", "secret": "1234"},
+                ) as r:
+                    assert r.status == 400
+
+                # Same name + same password must be rejected with generic duplicate-name error
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "隐蔽库", "mode": "vault", "secret": "real-strong-key-999"},
+                ) as r:
+                    assert r.status == 400
+                    assert "同名" in (await r.json())["message"]
+
+                # Submit a real job inside Vault 1 so we can verify data isolation later
+                async with sess_a.post(
+                    f"{base}/_gate/jobs",
+                    json={"profile": "tiny", "prompt": _sample_prompt(text="vault1 secret prompt"), "project_id": v1_id},
+                ) as r:
+                    assert r.status in (200, 201, 202)
+                    j1_resp = await r.json()
+                    j1_id = j1_resp.get("id") or j1_resp.get("job_id")
+                    assert j1_id
+                await _wait_for(lambda: app[DB_KEY].get_job(j1_id)["status"] == "completed")
+
+                # 3. Create decoy Vault 2 and 3rd Vault 3 with same name while Vault 1 is STILL unlocked:
+                #    Creation succeeds, newly created siblings remain locked, Vault 1 stays active untouched!
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "隐蔽库", "mode": "vault", "secret": "decoy-123456", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    v2_data = await r.json()
+                    v2_id = v2_data["project"]["id"]
+                    assert v2_id != v1_id
+                    assert v2_data["project"]["unlocked"] is False
+                    assert v2_data["active_project_id"] == v1_id
+
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "隐蔽库", "mode": "vault", "secret": "third-vault-777", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    v3_data = await r.json()
+                    v3_id = v3_data["project"]["id"]
+                    assert v3_id not in (v1_id, v2_id)
+                    assert v3_data["project"]["unlocked"] is False
+                    assert v3_data["active_project_id"] == v1_id
+
+                # 4. List folding: sess_a sees ONLY 1 entry for "隐蔽库" (the unlocked v1)
+                async with sess_a.get(f"{base}/_gate/projects?media=1") as r:
+                    assert r.status == 200
+                    projs_a = (await r.json())["projects"]
+                    hidden_a = [p for p in projs_a if p["name"] == "隐蔽库"]
+                    assert len(hidden_a) == 1
+                    assert hidden_a[0]["id"] == v1_id
+                    assert hidden_a[0]["unlocked"] is True
+                    assert hidden_a[0]["completed_jobs"] == 1
+
+                # 5. Cross-session mutex: sess_b cannot unlock v2 while v1 is active in sess_a!
+                #    First switch sess_a active to default (keeping v1 unlocked) so GPU gate is off
+                #    and sess_b can see the folded locked entry.
+                async with sess_a.post(f"{base}/_gate/projects/active", json={"project_id": "default"}) as r:
+                    assert r.status == 200
+                async with sess_b.get(f"{base}/_gate/projects") as r:
+                    assert r.status == 200
+                    projs_b = (await r.json())["projects"]
+                    hidden_b = [p for p in projs_b if p["name"] == "隐蔽库"]
+                    assert len(hidden_b) == 1
+                    folded_id = hidden_b[0]["id"]
+                    assert hidden_b[0]["unlocked"] is False
+                    assert hidden_b[0]["completed_jobs"] == 0
+
+                # sess_b tries Vault 2's valid password while Vault 1 is unlocked in sess_a -> generic wrong-key 401
+                async with sess_b.post(
+                    f"{base}/_gate/projects/{folded_id}/unlock",
+                    json={"secret": "decoy-123456", "set_active": True},
+                ) as r:
+                    assert r.status == 401
+                    msg_b = (await r.json())["message"]
+                    assert "密钥错误" in msg_b
+
+                # 6. In-flight job mutex: lock v1 while it still has an in-flight job -> v2 STILL blocked
+                app[VAULT].register_inflight_job(v1_id, "synthetic-inflight-1")
+                async with sess_a.post(f"{base}/_gate/projects/{v1_id}/lock") as r:
+                    assert r.status == 200
+                    assert (await r.json())["key_wiped"] is False
+
+                async with sess_b.post(
+                    f"{base}/_gate/projects/{folded_id}/unlock",
+                    json={"secret": "decoy-123456", "set_active": True},
+                ) as r:
+                    assert r.status == 401
+                    assert "密钥错误" in (await r.json())["message"]
+
+                # Release in-flight job -> v1 DEK is wiped -> now sess_b can unlock v2 via the folded entry!
+                assert app[VAULT].release_inflight_job(v1_id, "synthetic-inflight-1") is True
+                async with sess_b.post(
+                    f"{base}/_gate/projects/{folded_id}/unlock",
+                    json={"secret": "decoy-123456", "set_active": True},
+                ) as r:
+                    assert r.status == 200
+                    u2 = await r.json()
+                    assert u2["project"]["id"] == v2_id
+                    assert u2["project"]["unlocked"] is True
+                    assert u2["active_project_id"] == v2_id
+
+                # Vault 2 has 0 jobs and cannot see Vault 1's job
+                async with sess_b.get(f"{base}/_gate/jobs?project_id={v2_id}") as r:
+                    assert r.status == 200
+                    assert len((await r.json())["jobs"]) == 0
+                async with sess_b.get(f"{base}/_gate/projects") as r:
+                    hidden_b2 = [p for p in (await r.json())["projects"] if p["name"] == "隐蔽库"]
+                    assert len(hidden_b2) == 1
+                    assert hidden_b2[0]["id"] == v2_id
+                    assert hidden_b2[0]["unlocked"] is True
+
+                # 7. Delete decoy Vault 2 while unlocked -> Vault 1 & Vault 3 remain intact, list still shows 1 locked entry!
+                async with sess_b.delete(f"{base}/_gate/projects/{v2_id}") as r:
+                    assert r.status == 200
+                    assert (await r.json())["deleted"] is True
+
+                async with sess_b.get(f"{base}/_gate/projects") as r:
+                    hidden_after_del = [p for p in (await r.json())["projects"] if p["name"] == "隐蔽库"]
+                    assert len(hidden_after_del) == 1
+                    assert hidden_after_del[0]["unlocked"] is False
+                    rem_folded_id = hidden_after_del[0]["id"]
+
+                # Unlock Vault 3 via password 3
+                async with sess_b.post(
+                    f"{base}/_gate/projects/{rem_folded_id}/unlock",
+                    json={"secret": "third-vault-777", "set_active": True},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["project"]["id"] == v3_id
+                async with sess_b.post(f"{base}/_gate/projects/{v3_id}/lock") as r:
+                    assert r.status == 200
+
+                # Unlock Vault 1 via password 1 -> original job is completely intact!
+                async with sess_a.post(
+                    f"{base}/_gate/projects/{rem_folded_id}/unlock",
+                    json={"secret": "real-strong-key-999", "set_active": True},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["project"]["id"] == v1_id
+                async with sess_a.get(f"{base}/_gate/jobs?project_id={v1_id}") as r:
+                    assert r.status == 200
+                    jobs_v1 = (await r.json())["jobs"]
+                    assert len(jobs_v1) == 1
+                    assert jobs_v1[0]["id"] == j1_id
+
+                # Rename another vault into an occupied name must still be rejected,
+                # while updating color with own unchanged name must succeed without leaking siblings.
+                async with sess_a.patch(
+                    f"{base}/_gate/projects/{v1_id}",
+                    json={"name": "隐蔽库", "color": "#EF4444"},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["project"]["color"] == "#EF4444"
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "其他加密库", "mode": "vault", "secret": "other-vault-key", "set_active": False},
+                ) as r:
+                    assert r.status == 201
+                    other_id = (await r.json())["project"]["id"]
+                async with sess_a.patch(
+                    f"{base}/_gate/projects/{other_id}",
+                    json={"name": "隐蔽库"},
+                ) as r:
+                    assert r.status == 400
+
+                # 8. Unified anti-brute-force rate limit across the same-name group
+                async with sess_a.post(f"{base}/_gate/projects/{v1_id}/lock") as r:
+                    assert r.status == 200
+                for attempt in range(5):
+                    async with sess_a.post(
+                        f"{base}/_gate/projects/{rem_folded_id}/unlock",
+                        json={"secret": f"wrong-pass-{attempt}", "set_active": True},
+                    ) as r:
+                        assert r.status == (429 if attempt == 4 else 401)
+                # Even valid password 1 is now rate-limited (429)
+                async with sess_a.post(
+                    f"{base}/_gate/projects/{rem_folded_id}/unlock",
+                    json={"secret": "real-strong-key-999", "set_active": True},
+                ) as r:
+                    assert r.status == 429
+
+                # 9. Unicode case-folding consistency ("Café" vs "CAFÉ") & creation rate-limit anti-oracle
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "Café", "mode": "vault", "secret": "cafe-real-111", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    cafe1_id = (await r.json())["project"]["id"]
+                async with sess_a.post(
+                    f"{base}/_gate/projects",
+                    json={"name": "CAFÉ", "mode": "vault", "secret": "cafe-decoy-222", "set_active": True},
+                ) as r:
+                    assert r.status == 201
+                    cafe2_data = await r.json()
+                    cafe2_id = cafe2_data["project"]["id"]
+                    assert cafe2_data["project"]["unlocked"] is False
+                # Only 1 folded entry for Café/CAFÉ
+                async with sess_a.get(f"{base}/_gate/projects") as r:
+                    cafe_entries = [p for p in (await r.json())["projects"] if p["name"].lower() == "café"]
+                    assert len(cafe_entries) == 1
+                    assert cafe_entries[0]["id"] == cafe1_id
+                # Lock Café 1 and unlock Café 2 using Café 1's folded ID
+                async with sess_a.post(f"{base}/_gate/projects/{cafe1_id}/lock") as r:
+                    assert r.status == 200
+                async with sess_a.post(
+                    f"{base}/_gate/projects/{cafe1_id}/unlock",
+                    json={"secret": "cafe-decoy-222", "set_active": True},
+                ) as r:
+                    assert r.status == 200
+                    assert (await r.json())["project"]["id"] == cafe2_id
+
+                # Creation password collision shares rate limiter (Creation 2 + 4 collisions = 5 probes -> 429)
+                for attempt in range(4):
+                    async with sess_a.post(
+                        f"{base}/_gate/projects",
+                        json={"name": "CAFÉ", "mode": "vault", "secret": "cafe-real-111"},
+                    ) as r:
+                        assert r.status == (429 if attempt == 3 else 400)
+
+                # 10. Concurrent same-name vault creation must never enable both simultaneously
+                async with sess_a.post(f"{base}/_gate/projects/{cafe2_id}/lock") as r:
+                    assert r.status == 200
+                async def _create_concurrent(secret: str):
+                    async with sess_b.post(
+                        f"{base}/_gate/projects",
+                        json={"name": "并发库", "mode": "vault", "secret": secret, "set_active": True},
+                    ) as r:
+                        return r.status, await r.json()
+
+                (st1, d1), (st2, d2) = await asyncio.gather(
+                    _create_concurrent("concurrent-key-aaa"),
+                    _create_concurrent("concurrent-key-bbb"),
+                )
+                assert st1 == 201 and st2 == 201
+                assert (d1["project"]["unlocked"] is True) ^ (d2["project"]["unlocked"] is True)
+
+                # Concurrent identical passphrase creation must allow only 1
+                (st3, _), (st4, _) = await asyncio.gather(
+                    _create_concurrent("same-race-key-999"),
+                    _create_concurrent("same-race-key-999"),
+                )
+                assert sorted([st3, st4]) == [201, 400]
+        finally:
+            await server.close()
+

@@ -22,6 +22,11 @@ from .storage import is_video
 
 DB_KEY = web.AppKey("db", object)
 
+
+def normalize_project_name(name: Any) -> str:
+    """Unicode-aware case-insensitive project name key shared across DB, vault, and UI folding."""
+    return str(name or "").strip().lower()
+
 ACTIVE_JOB_STATUSES = ("queued", "running", "archiving", "interrupted")
 TERMINAL_JOB_STATUSES = ("completed", "failed", "canceled")
 ALL_JOB_STATUSES = ACTIVE_JOB_STATUSES + TERMINAL_JOB_STATUSES
@@ -583,6 +588,22 @@ class GateDB:
                 result.append(d)
             return result
 
+    def list_projects_by_name(
+        self, name: str, *, include_secrets: bool = False
+    ) -> list[dict[str, Any]]:
+        norm = normalize_project_name(name)
+        if not norm:
+            return []
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM projects ORDER BY created_at ASC, id ASC",
+            ).fetchall()
+            return [
+                self._project_row_to_dict(r, include_secrets=include_secrets)
+                for r in rows
+                if normalize_project_name(r["name"]) == norm
+            ]
+
     def create_project(
         self,
         name: str,
@@ -606,12 +627,16 @@ class GateDB:
         pid = project_id or f"prj_{secrets.token_hex(6)}"
         now = time.time()
         with self._get_conn() as conn:
-            dup = conn.execute(
-                "SELECT 1 FROM projects WHERE LOWER(name) = LOWER(?) LIMIT 1",
-                (clean_name,),
-            ).fetchone()
-            if dup:
-                raise ValueError("已存在同名项目")
+            norm = normalize_project_name(clean_name)
+            existing_rows = [
+                r
+                for r in conn.execute("SELECT name, mode FROM projects").fetchall()
+                if normalize_project_name(r["name"]) == norm
+            ]
+            if existing_rows:
+                # Only high-security vaults (mode == 'vault') may share a name with other vaults.
+                if mode != "vault" or any(str(r["mode"] or "open") != "vault" for r in existing_rows):
+                    raise ValueError("已存在同名项目")
             conn.execute(
                 """INSERT INTO projects
                    (id, name, color, mode, password_hash, vault_envelope, is_system, created_at, updated_at)
@@ -643,12 +668,14 @@ class GateDB:
                     raise ValueError("项目名称不能超过 80 个字符")
                 if row["is_system"] and clean_name != row["name"]:
                     raise ValueError("默认项目不可重命名")
-                dup = conn.execute(
-                    "SELECT 1 FROM projects WHERE LOWER(name) = LOWER(?) AND id != ? LIMIT 1",
-                    (clean_name, pid),
-                ).fetchone()
-                if dup:
-                    raise ValueError("已存在同名项目")
+                norm = normalize_project_name(clean_name)
+                if norm != normalize_project_name(row["name"]):
+                    dup = any(
+                        normalize_project_name(r["name"]) == norm
+                        for r in conn.execute("SELECT id, name FROM projects WHERE id != ?", (pid,)).fetchall()
+                    )
+                    if dup:
+                        raise ValueError("已存在同名项目")
                 new_name = clean_name
             cand_color = (color or "").strip()
             new_color = cand_color if re.fullmatch(r"#[0-9A-Fa-f]{6}", cand_color) else str(row["color"] or "#10B981")

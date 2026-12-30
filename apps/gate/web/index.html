@@ -3565,10 +3565,13 @@ if($("proj-create-form")){
   try{
    const res=await api("/_gate/projects",{method:"POST",body:JSON.stringify({name,mode,color:projectState.createColor,secret:pw1,set_active:true})});
    const created=res.project;
+   const createdUnlocked=Boolean(created&&created.id&&created.unlocked);
    await refreshProjects();
-   if(created&&created.id){
+   if(createdUnlocked){
     projectState.activeId=created.id;
     syncArchiveViewToProject(created.id,true);
+   }else if(res&&res.active_project_id){
+    projectState.activeId=res.active_project_id;
    }
    projCreateModal?.close();
    renderProjectSwitcherUI();
@@ -3579,7 +3582,7 @@ if($("proj-create-form")){
     await refreshArchiveAll();
    }
    if(window.kitStudio?.onProjectChanged)window.kitStudio.onProjectChanged();
-   showToast(zh?`已创建并切换至「${name}」`:`Created "${name}"`);
+   showToast(zh?(createdUnlocked?`已创建并切换至「${name}」`:`已创建「${name}」`):`Created "${name}"`);
   }catch(err){
    if(errBox){errBox.textContent=err.message;errBox.style.display="block";}
   }finally{
@@ -3622,20 +3625,30 @@ async function performProjectUnlock(pid,secret,setActive,errBox,submitBtn){
  if(submitBtn)submitBtn.disabled=true;
  try{
   const prevActive=projectState.activeId;
+  const wasViewingTarget=archiveState.projectId===pid;
   const res=await api(`/_gate/projects/${encodeURIComponent(pid)}/unlock`,{method:"POST",body:JSON.stringify({secret,set_active:Boolean(setActive)})});
+  // Unlock response synchronously includes the newly unlocked folded project; falling back to
+  // `pid` (not `active_project_id`, which stays on the previous project when `setActive=false`) is intentional.
+  const unlockedId=(res&&res.project&&res.project.id)||pid;
+  if(wasViewingTarget&&unlockedId!==pid){
+   archiveState.projectId=unlockedId;
+  }
   await refreshProjects();
   if(setActive&&res.active_project_id)projectState.activeId=res.active_project_id;
-  if(archiveModal&&archiveModal.open&&archiveState.projectId===pid){
+  if(wasViewingTarget){
+   syncArchiveViewToProject(unlockedId,false);
+  }
+  if(archiveModal&&archiveModal.open&&(wasViewingTarget||archiveState.projectId===unlockedId)){
    await refreshArchiveAll();
   }
   renderProjectSwitcherUI();
   if(prevActive!==projectState.activeId&&window.kitStudio?.onProjectChanged){
    window.kitStudio.onProjectChanged();
   }
-  return true;
+  return unlockedId;
  }catch(err){
   if(errBox){errBox.textContent=err.message;errBox.style.display="block";}
-  return false;
+  return null;
  }finally{
   if(submitBtn)submitBtn.disabled=false;
  }
@@ -3646,10 +3659,10 @@ if($("proj-unlock-form")){
   e.preventDefault();
   const pid=projectState.unlockTargetId;
   const pw=$("proj-unlock-pw")?.value||"";
-  const ok=await performProjectUnlock(pid,pw,projectState.unlockSetActive,$("proj-unlock-err"),$("proj-unlock-submit"));
-  if(ok){
+  const unlockedId=await performProjectUnlock(pid,pw,projectState.unlockSetActive,$("proj-unlock-err"),$("proj-unlock-submit"));
+  if(unlockedId){
    projUnlockModal?.close();
-   const p=findProjectById(pid);
+   const p=findProjectById(unlockedId);
    showToast(lang==="zh"?`已解锁「${projectDisplayName(p)}」`:`Unlocked "${projectDisplayName(p)}"`);
   }
  };
@@ -3671,6 +3684,7 @@ if($("ptg-form")){
    });
    if(res&&res.active_project_id)projectState.activeId=res.active_project_id;
    if(res&&res.project){
+    // Optimistic local sync immediately overwritten by `await refreshProjects()` below.
     const idx=(projectState.list||[]).findIndex(x=>x&&x.id===res.project.id);
     if(idx>=0)projectState.list[idx]=res.project;
     else projectState.list.push(res.project);
@@ -3703,10 +3717,10 @@ if($("arch-gate-form")){
   e.preventDefault();
   const pid=archiveState.projectId;
   const pw=$("arch-gate-pwd")?.value||"";
-  const ok=await performProjectUnlock(pid,pw,false,$("arch-gate-err"),$("arch-gate-submit"));
-  if(ok){
+  const unlockedId=await performProjectUnlock(pid,pw,false,$("arch-gate-err"),$("arch-gate-submit"));
+  if(unlockedId){
    if($("arch-gate-pwd"))$("arch-gate-pwd").value="";
-   const p=findProjectById(pid);
+   const p=findProjectById(unlockedId);
    showToast(lang==="zh"?`已解锁「${projectDisplayName(p)}」`:`Unlocked "${projectDisplayName(p)}"`);
   }
  };
