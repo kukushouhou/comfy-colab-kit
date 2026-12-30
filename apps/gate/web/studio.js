@@ -8854,8 +8854,13 @@
 
   function isEnhancerRelatedFailure(job) {
     if (!job || job.status !== "failed") return false;
-    const sig = `${job.error_node || ""} ${job.error_message || ""}`.toLowerCase();
-    return /jsonextract|textgenerate|kith3prompt|expanded_caption|jsondecodeerror|prompt.*enhanc|qwen3\.?5/.test(sig);
+    const msg = String(job.error_message || "").toLowerCase();
+    // Missing files, loader OSError, or GPU OOM are runtime/packaging errors, never prompt-enhancer refusals.
+    if (/oserror|filenotfounderror|no such file|can't load|outofmemory|cuda out of memory/.test(msg)) {
+      return false;
+    }
+    const sig = `${job.error_node || ""} ${msg}`.toLowerCase();
+    return /jsonextract|textgenerate|kith3prompt|expanded_caption|jsondecodeerror|prompt.*enhanc/.test(sig);
   }
 
   function scheduleProgressRender() {

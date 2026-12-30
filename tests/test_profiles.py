@@ -373,6 +373,7 @@ def test_variants_expand_into_first_class_profiles_and_plans():
                 "magi2-qtip-2bit", "magi2-audio-stats", "magi2-te-qwen35-27b",
                 "qwen35-27b-config", "qwen35-27b-tokenizer", "qwen35-27b-tokenizer-cfg",
                 "qwen35-27b-vocab", "qwen35-27b-merges", "qwen35-27b-chat-template",
+                "qwen35-27b-gen-cfg", "qwen35-27b-preproc", "qwen35-27b-vid-preproc",
                 "magi2-turbo-vae", "magi2-turbo-vae-cfg", "magi2-ear-vae",
                 "magi2-ear-vae-cfg", "magi2-ear-vae-model-cfg", "magi2-ear-vae-v2-cfg",
                 "magi2-dmd2-lora",

@@ -97,6 +97,24 @@ models:
   license: Apache-2.0
   size_gb: 0.01
   core: true
+- id: qwen35-27b-gen-cfg
+  dest: text_encoders/Qwen3.5-27B/generation_config.json
+  url: hf://Qwen/Qwen3.5-27B/generation_config.json
+  license: Apache-2.0
+  size_gb: 0.0
+  core: true
+- id: qwen35-27b-preproc
+  dest: text_encoders/Qwen3.5-27B/preprocessor_config.json
+  url: hf://Qwen/Qwen3.5-27B/preprocessor_config.json
+  license: Apache-2.0
+  size_gb: 0.0
+  core: true
+- id: qwen35-27b-vid-preproc
+  dest: text_encoders/Qwen3.5-27B/video_preprocessor_config.json
+  url: hf://Qwen/Qwen3.5-27B/video_preprocessor_config.json
+  license: Apache-2.0
+  size_gb: 0.0
+  core: true
 - id: magi2-turbo-vae
   dest: vae/turbo_vae/model.safetensors
   url: hf://sand-ai/MAGI-2-TurboVAED/model.safetensors
@@ -175,6 +193,9 @@ workflows:
   - qwen35-27b-vocab
   - qwen35-27b-merges
   - qwen35-27b-chat-template
+  - qwen35-27b-gen-cfg
+  - qwen35-27b-preproc
+  - qwen35-27b-vid-preproc
   - magi2-turbo-vae
   - magi2-turbo-vae-cfg
   - magi2-ear-vae
@@ -238,6 +259,9 @@ workflows:
   - qwen35-27b-vocab
   - qwen35-27b-merges
   - qwen35-27b-chat-template
+  - qwen35-27b-gen-cfg
+  - qwen35-27b-preproc
+  - qwen35-27b-vid-preproc
   - magi2-turbo-vae
   - magi2-turbo-vae-cfg
   - magi2-ear-vae
@@ -281,6 +305,9 @@ workflows:
   - qwen35-27b-vocab
   - qwen35-27b-merges
   - qwen35-27b-chat-template
+  - qwen35-27b-gen-cfg
+  - qwen35-27b-preproc
+  - qwen35-27b-vid-preproc
   - magi2-turbo-vae
   - magi2-turbo-vae-cfg
   - magi2-ear-vae
