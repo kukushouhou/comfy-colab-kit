@@ -32,8 +32,35 @@ function show(at, phase="countdown", reason="idle", restricted=false) {
   S.shutdown = {at, phase, reason, restricted};
   renderShutdown(S);
 }
+function checkSaveReminders() {
+  // Normal save, followed by a fresh 20-minute idle allowance.
+  show(null, "saving", "");
+  assert.ok(!dialog.open && bar.hidden, "ordinary saves must not announce a shutdown");
+  show(1300);
+  assert.ok(!dialog.open && bar.hidden);
+
+  // A save supersedes both an open dialog and a minimized countdown.
+  for (const folded of [false, true]) {
+    show(160, "countdown", "max_session");
+    assert.ok(dialog.open);
+    if (folded) ids["shutdown-fold"].onclick({preventDefault() {}});
+    show(null, "saving", "max_session");
+    assert.ok(!dialog.open && bar.hidden);
+    show(160, "countdown", "max_session");
+    assert.ok(dialog.open && bar.hidden);
+    assert.equal(ids["shutdown-countdown"].textContent, "01:00");
+    show(null, "busy");
+  }
+
+  show(null, "save_failed", "");
+  assert.ok(!dialog.open && !bar.hidden && ids["shutdown-reason"].textContent.includes("重试"));
+  show(null, "saving", "quiet_hours", true);
+  assert.ok(!dialog.open && !bar.hidden && ids["shutdown-reason"].textContent.includes("禁用时段"));
+  assert.equal(requests.length, 0);
+}
 async function main() {
 initShutdown();
+checkSaveReminders();
 for (const deadline of [1300, 161, 161.01]) {
   show(deadline);
   assert.ok(!dialog.open && bar.hidden);
@@ -68,7 +95,7 @@ show(139);
 assert.ok(ids["shutdown-keep"].hidden);
 S.can_extend_any = true;
 show(null, "saving", "daily_budget", true);
-assert.ok(!dialog.open && ids["shutdown-reason"].textContent.includes("保存"));
+assert.ok(!dialog.open && !bar.hidden && ids["shutdown-reason"].textContent.includes("保存"));
 show(152, "countdown", "daily_budget", true);
 assert.ok(dialog.open && ids["shutdown-keep"].hidden);
 show(100);

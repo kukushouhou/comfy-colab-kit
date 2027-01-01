@@ -2336,7 +2336,6 @@
       if (plan.at != null) return plan.saved ? why + (zh ? "，作品已保存" : ". Your work has been saved.") : why;
       return why + (zh ? "。当前作品保存后再倒计时，排队任务下次继续。" : ". Saving this task before shutdown. Queued tasks will resume next time.");
     }
-    if (plan.phase === "saving") return zh ? "正在保存作品，保存后再倒计时" : "Saving your work before the countdown starts";
     if (plan.phase !== "countdown") return zh ? "任务正在运行，已推迟关机" : "Task in progress. Shutdown postponed.";
     if (plan.reason === "max_session") {
       if (plan.saved) return zh ? "已到关机时间，作品已保存" : "Session time is up. Your work has been saved.";
@@ -2353,7 +2352,9 @@
     const plan = s?.state === "ready" && !s.private_task_gate?.locked ? s.shutdown : null;
     // The full idle allowance is a deadline for the gate, not a warning at startup.
     const left = plan?.at == null ? null : Math.max(0, Math.ceil(plan.at - Date.now() / 1000 - _serverClockOffset));
-    if (!plan || plan.phase === "busy" || left > 60) {
+    // Ordinary saves belong in task progress. A usage or schedule limit still
+    // needs to explain why the studio no longer accepts new work.
+    if (!plan || plan.phase === "busy" || (plan.phase === "saving" && !plan.restricted) || left > 60) {
       bar.hidden = true;
       foldedDeadline = null;
       if (dialog.open) dialog.close();
