@@ -15,6 +15,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .colab import redact_secrets
+
 
 class State(str, enum.Enum):
     SLEEPING = "sleeping"
@@ -87,6 +89,8 @@ class Machine:
         return target in TRANSITIONS[self.state]
 
     def to(self, target: State, note: str = "") -> Event:
+        if note:
+            note = redact_secrets(note)
         if target == self.state:
             ev = Event(self.clock(), target, note)
             return ev  # idempotent, no-op
@@ -106,6 +110,22 @@ class Machine:
         ev = Event(now, target, note)
         self.history.append(ev)
         del self.history[:-200]
+        for fn in list(self.listeners):
+            fn(ev)
+        return ev
+
+    def refine_reason(self, note: str) -> Event | None:
+        """Replace a generic stage-failure placeholder on the current state and sync history/listeners."""
+        clean = redact_secrets(note) if note else ""
+        if not clean or clean == self.reason:
+            return None
+        self.reason = clean
+        ev = Event(self.clock(), self.state, clean)
+        if self.history and self.history[-1].state == self.state:
+            self.history[-1] = ev
+        else:
+            self.history.append(ev)
+            del self.history[:-200]
         for fn in list(self.listeners):
             fn(ev)
         return ev

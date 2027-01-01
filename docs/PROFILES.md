@@ -102,6 +102,7 @@ workflows:
 
 - **`fallback_accelerators`**: Ordered fallback GPU tiers (`L4`, `A100`, `G4`, `T4`, `H100`). When Colab returns `503` or capacity errors, `comfy-gate` reconciles active sessions, retries with jittered backoff, and falls back down the chain (overridable per wake via `POST /_gate/wake` `accelerator`).
 - **`high_mem`**: Boolean (default `false`); passes `--high-mem` to `colab new` for `A100` (80 GB VRAM, `2,039 GB/s`, `~7.2 CU/h`), `T4`, or `CPU` and enables `high_mem`-aware CU accounting.
+- **Model `gated`**: Boolean (default `false`) on items in `models:`; marks Hugging Face repositories that require accepting an upstream license agreement and configuring `HF_TOKEN_FILE`. When `gated: true`, HTTP `401`/`403` responses fail fast with explicit license-acceptance guidance instead of falling back to anonymous public-repo probing or transient `403` retries.
 - **`model_aliases_by_gpu`**: Maps GPU tier → `{upstream_filename: model_id}` (merged over `model_aliases` inside `build_plan(..., actual_accelerator=...)` once allocation succeeds), so a 24 GB `L4` fallback downloads only its compatible smaller checkpoint (`core: true`) instead of an 80 GB/96 GB tier model.
 - **Workflow `fixed_models`** defaults to `false`. Set it to `true` when a workflow requires specific weights on every GPU. Its declared model dependencies bypass variant `models_map` substitutions and GPU overrides. Its loader filenames bypass profile-wide aliases. Per-workflow widget overrides still apply.
 - **Workflow `overrides_by_gpu`**: Optional per-workflow map of GPU tier → `[{node, widget_index, value}]`, merged over `overrides` inside `build_plan(..., actual_accelerator=...)` (matching keys `(node, widget_index)` overwrite base overrides). Ideal for scaling default `megapixels` or step counts automatically based on the GPU actually allocated.
@@ -156,6 +157,7 @@ To create your own model profile (e.g. for a custom Flux or SDXL setup):
        license: mit
        size_gb: 12.5
        core: true
+       gated: false
    workflows:
      - id: default-gen
        title: Default Generation

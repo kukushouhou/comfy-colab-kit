@@ -87,9 +87,10 @@ models:
 - id: qwen3-8b-uncensored
   dest: text_encoders/qwen_3_8b_uncensored.safetensors
   url: hf://ponpoke/flux2-klein-9b-uncensored-text-encoder/model.safetensors
-  license: other (community uncensored Qwen3-8B text encoder)
+  license: 'other (community uncensored Qwen3-8B text encoder; gated: accept on HF, set HF_TOKEN_FILE)'
   # Upstream HF repo masks LFS oid on this file; omit sha256 to avoid false mismatch.
   size_gb: 15.26
+  gated: true
 workflows:
 - id: flux2-klein-9b-t2i
   title: 文生图（90亿参数 9B · 20步高画质）

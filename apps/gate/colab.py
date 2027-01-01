@@ -7,6 +7,7 @@ do not show up in process listings.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -18,6 +19,90 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Protocol
 
 log = logging.getLogger("gate.colab")
+
+_RICH_BOX_WRAP_RE = re.compile(r"\s*[│┃]\r?\n\s*[│┃]\s*")
+_OPT_BOX_WRAP = r"(?:\s*[│┃]\r?\n\s*[│┃]\s*)"
+_PROXY_TOKEN_PARAM_RE = re.compile(
+    r"((?:colab-runtime-proxy-token|proxy-token|oxy-token|xy-token|access_token|refresh_token)(?:=|%3D))"
+    rf"(?:{_OPT_BOX_WRAP})?"
+    r"(?!\[REDACTED_SECRET\])"
+    rf"([^\s&'\")\]}},;│┃]+(?:{_OPT_BOX_WRAP}[A-Za-z0-9_\-\.=+/~%:]{{6,}})*)",
+    re.IGNORECASE,
+)
+_BEARER_WRAP_CAND_RE = re.compile(
+    rf"(\bBearer(?:\s+|{_OPT_BOX_WRAP}))(?!\[REDACTED_SECRET\])"
+    rf"([A-Za-z0-9_\-\.+/=~%:]{{6,}}(?:{_OPT_BOX_WRAP}[A-Za-z0-9_\-\.+/=~%:]{{4,}})*)",
+    re.IGNORECASE,
+)
+_WRAPPED_PREFIX_SECRET_RE = re.compile(
+    rf"\b((?:ey[A-Za-z0-9_-]{{4,}}|hf_[A-Za-z0-9]{{4,}}|ya29\.[A-Za-z0-9_\-\.]{{4,}}|1//[A-Za-z0-9_\-\.]{{4,}})"
+    rf"(?:[A-Za-z0-9_\-\.]|{_OPT_BOX_WRAP}[A-Za-z0-9_\-\.]{{4,}})+)"
+)
+_NAMED_SECRET_RE = re.compile(
+    rf"((?:CF_TUNNEL_TOKEN|HF_TOKEN)['\"\\:=\s]+)(?:{_OPT_BOX_WRAP})?(?!\[REDACTED_SECRET\])"
+    rf"([A-Za-z0-9_\-\.]{{8,}}(?:{_OPT_BOX_WRAP}[A-Za-z0-9_\-\.]{{4,}})*)"
+)
+_JWT_EXACT_RE = re.compile(r"^ey[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}(?:\.[A-Za-z0-9_-]{4,})?$")
+_HF_EXACT_RE = re.compile(r"^hf_[A-Za-z0-9]{20,}$")
+_YA29_EXACT_RE = re.compile(r"^ya29\.[A-Za-z0-9_\-\.]+$")
+_REFRESH_EXACT_RE = re.compile(r"^1//[A-Za-z0-9_\-\.]+$")
+_SECRET_PATTERNS = [
+    re.compile(r"hf_[A-Za-z0-9]{20,}"),
+    re.compile(r"ya29\.[A-Za-z0-9_\-\.]+"),
+    re.compile(r"1//[A-Za-z0-9_\-\.]+"),
+    re.compile(r"ey[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}(?:\.[A-Za-z0-9_-]{4,})?"),
+]
+_REDACTED_PLACEHOLDER = "[REDACTED_SECRET]"
+
+
+def _strip_box_wrap(val: str) -> str:
+    return _RICH_BOX_WRAP_RE.sub("", val)
+
+
+def redact_secrets(text: str) -> str:
+    if not text:
+        return text
+    out = _PROXY_TOKEN_PARAM_RE.sub(lambda m: f"{m.group(1)}{_REDACTED_PLACEHOLDER}", out := text)
+
+    def _sub_bearer(m: re.Match[str]) -> str:
+        prefix = "Bearer " if _RICH_BOX_WRAP_RE.search(m.group(1)) else m.group(1)
+        return f"{prefix}{_REDACTED_PLACEHOLDER}" if len(_strip_box_wrap(m.group(2))) >= 20 else m.group(0)
+
+    out = _BEARER_WRAP_CAND_RE.sub(_sub_bearer, out)
+    out = _NAMED_SECRET_RE.sub(
+        lambda m: f"{_strip_box_wrap(m.group(1))}{_REDACTED_PLACEHOLDER}"
+        if len(_strip_box_wrap(m.group(2))) >= 20
+        else m.group(0),
+        out,
+    )
+    if "│" in out or "┃" in out:
+        def _sub_wrapped_tok(m: re.Match[str]) -> str:
+            joined = _strip_box_wrap(m.group(1))
+            if (
+                _JWT_EXACT_RE.match(joined)
+                or _HF_EXACT_RE.match(joined)
+                or _YA29_EXACT_RE.match(joined)
+                or _REFRESH_EXACT_RE.match(joined)
+            ):
+                return _REDACTED_PLACEHOLDER
+            return m.group(0)
+
+        out = _WRAPPED_PREFIX_SECRET_RE.sub(_sub_wrapped_tok, out)
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub(_REDACTED_PLACEHOLDER, out)
+    return out
+
+
+def clip_redacted(text: str, limit: int) -> str:
+    """Truncate already-redacted text without slicing `[REDACTED_SECRET]` mid-placeholder."""
+    if len(text) <= limit:
+        return text
+    plen = len(_REDACTED_PLACEHOLDER)
+    search_from = max(0, limit - plen)
+    idx = text.find(_REDACTED_PLACEHOLDER, search_from)
+    if idx != -1 and idx < limit < idx + plen:
+        return text[: idx + plen]
+    return text[:limit]
 
 
 class ColabError(RuntimeError):
@@ -125,7 +210,8 @@ class ColabCLI:
                     pass
         text = out.decode(errors="replace")
         if proc.returncode:
-            raise ColabError(f"colab {args[0]} failed ({proc.returncode}): {text[-500:]}")
+            clean = redact_secrets(text).strip()
+            raise ColabError(f"colab {args[0]} failed ({proc.returncode}): {clean[-500:]}")
         return text
 
     async def sessions(self) -> list[str]:
@@ -155,7 +241,11 @@ class ColabCLI:
         await self._run(*args, timeout=timeout)
 
     async def upload(self, name: str, src: str, dst: str) -> None:
-        await self._run("upload", "-s", name, src, dst, timeout=600)
+        # Tradeoff: `upload` only transfers lightweight runtime bundles (`kit.tgz`, `fetch-plan.json`,
+        # `setup.py`, a few hundred KB—never multi-GB model weights). A 150s per-attempt ceiling avoids
+        # parking a wedged proxy socket for 3 × 600s (~30 min) across `_upload_reliably` retries while
+        # still giving slow cross-border links 2.5 minutes per attempt.
+        await self._run("upload", "-s", name, src, dst, timeout=150)
 
     async def exec_quick(self, name: str, code: str, timeout_s: int = 60) -> str:
         """One-shot exec with a hard timeout - used to probe whether the kernel is ready."""
@@ -554,6 +644,7 @@ _TRANSIENT_NETWORK_MARKERS = (
     "eof occurred",
     "max retries exceeded",
     "httpsconnectionpool",
+    "connecttimeout",
     "connectionerror",
     "connectionreset",
     "connection reset",
@@ -631,8 +722,46 @@ def is_fatal_alloc_error(err: Exception | str) -> bool:
     return bool(_FATAL_HTTP_STATUS_RE.search(spaced))
 
 
+_LOCAL_DETERMINISTIC_ERRNOS = frozenset(
+    code
+    for name in (
+        "ENOENT", "EACCES", "EPERM", "EISDIR", "ENOTDIR", "ENOSPC", "ENOEXEC", "EBADF",
+        "EROFS", "EINVAL", "EEXIST", "ENAMETOOLONG", "EMFILE", "ENFILE", "EXDEV",
+        "ECHILD", "ESRCH", "EFAULT", "ELOOP",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
+_UPLOAD_TIMEOUT_MARKERS = (
+    "colab upload timed out",
+    "connecttimeout",
+    "readtimeout",
+    "writetimeout",
+    "pooltimeout",
+    "connection timed out",
+    "write operation timed out",
+    "read operation timed out",
+    "gateway time-out",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway",
+    "502 server error",
+    "503 server error",
+    "504 server error",
+    "http 502",
+    "http 503",
+    "http 504",
+    "429 too many requests",
+    "too many requests",
+    "rate limit",
+)
+
+
 def is_transient_network_error(err: Exception | str) -> bool:
     """Return True for proxy/cross-border TLS resets (`SSLError`, `UNEXPECTED_EOF`, `ConnectionError`, etc.)."""
+    if isinstance(err, (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError)):
+        return False
+    if isinstance(err, OSError) and getattr(err, "errno", None) in _LOCAL_DETERMINISTIC_ERRNOS:
+        return False
     if isinstance(err, (ConnectionError, OSError)) and not isinstance(err, (TimeoutError, asyncio.TimeoutError)):
         if not is_fatal_alloc_error(err):
             return True
@@ -640,6 +769,20 @@ def is_transient_network_error(err: Exception | str) -> bool:
     if is_fatal_alloc_error(err):
         return False
     return any(m in spaced or m in compact for m in _TRANSIENT_NETWORK_MARKERS)
+
+
+def is_retryable_upload_error(err: Exception | str) -> bool:
+    """Return True only for transient transport/proxy resets or explicit upload/gateway timeouts."""
+    if isinstance(err, (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError)):
+        return False
+    if isinstance(err, OSError) and getattr(err, "errno", None) in _LOCAL_DETERMINISTIC_ERRNOS:
+        return False
+    if is_fatal_alloc_error(err):
+        return False
+    if isinstance(err, (TimeoutError, asyncio.TimeoutError)) or is_transient_network_error(err):
+        return True
+    spaced, compact = _normalize_error_text(err)
+    return any(m in spaced or m in compact for m in _UPLOAD_TIMEOUT_MARKERS)
 
 
 def is_retryable_alloc_error(err: Exception | str) -> bool:
