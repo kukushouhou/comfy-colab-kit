@@ -7,6 +7,7 @@ vendor: Lightricks
 title: LTX-2.5 蒸馏版
 short_title: 蒸馏版
 quant: INT8
+release_date: '2026-08-13'
 description: 220亿原生有声视频 · Gemma 4 12B 编码 + 2x空间超分 · 文生/首帧/首尾帧 · 至少 40GB 显存
 accelerator: A100
 high_mem: true
@@ -238,6 +239,7 @@ variants:
   title: LTX-2.5 低审查版
   short_title: 低审查版
   quant: INT8
+  release_date: '2026-08-11'
   description: 社区低审查微调 22B INT8 底模 + 低审查 Gemma 4 12B 编码器 · 原生有声视频 · 至少 40GB 显存
   models_map:
     ltx25-distilled-int8: ltx25-uncensored-int8

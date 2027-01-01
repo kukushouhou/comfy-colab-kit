@@ -7,6 +7,7 @@ vendor: Black Forest Labs
 title: FLUX.2 Klein 4B
 short_title: 4B 轻量版
 quant: FP8
+release_date: '2026-01-14'
 description: 40亿轻量 · 4步蒸馏极速与20步基础版 · 文生图/改图 · 附 FLUX.1 Schnell · 至少 16GB 显存
 accelerator: L4
 comfyui:

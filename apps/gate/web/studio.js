@@ -58,6 +58,7 @@
     wakeGpuProfiles: loadSavedMap("kit.wake_gpu_profiles"),
     upgGpuProfiles: loadSavedMap("kit.upg_gpu_profiles"),
     cascadeCtx: null,
+    cascadeSortMode: "default", // 'default' | 'latest'
     sessOpen: false,
     sessTab: "overview", // 'overview' | 'logs'
     sessLogFilter: "all", // 'all' | 'err' | 'comfyui' | 'watchdog'
@@ -418,6 +419,74 @@
   }
 
   // ── Two-Level Cascading Model Profile Picker (Family -> Edition + Quant + Description) ──
+  function parseIsoDateUtc(dateStr) {
+    const m = /^(000[1-9]|00[1-9]\d|0[1-9]\d{2}|[1-9]\d{3})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.exec(String(dateStr || "").trim());
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const d = Number(m[3]);
+    const dt = new Date(0);
+    dt.setUTCHours(0, 0, 0, 0);
+    dt.setUTCFullYear(y, mo, d);
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo || dt.getUTCDate() !== d) return null;
+    return dt.getTime();
+  }
+
+  function isFreshReleaseDate(dateStr) {
+    const relUtc = parseIsoDateUtc(dateStr);
+    if (relUtc == null) return false;
+    // Tradeoff note: _serverClockOffset is initialized to 0 and updated solely from finite server
+    // epoch timestamps; comparing UTC calendar days matches Hugging Face's UTC createdAt dates
+    // consistently across browser timezones.
+    const nowMs = Date.now() + ((typeof _serverClockOffset === "number" ? _serverClockOffset : 0) * 1000);
+    const nowObj = new Date(nowMs);
+    const todayUtc = Date.UTC(nowObj.getUTCFullYear(), nowObj.getUTCMonth(), nowObj.getUTCDate());
+    const diffDays = Math.floor((todayUtc - relUtc) / 86400000);
+    return diffDays >= 0 && diffDays <= 30;
+  }
+
+  function formatReleaseYearMonth(dateStr) {
+    const raw = String(dateStr || "").trim();
+    const m = /^(\d{4}-\d{2})/.exec(raw);
+    return m ? m[1] : raw;
+  }
+
+  function deriveFamilyEarliestReleaseDate(famGroup) {
+    let earliest = "";
+    let earliestTs = null;
+    for (const p of (famGroup?.items || [])) {
+      const d = String(p?.release_date || "").trim();
+      const ts = parseIsoDateUtc(d);
+      if (ts == null) continue;
+      if (earliestTs == null || ts < earliestTs) {
+        earliestTs = ts;
+        earliest = d;
+      }
+    }
+    return earliest;
+  }
+
+  function renderFamilyReleaseMonthTagHtml(earliestDateStr) {
+    const raw = String(earliestDateStr || "").trim();
+    if (!raw || parseIsoDateUtc(raw) == null) return "";
+    const ym = formatReleaseYearMonth(raw);
+    const fresh = isFreshReleaseDate(raw);
+    const tip = isZh()
+      ? (fresh ? `家族最早公开月份：${ym}（最早档位 ${raw}，近 30 天新发布）` : `家族最早公开月份：${ym}（最早档位 ${raw}）`)
+      : (fresh ? `Earliest family release on Hugging Face: ${ym} (earliest tier ${raw}, new in 30d)` : `Earliest family release on Hugging Face: ${ym} (earliest tier ${raw})`);
+    return `<span class="kit-date-tag${fresh ? " kit-date-fresh" : ""}" title="${esc(tip)}">${esc(ym)}</span>`;
+  }
+
+  function renderTierReleaseDateTagHtml(dateStr) {
+    const raw = String(dateStr || "").trim();
+    if (!raw || parseIsoDateUtc(raw) == null) return "";
+    const fresh = isFreshReleaseDate(raw);
+    const tip = isZh()
+      ? (fresh ? `Hugging Face 公开日期：${raw}（近 30 天新发布）` : `Hugging Face 公开日期：${raw}`)
+      : (fresh ? `Published on Hugging Face: ${raw} (new in 30d)` : `Published on Hugging Face: ${raw}`);
+    return `<span class="kit-date-tag${fresh ? " kit-date-fresh" : ""}" title="${esc(tip)}">${esc(raw)}</span>`;
+  }
+
   function groupProfilesByFamily() {
     const groups = [];
     const byFam = new Map();
@@ -425,11 +494,40 @@
       const fam = String(p.family || p.title || p.id).trim();
       let g = byFam.get(fam);
       if (!g) {
-        g = { name: fam, items: [] };
+        g = { name: fam, items: [], origIdx: groups.length };
         byFam.set(fam, g);
         groups.push(g);
       }
       g.items.push(p);
+    }
+    if (st.cascadeSortMode === "latest") {
+      return groups.map((g) => {
+        const sortedItems = g.items
+          .map((item, idx) => ({
+            item,
+            idx,
+            ts: parseIsoDateUtc(item?.release_date),
+          }))
+          .sort((a, b) => {
+            if (a.ts !== b.ts) {
+              if (a.ts == null) return 1;
+              if (b.ts == null) return -1;
+              return b.ts - a.ts;
+            }
+            return a.idx - b.idx;
+          })
+          .map((x) => x.item);
+        return { name: g.name, items: sortedItems, origIdx: g.origIdx };
+      }).sort((a, b) => {
+        const ta = parseIsoDateUtc(deriveFamilyEarliestReleaseDate(a));
+        const tb = parseIsoDateUtc(deriveFamilyEarliestReleaseDate(b));
+        if (ta !== tb) {
+          if (ta == null) return 1;
+          if (tb == null) return -1;
+          return tb - ta;
+        }
+        return a.origIdx - b.origIdx;
+      });
     }
     return groups;
   }
@@ -459,6 +557,8 @@
       clearTimeout(st._sessStopTimer);
       st._sessStopTimer = null;
     }
+    // Tradeoff note: st.sessSwitchBusy is owned and cleared solely by executeHotSwitch's finally block;
+    // closing the popover must not clear sessSwitchBusy while an in-flight POST /_gate/switch is pending.
     st.sessOpen = false;
     st.sessStopConfirm = false;
     st._sessSwitchSeq += 1;
@@ -908,14 +1008,16 @@
     const reqLabels = chips.filter((c) => !c.opt).map((c) => c.label);
     const optCount = chips.filter((c) => c.opt).length;
     const sizePart = p.size_gb_default != null ? `~${p.size_gb_default} GB` : "";
+    const rawDate = String(p.release_date || "").trim();
+    const datePart = parseIsoDateUtc(rawDate) != null ? rawDate : "";
     if (reqLabels.length) {
       const shown = reqLabels.slice(0, 4).join(" / ");
       const more = reqLabels.length > 4
         ? (isZh() ? ` 等 ${reqLabels.length} 项` : ` +${reqLabels.length - 4}`)
         : (optCount > 0 ? (isZh() ? ` (+${optCount} 可选)` : ` (+${optCount} opt)`) : "");
-      return [shown + more, sizePart].filter(Boolean).join(" · ");
+      return [shown + more, sizePart, datePart].filter(Boolean).join(" · ");
     }
-    return [p.description || "", sizePart].filter(Boolean).join(" · ");
+    return [p.description || "", sizePart, datePart].filter(Boolean).join(" · ");
   }
 
   function buildCascadeTierButtonHtml(p, isSelected, opts = {}) {
@@ -925,6 +1027,7 @@
     const quantHtml = p.quant ? `<span class="kit-quant-badge">${esc(p.quant)}</span>` : "";
     const modHtml = showTierMods ? renderModalityTagsHtml(deriveProfileModalities(p)) : "";
     const styleHtml = showTierTags ? renderStyleTagsHtml(p.tags) : "";
+    const dateHtml = renderTierReleaseDateTagHtml(p.release_date);
     const tierLabel = p.short_title || p.title || p.id;
     const wfHtml = showWorkflows ? renderWorkflowChipsHtml(extractProfileWorkflowChips(p)) : "";
     const sizeTxt = p.size_gb_default != null ? `~${p.size_gb_default} GB` : "";
@@ -933,6 +1036,7 @@
         <div class="kit-cas-tier-top">
           <span class="kit-cas-tier-title"><span>${esc(tierLabel)}</span>${quantHtml}${modHtml}${styleHtml}</span>
           <span class="kit-cas-tier-right">
+            ${dateHtml}
             ${sizeTxt ? `<span class="kit-cas-tier-size">${esc(sizeTxt)}</span>` : ""}
             ${isSelected ? `<span style="color:var(--y);font-weight:700;font-size:12px">✓</span>` : ""}
           </span>
@@ -1066,13 +1170,23 @@
       : "";
 
     const headTitle = ctx.kind === "hot-switch"
-      ? (isZh() ? "原地切换模型预设" : "Switch Model In-Place")
+      ? (isZh() ? "原地切换模型预设" : "Switch Model")
       : ctx.gpu
         ? (isZh() ? `为 ${ctx.gpu} 指定模型预设` : `Model for ${ctx.gpu}`)
         : (isZh() ? "选择模型家族" : "Select Model Family");
+    const sortAria = isZh() ? "模型列表排序" : "Sort models";
+    const sortDefaultLbl = isZh() ? "默认" : "Default";
+    const sortLatestLbl = isZh() ? "最新" : "Latest";
+    const isLatestSort = st.cascadeSortMode === "latest";
+    const sortSwitchHtml = `
+      <span class="kit-cas-sort" role="group" aria-label="${esc(sortAria)}">
+        <button type="button" class="kit-cas-sort-btn ${!isLatestSort ? "active" : ""}" data-cas-sort="default" aria-pressed="${!isLatestSort ? "true" : "false"}">${esc(sortDefaultLbl)}</button>
+        <button type="button" class="kit-cas-sort-btn ${isLatestSort ? "active" : ""}" data-cas-sort="latest" aria-pressed="${isLatestSort ? "true" : "false"}">${esc(sortLatestLbl)}</button>
+      </span>
+    `;
 
     l1.innerHTML = `
-      <div class="kit-cas-head"><span>${esc(headTitle)}</span></div>
+      <div class="kit-cas-head"><span class="kit-cas-head-title">${esc(headTitle)}</span>${sortSwitchHtml}</div>
       ${resetHtml}
       ${groups.map((g, idx) => {
         const hasSelected = g.items.some((p) => p.id === ctx.currentPid) && (ctx.kind === "main" || ctx.kind === "hot-switch" || ctx.hasOverride);
@@ -1082,6 +1196,7 @@
           : (g.items[0].quant ? `<span class="kit-quant-badge">${esc(g.items[0].quant)}</span>` : "");
         const modHtml = renderModalityTagsHtml(deriveFamilyModalities(g));
         const styleHtml = renderStyleTagsHtml(deriveFamilyStyleTags(g));
+        const dateHtml = renderFamilyReleaseMonthTagHtml(deriveFamilyEarliestReleaseDate(g));
         return `
           <button type="button" class="kit-cas-item kit-cas-fam-row ${hasSelected ? "active" : ""} ${isHovered ? "hovered" : ""}" data-cas-fam-idx="${idx}">
             <span class="kit-cas-fam-top">
@@ -1091,13 +1206,43 @@
                 <span class="kit-cas-fam-cnt">›</span>
               </span>
             </span>
-            <span class="kit-cas-fam-tags">${modHtml}${styleHtml}</span>
+            <span class="kit-cas-fam-tags">${modHtml}${styleHtml}${dateHtml}</span>
           </button>
         `;
       }).join("")}
     `;
     l1.hidden = false;
     positionCascadeL1(ctx.anchorEl);
+
+    l1.querySelectorAll("[data-cas-sort]").forEach((sBtn) => {
+      sBtn.onclick = (e) => {
+        e.stopPropagation();
+        const nextMode = sBtn.dataset.casSort === "latest" ? "latest" : "default";
+        if (st.cascadeSortMode === nextMode) return;
+        st.cascadeSortMode = nextMode;
+        if (nextMode === "latest") {
+          const nextGroups = groupProfilesByFamily();
+          if (nextGroups.length) {
+            ctx.activeFamily = nextGroups[0].name;
+          }
+        }
+        renderCascadeMenu();
+        if (nextMode === "latest") {
+          l1.scrollTop = 0;
+          const firstRow = l1.querySelector('[data-cas-fam-idx="0"]');
+          if (!isNarrow && firstRow && !$("kit-cascade-l2")?.hidden) {
+            positionCascadeL2(firstRow);
+          }
+        } else {
+          const actRow = l1.querySelector(".kit-cas-fam-row.hovered") || l1.querySelector(".kit-cas-fam-row.active");
+          actRow?.scrollIntoView?.({ block: "nearest" });
+          if (!isNarrow && actRow && !$("kit-cascade-l2")?.hidden) {
+            positionCascadeL2(actRow);
+          }
+        }
+        l1.querySelector(`[data-cas-sort="${nextMode}"]`)?.focus?.({ preventScroll: true });
+      };
+    });
 
     const resetBtn = l1.querySelector("[data-cas-reset]");
     if (resetBtn) {
@@ -2158,6 +2303,8 @@
     const hdrExt = $("hdr-ext-btn");
     const notifyBtnLbl = $("notify-btn-lbl");
 
+    // Tradeoff note: all private_task_gate.locked transitions enter through index.html applyGateStatus() -> render() ->
+    // studio.js _onRenderImpl(), which already close all floating menus and cascade popovers immediately on lock.
     if (s?.private_task_gate?.locked) {
       if (modeSeg) modeSeg.hidden = true;
       if (hdrStop) hdrStop.hidden = true;

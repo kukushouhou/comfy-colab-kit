@@ -7,6 +7,7 @@ vendor: Lightricks
 title: LTX-2.3 标准版
 short_title: 标准版
 quant: FP8
+release_date: '2026-03-05'
 description: 220亿原生有声视频 · 蒸馏加速 + 2x空间超分 · 文生/首帧/首尾帧/图音驱动 · 附 2B 轻量版 · 至少 40GB 显存
 accelerator: A100
 high_mem: true
@@ -366,6 +367,7 @@ variants:
   title: LTX-2.3 满血全精度版
   short_title: 满血全精度版
   quant: BF16
+  release_date: '2026-03-04'
   description: 无损 BF16 22B 原生有声底模 + 无损 BF16 Gemma 3 12B 文本编码器 · 最高画质 · 至少 80GB 显存
   accelerator: A100
   high_mem: true

@@ -7,6 +7,7 @@ vendor: 复旦 OpenMOSS
 title: MOSS-Image 标准版
 short_title: 标准版
 quant: BF16
+release_date: '2026-10-16'
 description: 16位高精底模 + 抗色带 DeBand · 4~25步多档 · 海报排版与图生图 · 至少 24GB 显存
 accelerator: L4
 comfyui:

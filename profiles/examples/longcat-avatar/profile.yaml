@@ -8,6 +8,7 @@ vendor: 美团 LongCat
 title: LongCat-Video-Avatar 1.6
 short_title: 加速版
 quant: INT8
+release_date: '2026-11-18'
 tags:
 - 数字人
 description: 音频驱动数字人/口播长视频 · 8步双LoRA蒸馏 · 参考图+配音精准口型同步 · 至少 24GB 显存

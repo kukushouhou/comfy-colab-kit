@@ -7,6 +7,7 @@ vendor: PAN Team
 title: FastPAN2 图生视频加速版
 short_title: 加速版
 quant: INT8
+release_date: '2026-11-15'
 description: FastPAN2 8步稀疏注意力图生视频（INT8）· 内置镜头脚本改写 · 24fps 流畅输出 · 至少 40GB 显存
 accelerator: A100
 high_mem: true

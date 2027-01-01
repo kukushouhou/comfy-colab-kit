@@ -7,6 +7,7 @@ vendor: 腾讯混元
 title: HunyuanVideo 1.5 720p 标准版
 short_title: 720p 标准版
 quant: FP16
+release_date: '2025-11-19'
 description: 83亿中量级高语义遵循 · Qwen2.5-VL 7B + ByT5 双编码 · 720p 文生/首帧图生无声视频 · 至少 24GB 显存
 accelerator: A100
 high_mem: true

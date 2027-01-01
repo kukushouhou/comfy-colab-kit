@@ -7,6 +7,7 @@ vendor: 蚂蚁集团
 title: Ming-Image 设计标准版
 short_title: 设计标准版
 quant: INT8
+release_date: '2026-09-24'
 description: 蚂蚁 Ming-Image 0.2 Design 平面设计与排版生图/改图（INT8）· 精准中英文文字渲染 · 至少 24GB 显存
 accelerator: L4
 high_mem: false

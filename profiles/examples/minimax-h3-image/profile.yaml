@@ -9,6 +9,7 @@ vendor: MiniMax
 title: MiniMax-H3-Image 省显存版
 short_title: 省显存版
 quant: W4A8
+release_date: '2026-11-08'
 description: 4位量化省显存 · 视觉理解 Qwen3-VL 32B · 文生图与多图编辑 · 至少 24GB 显存
 accelerator: L4
 comfyui:

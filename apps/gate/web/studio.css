@@ -3690,7 +3690,7 @@ dialog.notify-dialog::backdrop {
   border: 1px solid var(--y);
   background: var(--popover);
   color: var(--fg);
-  padding: 6px;
+  padding: 0 6px 6px;
   box-shadow: 0 20px 48px rgba(0, 0, 0, 0.68);
   backdrop-filter: blur(22px) saturate(145%);
   -webkit-backdrop-filter: blur(22px) saturate(145%);
@@ -3710,17 +3710,73 @@ dialog.notify-dialog::backdrop {
   z-index: 225;
 }
 .kit-cas-head {
-  padding: 4px 8px 6px;
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 10px 8px 6px;
+  background: #1A141F;
   border-bottom: 1px solid var(--line);
   margin-bottom: 2px;
   font: 600 10.5px var(--mono);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  text-transform: none;
+  letter-spacing: 0.03em;
   color: var(--muted);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+@media (max-height: 260px) {
+  .kit-cas-head {
+    position: static;
+  }
+}
+:root[data-theme=light] .kit-cas-head {
+  background: #FFFFFF;
+}
+.kit-cas-head-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kit-cas-sort {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px;
+  border-radius: 6px;
+  border: 1px solid var(--line2);
+  background: rgba(127, 127, 127, 0.08);
+  flex-shrink: 0;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.kit-cas-sort-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: 600 10.5px/1.35 system-ui, -apple-system, sans-serif;
+  padding: 2px 7px;
+  border-radius: 4.5px;
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+@media (pointer: coarse) {
+  .kit-cas-sort-btn {
+    min-height: 26px;
+    padding: 4px 9px;
+  }
+}
+.kit-cas-sort-btn:hover {
+  color: var(--fg);
+}
+.kit-cas-sort-btn.active {
+  background: rgba(249, 171, 0, 0.22);
+  color: var(--fg);
+}
+:root[data-theme=light] .kit-cas-sort-btn.active {
+  background: rgba(217, 119, 6, 0.16);
+  color: #92400E;
 }
 .kit-cas-head-left {
   display: inline-flex;
@@ -3814,7 +3870,8 @@ dialog.notify-dialog::backdrop {
 }
 .kit-mod-tag,
 .kit-style-tag,
-.kit-vendor-tag {
+.kit-vendor-tag,
+.kit-date-tag {
   display: inline-flex;
   align-items: center;
   padding: 0 5px;
@@ -3825,6 +3882,19 @@ dialog.notify-dialog::backdrop {
   vertical-align: middle;
   flex-shrink: 0;
   white-space: nowrap;
+}
+.kit-date-tag {
+  font: 500 10.5px/1.55 var(--mono);
+  font-variant-numeric: tabular-nums;
+  background: rgba(148, 163, 184, 0.10);
+  color: var(--muted);
+  border: 1px solid var(--line2);
+}
+.kit-date-tag.kit-date-fresh {
+  font-weight: 600;
+  background: rgba(34, 197, 94, 0.14);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.38);
 }
 .kit-mod-img {
   background: rgba(59, 130, 246, 0.16);
@@ -3887,6 +3957,16 @@ dialog.notify-dialog::backdrop {
   background: #eef2ff;
   color: #4338ca;
   border-color: #c7d2fe;
+}
+:root[data-theme=light] .kit-date-tag {
+  background: #f8fafc;
+  color: #475569;
+  border-color: #cbd5e1;
+}
+:root[data-theme=light] .kit-date-tag.kit-date-fresh {
+  background: #f0fdf4;
+  color: #15803d;
+  border-color: #86efac;
 }
 .kit-cas-wf-strip {
   padding: 7px 9px;
@@ -3975,24 +4055,26 @@ dialog.notify-dialog::backdrop {
 }
 .kit-cas-tier-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
   width: 100%;
 }
 .kit-cas-tier-title {
-  font: 700 13px system-ui, -apple-system, sans-serif;
+  font: 700 12.5px system-ui, -apple-system, sans-serif;
   color: var(--fg);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .kit-cas-tier-right {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex-shrink: 0;
 }
 .kit-cas-tier-size {

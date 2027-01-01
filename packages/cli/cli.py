@@ -454,6 +454,7 @@ def do_validate(a):
 
     try:
         from pathlib import Path
+        import yaml
         from gate.profiles import ProfileError, expand_profile_variants, load_profile
         target = Path(a.extra_arg or os.path.join(os.getcwd(), "profiles", "examples"))
         targets = [target] if (target.is_file() or (target / "profile.yaml").is_file()) else sorted(target.iterdir())
@@ -465,7 +466,7 @@ def do_validate(a):
                 for item in expand_profile_variants(p):
                     tag = f" [{item.quant}]" if item.quant else ""
                     print(f"ok  {item.id:<30} {len(item.workflows)} workflows, wake download ~{item.wake_size_gb()} GB{tag}")
-            except (ProfileError, OSError) as e:
+            except (ProfileError, yaml.YAMLError, UnicodeDecodeError, OSError) as e:
                 bad = 1
                 print(f"ERR {f}: {e}")
         sys.exit(bad)

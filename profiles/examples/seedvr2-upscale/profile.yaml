@@ -7,6 +7,7 @@ vendor: 字节跳动 · Seed
 title: SeedVR2 3B 极速超分版
 short_title: 3B 极速版
 quant: INT8
+release_date: '2026-06-06'
 description: 字节 SeedVR2 原生零插件视频与图片超分修复（3B INT8）· 单步扩散放大与色彩校正 · 至少 16GB 显存
 accelerator: L4
 high_mem: false

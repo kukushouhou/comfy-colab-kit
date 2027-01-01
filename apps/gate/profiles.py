@@ -8,6 +8,7 @@ rejected, and URLs may not carry query strings (where tokens tend to hide).
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +20,7 @@ from . import h3, hunyuan
 
 FORBIDDEN_KEY = re.compile(r"(token|secret|password|passwd|api[_-]?key|authorization|cookie|credential)", re.I)
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+RELEASE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 URL_RE = re.compile(r"^(https://[^\s?#]+|hf://[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(@[A-Za-z0-9_.-]+)?/[^\s?#]+)$")
 MODEL_DIRS = {"checkpoints", "diffusion_models", "text_encoders", "clip", "vae", "loras", "upscale_models",
               "latent_upscale_models", "controlnet", "embeddings", "clip_vision", "unet", "rapid_moss",
@@ -152,6 +154,7 @@ class Profile:
     vendor: str = ""
     short_title: str = ""
     quant: str = ""
+    release_date: str = ""
     description: str = ""
     tags: tuple[str, ...] = ()
     variants: tuple["Profile", ...] = ()
@@ -241,6 +244,7 @@ class Profile:
             "title": self.title,
             "short_title": self.short_title,
             "quant": self.quant,
+            "release_date": self.release_date,
             "description": self.description,
             "tags": list(self.tags),
             "accelerator": self.accelerator,
@@ -266,6 +270,55 @@ def _scan_secrets(obj: Any, where: str = "") -> None:
             _scan_secrets(v, f"{where}{i}.")
     elif isinstance(obj, str) and re.search(r"(hf_[A-Za-z0-9]{20,}|ya29\.|ghp_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_-]{20,}\.)", obj):
         raise ProfileError(f"value at '{where.rstrip('.')}' looks like a credential")
+
+
+def normalize_yaml_for_schema(obj: Any) -> Any:
+    """Convert bare YAML 1.1 date objects on release_date fields into ISO YYYY-MM-DD strings.
+
+    Tradeoff note: PyYAML's safe_load constructs unquoted YAML 1.1 dates (including single-digit
+    month/day spellings like 2026-1-5) into datetime.date before Python sees the mapping; keeping
+    standard safe_load and normalizing to canonical YYYY-MM-DD avoids a custom YAML loader for
+    equivalent calendar dates while quoted strings remain strictly zero-padded.
+    """
+    if not isinstance(obj, dict):
+        return obj
+    out = dict(obj)
+    rd = out.get("release_date")
+    if isinstance(rd, datetime.date) and not isinstance(rd, datetime.datetime):
+        out["release_date"] = rd.isoformat()
+    raw_vars = out.get("variants")
+    if isinstance(raw_vars, list):
+        norm_vars: list[Any] = []
+        for item in raw_vars:
+            if isinstance(item, dict):
+                vcopy = dict(item)
+                vrd = vcopy.get("release_date")
+                if isinstance(vrd, datetime.date) and not isinstance(vrd, datetime.datetime):
+                    vcopy["release_date"] = vrd.isoformat()
+                norm_vars.append(vcopy)
+            else:
+                norm_vars.append(item)
+        out["variants"] = norm_vars
+    return out
+
+
+def _parse_release_date(val: Any, ctx: str) -> str:
+    # Tradeoff note: profile.schema.json uses standard ECMA-262 ^...$ anchors (no Python-only \Z)
+    # for cross-tool JSON Schema compatibility; fullmatch() here closes Python re's trailing-\n quirk
+    # at runtime and in scripts/validate-profile.py.
+    if isinstance(val, datetime.date) and not isinstance(val, datetime.datetime):
+        return val.isoformat()
+    if not isinstance(val, str):
+        raise ProfileError(f"{ctx} must be a YYYY-MM-DD date string")
+    if val == "":
+        return ""
+    if not RELEASE_DATE_RE.fullmatch(val) or val.startswith("0000-"):
+        raise ProfileError(f"{ctx} must be a valid YYYY-MM-DD date, got {val!r}")
+    try:
+        datetime.date.fromisoformat(val)
+    except ValueError as exc:
+        raise ProfileError(f"{ctx} must be a valid YYYY-MM-DD date, got {val!r}") from exc
+    return val
 
 
 def _req(d: dict, key: str, ctx: str) -> Any:
@@ -462,6 +515,10 @@ def parse_profile(data: dict, path: Path) -> Profile:
     raw_quant = data.get("quant", "")
     if not isinstance(raw_quant, str):
         raise ProfileError(f"{pid}.quant must be a string")
+    raw_release_date = (
+        _parse_release_date(data["release_date"], f"{pid}.release_date")
+        if "release_date" in data else ""
+    )
     raw_desc = data.get("description", "")
     if not isinstance(raw_desc, str):
         raise ProfileError(f"{pid}.description must be a string")
@@ -478,6 +535,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
         vendor=raw_vendor.strip(),
         short_title=raw_short_title.strip(),
         quant=raw_quant.strip(),
+        release_date=raw_release_date,
         description=raw_desc.strip(),
         tags=cleaned_tags,
         id=pid, title=raw_title, path=path,
@@ -517,6 +575,14 @@ def parse_profile(data: dict, path: Path) -> Profile:
         vquant_raw = vraw.get("quant", base_profile.quant)
         if not isinstance(vquant_raw, str):
             raise ProfileError(f"{vctx}.quant must be a string")
+        # Tradeoff note: variants inherit base_profile.release_date by default even when models_map is present,
+        # because many variants only swap same-repo quantizations, text encoders, or LoRAs rather than changing
+        # the primary backbone repository; cross-repo backbone variants override release_date explicitly (or set
+        # "" to clear inheritance) without blocking custom profiles.
+        if "release_date" in vraw:
+            vrelease_date = _parse_release_date(vraw["release_date"], f"{vctx}.release_date")
+        else:
+            vrelease_date = base_profile.release_date
         vdesc_raw = vraw.get("description", base_profile.description)
         if not isinstance(vdesc_raw, str):
             raise ProfileError(f"{vctx}.description must be a string")
@@ -625,6 +691,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
             title=vtitle,
             short_title=vshort_raw.strip(),
             quant=vquant,
+            release_date=vrelease_date,
             description=vdesc,
             tags=vtags,
             accelerator=vaccel,
@@ -669,7 +736,7 @@ def load_all(refs: list[str] | tuple[str, ...], root: Path) -> tuple[dict[str, P
             prof = load_profile(r, root)
             for item in expand_profile_variants(prof):
                 ok[item.id] = item
-        except (ProfileError, yaml.YAMLError) as e:
+        except (ProfileError, yaml.YAMLError, UnicodeDecodeError, OSError) as e:
             errors[r] = str(e)
     return ok, errors
 

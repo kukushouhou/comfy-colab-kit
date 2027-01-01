@@ -23,6 +23,11 @@
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
     },
+    "releaseDate": {
+      "type": "string",
+      "pattern": "^$|^(?:(?:000[1-9]|00[1-9]\\d|0[1-9]\\d{2}|[1-9]\\d{3})-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|02-(?:0[1-9]|1\\d|2[0-8]))|(?:(?:00|0[1-9]|[1-9]\\d)(?:0[48]|[2468][048]|[13579][26])|(?:0[48]|[2468][048]|[13579][26])00)-02-29)$",
+      "description": "Initial publish date on the corresponding Hugging Face uploader repository in YYYY-MM-DD format (or empty string when unset or clearing an inherited variant date)."
+    },
     "nodeRef": {
       "type": [
         "integer",
@@ -126,6 +131,9 @@
     "quant": {
       "type": "string",
       "description": "Quantization or precision badge (e.g. W4A8, INT8, BF16, FP8, FP16)."
+    },
+    "release_date": {
+      "$ref": "#/$defs/releaseDate"
     },
     "description": {
       "type": "string",
@@ -493,6 +501,9 @@
           },
           "quant": {
             "type": "string"
+          },
+          "release_date": {
+            "$ref": "#/$defs/releaseDate"
           },
           "description": {
             "type": "string"

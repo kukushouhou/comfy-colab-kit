@@ -7,6 +7,7 @@ vendor: Krea
 title: Krea-2 Turbo 标准版
 short_title: 标准版
 quant: INT8
+release_date: '2026-06-16'
 description: Krea-2 Turbo 极速出图（INT8）· 内置提示词增强与风格参考生图 · 至少 24GB 显存
 accelerator: L4
 high_mem: false
@@ -210,6 +211,7 @@ variants:
   title: Krea-2 低审查版
   short_title: 低审查版
   quant: INT8
+  release_date: '2026-09-28'
   description: Noct V4 低审查 INT8 底模 + Abliterated 去审查 4B 编码器 · 文生图与风格参考 · 至少 24GB 显存
   accelerator: L4
   high_mem: false

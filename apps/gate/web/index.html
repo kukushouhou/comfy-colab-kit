@@ -292,7 +292,9 @@ label{display:block;margin:0 0 6px;font:600 11px var(--mono);letter-spacing:.06e
 .sel-trigger:hover,.sel-trigger:focus-visible{border-color:var(--y);background:rgba(127,127,127,.12);outline:none}
 .sel-info{display:flex;flex-direction:column;gap:2px;min-width:0;overflow:hidden}
 .sel-title{font-weight:600;font-size:14px;line-height:1.35;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
-.sel-desc{font:11px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sel-desc{font:11px var(--mono);color:var(--muted);display:flex;align-items:center;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sel-desc-lead{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sel-desc-tail{flex:0 0 auto;white-space:nowrap}
 .sel-chevron{width:16px;height:16px;color:var(--muted);transition:transform .2s;flex-shrink:0}
 .sel-open .sel-chevron{transform:rotate(180deg)}
 .sel-popover{position:absolute;left:0;right:0;top:calc(100% + 6px);background:var(--popover);border:1px solid var(--line2);border-radius:14px;padding:6px;
@@ -655,7 +657,7 @@ html.page-enlarged :is(.lb-stage,.easy-hero-viewport.has-zoom-img,.easy-fs-body)
  .lb-mob-dock{display:flex}
 }
 </style>
-<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.15">
+<link rel="stylesheet" href="/_gate/static/studio.css?v=0.10.21">
 </head>
 <body>
 <canvas id="bg" aria-hidden="true"></canvas><div class="grid" aria-hidden="true"></div>
@@ -863,8 +865,8 @@ html.page-enlarged :is(.lb-stage,.easy-hero-viewport.has-zoom-img,.easy-fs-body)
 <div class="sess-popover" id="sess-popover" role="dialog" aria-label="实例与算力详情" hidden></div>
 <div class="upg-popover" id="upg-popover" role="dialog" hidden></div>
 <div id="studio-move-float" class="studio-move-float" hidden></div>
-<div class="kit-cascade-menu" id="kit-cascade-l1" role="menu" hidden></div>
-<div class="kit-cascade-menu kit-cascade-sub" id="kit-cascade-l2" role="menu" hidden></div>
+<div class="kit-cascade-menu" id="kit-cascade-l1" role="dialog" aria-label="选择模型家族" hidden></div>
+<div class="kit-cascade-menu kit-cascade-sub" id="kit-cascade-l2" role="dialog" aria-label="选择模型版本" hidden></div>
 <section id="private-task-gate" class="private-task-gate" hidden aria-live="polite">
   <div class="ptg-card">
     <div class="ptg-top">
@@ -2370,6 +2372,24 @@ function formatGpuChain(p){
  const fb=Array.isArray(p.fallback_accelerators)?p.fallback_accelerators.filter(x=>x&&x!==p.accelerator):[];
  return fb.length?[primary,...fb].join(" → "):primary;
 }
+function validIsoReleaseDate(s){
+ const raw=String(s||"").trim();
+ const m=/^(000[1-9]|00[1-9]\d|0[1-9]\d{2}|[1-9]\d{3})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.exec(raw);
+ if(!m)return"";
+ const y=Number(m[1]),mo=Number(m[2])-1,d=Number(m[3]);
+ const dt=new Date(0);
+ dt.setUTCHours(0,0,0,0);
+ dt.setUTCFullYear(y,mo,d);
+ return(dt.getUTCFullYear()===y&&dt.getUTCMonth()===mo&&dt.getUTCDate()===d)?raw:"";
+}
+function formatSummaryDescHtml(line){
+ const txt=String(line||"");
+ const m=/^(.*?)(\s*·\s*(?:~[\d.]+\s*GB\s*·\s*)?\d{4}-\d{2}-\d{2})$/.exec(txt);
+ if(m&&m[1]){
+  return`<span class="sel-desc-lead">${escapeHtml(m[1])}</span><span class="sel-desc-tail">${escapeHtml(m[2])}</span>`;
+ }
+ return`<span class="sel-desc-lead">${escapeHtml(txt)}</span>`;
+}
 function renderCustomSelect(){
  if(!profiles.length)return;
  const cur=profiles.find(x=>x.id===selectedProfileId)||profiles[0];
@@ -2379,10 +2399,14 @@ function renderCustomSelect(){
   ?window.kitStudio.formatProfileBadgesHtml(cur)
   :(cur.quant?` <span class="kit-quant-badge">${escapeHtml(cur.quant)}</span>`:"");
  $("sel-title").innerHTML=`<span>${escapeHtml(cur.title)}</span>${badgesHtml}`;
+ // Tradeoff note: Profile.summary() always populates numeric size_gb_default via wake_size_gb() (0.0 minimum),
+ // so the pre-studio.js SSR fallback interpolates size_gb_default directly without extra null branching.
  const summaryLine=(window.kitStudio&&typeof window.kitStudio.formatProfileSummaryLine==="function")
   ?window.kitStudio.formatProfileSummaryLine(cur)
-  :`${t("workflows_count",{count:cur.workflows.filter(w=>!w.optional).length})} · ~${cur.size_gb_default} GB`;
- $("sel-desc").textContent=summaryLine||formatGpuChain(cur);
+  :[`${t("workflows_count",{count:cur.workflows.filter(w=>!w.optional).length})}`,`~${cur.size_gb_default} GB`,validIsoReleaseDate(cur.release_date)].filter(Boolean).join(" · ");
+ const selDescText=summaryLine||formatGpuChain(cur);
+ $("sel-desc").innerHTML=formatSummaryDescHtml(selDescText);
+ $("sel-desc").title=selDescText;
  $("plabel-txt").textContent=t("profile_label");
  $("pop-title").textContent=t("select_profile");
  if($("gpu-pref-legend"))$("gpu-pref-legend").textContent=t("gpu_pref_label");
@@ -2400,11 +2424,12 @@ function renderCustomSelect(){
    :(p.quant?` <span class="kit-quant-badge">${escapeHtml(p.quant)}</span>`:"");
   const pSummary=(window.kitStudio&&typeof window.kitStudio.formatProfileSummaryLine==="function")
    ?window.kitStudio.formatProfileSummaryLine(p)
-   :`${t("workflows_count",{count:p.workflows.filter(w=>!w.optional).length})} · ~${p.size_gb_default} GB`;
+   :[`${t("workflows_count",{count:p.workflows.filter(w=>!w.optional).length})}`,`~${p.size_gb_default} GB`,validIsoReleaseDate(p.release_date)].filter(Boolean).join(" · ");
+  const pDescText=pSummary||formatGpuChain(p);
   item.innerHTML=`
    <div class="sel-info">
      <span class="sel-title">${escapeHtml(p.title)}${pBadges}</span>
-     <span class="sel-desc">${escapeHtml(pSummary||formatGpuChain(p))}</span>
+     <span class="sel-desc" title="${escapeHtml(pDescText)}">${formatSummaryDescHtml(pDescText)}</span>
    </div>
    <svg class="sel-item-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
   `;
@@ -5579,6 +5604,6 @@ setInterval(()=>{
 },10000);
 </script>
 <script src="/_gate/static/h3.js?v=0.10.15"></script>
-<script src="/_gate/static/studio.js?v=0.10.17"></script>
+<script src="/_gate/static/studio.js?v=0.10.21"></script>
 </body>
 </html>

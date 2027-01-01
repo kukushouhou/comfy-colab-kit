@@ -7,6 +7,7 @@ vendor: 阿里巴巴 · 通义
 title: Qwen-Image 2.1 标准版
 short_title: 标准版
 quant: INT8
+release_date: '2026-09-15'
 description: 默认 Turbo 极速 / 可切标准高画质 · 文生图与改图 · 至少 24GB 显存
 accelerator: L4
 comfyui:
@@ -268,6 +269,7 @@ variants:
   title: Qwen-Image 2.1 低审查版
   short_title: 低审查版
   quant: INT8
+  release_date: '2026-11-03'
   description: 社区热门 Omni v0.2 低审查 INT8 底模 · 文生图与指令改图 · 至少 24GB 显存
   accelerator: L4
   fallback_accelerators:

@@ -7,6 +7,7 @@ vendor: 商汤科技
 title: SenseNova-U1 加速版
 short_title: 加速版
 quant: INT8
+release_date: '2026-11-18'
 description: 商汤 SenseNova-U1.6 8B 统一生图与改图（INT8）· 内置提示词增强、8步加速与自我反思精修 · 至少 24GB 显存
 accelerator: L4
 high_mem: false

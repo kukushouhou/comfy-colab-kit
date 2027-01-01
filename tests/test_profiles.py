@@ -1,5 +1,9 @@
 import copy
+import datetime
 import json
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import jsonschema
@@ -8,7 +12,14 @@ import yaml
 
 from gate.config import Settings
 from gate.plan import build_plan
-from gate.profiles import ProfileError, hf_to_https, load_all, load_profile, parse_profile
+from gate.profiles import (
+    ProfileError,
+    hf_to_https,
+    load_all,
+    load_profile,
+    normalize_yaml_for_schema,
+    parse_profile,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES_DIR = ROOT / "profiles/examples" if (ROOT / "profiles/examples").is_dir() else ROOT / "examples/profiles"
@@ -28,7 +39,7 @@ def raw(name="moss-image"):
 
 @pytest.mark.parametrize("path", ALL, ids=lambda p: p.parent.name)
 def test_examples_match_json_schema(path):
-    jsonschema.validate(yaml.safe_load(path.read_text(encoding="utf-8")), SCHEMA)
+    jsonschema.validate(normalize_yaml_for_schema(yaml.safe_load(path.read_text(encoding="utf-8"))), SCHEMA)
 
 
 @pytest.mark.parametrize("path", EXAMPLES, ids=lambda p: p.parent.name)
@@ -36,8 +47,14 @@ def test_examples_parse(path):
     p = load_profile(path.parent)
     assert p.app_default in p.workflows if p.workflows else p.app_default is None
     assert p.vendor and p.summary()["vendor"] == p.vendor, p.id
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.release_date), p.id
+    datetime.date.fromisoformat(p.release_date)
+    assert p.summary()["release_date"] == p.release_date, p.id
     for v in p.variants:
         assert v.vendor == p.vendor and v.summary()["vendor"] == v.vendor, v.id
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", v.release_date), v.id
+        datetime.date.fromisoformat(v.release_date)
+        assert v.summary()["release_date"] == v.release_date, v.id
     for w in p.workflows.values():
         assert w.license and w.app_inputs, w.id
     assert (path.parent / "README.md").is_file() and (path.parent / "workflows/README.md").is_file()
@@ -523,3 +540,466 @@ def test_longcat_avatar_profile_and_prepare_workflow(monkeypatch):
     bad_wf["overrides"] = [{"node": 1, "widget_index": 7, "value": "oops"}]
     with pytest.raises(RuntimeError, match="override target"):
         colab_setup.prepare_workflow(bad_wf, bad_wf["inline"].encode("utf-8"), "app")
+
+
+def test_profile_release_date_inheritance_unquoted_yaml_and_validation(tmp_path):
+    # Empty initial state when release_date is omitted
+    p_empty = parse_profile(copy.deepcopy(raw("tiny")), FIXTURES / "tiny")
+    assert p_empty.release_date == ""
+    assert p_empty.summary()["release_date"] == ""
+
+    # Unquoted YAML 1.1 date objects normalize cleanly for both JSON Schema and parse_profile
+    d_unquoted = copy.deepcopy(raw("tiny"))
+    d_unquoted.update(yaml.safe_load("release_date: 2026-11-24\n"))
+    assert isinstance(d_unquoted["release_date"], datetime.date)
+    d_unquoted["variants"] = [
+        {"id": "tiny-inherit", "title": "Inherit"},
+        {"id": "tiny-override", "title": "Override", "release_date": datetime.date(2026, 12, 19)},
+        {"id": "tiny-clear", "title": "Clear", "release_date": ""},
+    ]
+    jsonschema.validate(normalize_yaml_for_schema(d_unquoted), SCHEMA)
+    p = parse_profile(d_unquoted, FIXTURES / "tiny")
+    assert p.release_date == "2026-11-24"
+    assert p.summary()["release_date"] == "2026-11-24"
+    vmap = {v.id: v for v in p.variants}
+    assert vmap["tiny-inherit"].release_date == "2026-11-24"
+    assert vmap["tiny-override"].release_date == "2026-12-19"
+    assert vmap["tiny-override"].summary()["release_date"] == "2026-12-19"
+    assert vmap["tiny-clear"].release_date == ""
+    assert vmap["tiny-clear"].summary()["release_date"] == ""
+
+    # Leap-year Feb 29 passes both JSON Schema and parse_profile
+    for leap_ok in ("2024-02-29", "2000-02-29"):
+        d_leap = copy.deepcopy(raw("tiny"))
+        d_leap["release_date"] = leap_ok
+        jsonschema.validate(normalize_yaml_for_schema(d_leap), SCHEMA)
+        assert parse_profile(d_leap, FIXTURES / "tiny").release_date == leap_ok
+
+    # Non-release_date bare YAML dates must NOT be silently coerced to strings by normalize_yaml_for_schema
+    d_non_rd_date = copy.deepcopy(raw("tiny"))
+    d_non_rd_date["tags"] = [datetime.date(2026, 11, 24)]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(normalize_yaml_for_schema(d_non_rd_date), SCHEMA)
+    with pytest.raises(ProfileError, match=r"\.tags must be a list of strings"):
+        parse_profile(d_non_rd_date, FIXTURES / "tiny")
+
+    # Both JSON Schema and parse_profile symmetrically reject invalid calendar dates, null, whitespace, and non-strings
+    for bad_val in (
+        "2026-02-29",
+        "1900-02-29",
+        "2026-02-30",
+        "2026-04-31",
+        "0000-01-01",
+        "2026-11",
+        "   ",
+        " 2026-11-24 ",
+        "not-a-date",
+        None,
+        20261124,
+        datetime.datetime(2026, 11, 24, 12, 0),
+    ):
+        d_bad = copy.deepcopy(raw("tiny"))
+        d_bad["release_date"] = bad_val
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(normalize_yaml_for_schema(d_bad), SCHEMA)
+        with pytest.raises(ProfileError, match=r"\.release_date must be"):
+            parse_profile(d_bad, FIXTURES / "tiny")
+        d_vbad = copy.deepcopy(raw("tiny"))
+        d_vbad["release_date"] = "2026-11-24"
+        d_vbad["variants"] = [{"id": "tiny-vbad", "title": "Bad", "release_date": bad_val}]
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(normalize_yaml_for_schema(d_vbad), SCHEMA)
+        with pytest.raises(ProfileError, match=r"\.release_date must be"):
+            parse_profile(d_vbad, FIXTURES / "tiny")
+
+    # validate-profile.py isolates malformed YAML files without aborting remaining targets
+    import sys as _sys
+    bad_dir = tmp_path / "broken-yaml"
+    bad_dir.mkdir()
+    (bad_dir / "profile.yaml").write_text("id: [unclosed\n", encoding="utf-8")
+    bad_utf8_dir = tmp_path / "broken-utf8"
+    bad_utf8_dir.mkdir()
+    (bad_utf8_dir / "profile.yaml").write_bytes(b"\xff\xfeinvalid-utf8")
+    good_dir = FIXTURES / "tiny"
+    proc = subprocess.run(
+        [_sys.executable, str(ROOT / "scripts/validate-profile.py"), str(bad_dir), str(bad_utf8_dir), str(good_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 1
+    assert proc.stdout.count("ERR ") == 2 and "ok  tiny" in proc.stdout
+
+    # load_all() isolates unreadable/non-UTF-8 profiles without aborting valid profiles
+    ok_map, err_map = load_all([str(bad_dir), str(bad_utf8_dir), "tests/fixtures/profiles/tiny"], ROOT)
+    assert "tiny" in ok_map and len(err_map) == 2
+
+    # packages/cli/cli.py do_validate fallback (when jsonschema is absent) isolates malformed YAML & bad UTF-8
+    fallback_dir = tmp_path / "cli-fallback-batch"
+    fallback_dir.mkdir()
+    for name, raw_bytes in (
+        ("a-bad-yaml", b"id: [unclosed\n"),
+        ("b-bad-utf8", b"\xff\xfeinvalid"),
+        ("c-good", (FIXTURES / "tiny/profile.yaml").read_bytes()),
+    ):
+        sub = fallback_dir / name
+        sub.mkdir()
+        (sub / "profile.yaml").write_bytes(raw_bytes)
+    cli_code = (
+        "import builtins, sys, types\n"
+        f"sys.path.insert(0, {str(ROOT / 'packages')!r})\n"
+        f"sys.path.insert(0, {str(ROOT / 'apps')!r})\n"
+        "orig_import = builtins.__import__\n"
+        "def block_jsonschema(name, *a, **kw):\n"
+        "    if name == 'jsonschema': raise ImportError('no jsonschema')\n"
+        "    return orig_import(name, *a, **kw)\n"
+        "builtins.__import__ = block_jsonschema\n"
+        "from cli.cli import do_validate\n"
+        f"do_validate(types.SimpleNamespace(extra_arg={str(fallback_dir)!r}))\n"
+    )
+    cli_proc = subprocess.run(
+        [_sys.executable, "-c", cli_code],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert cli_proc.returncode == 1
+    assert cli_proc.stdout.count("ERR ") == 2 and "ok  tiny" in cli_proc.stdout
+
+
+async def test_profiles_api_and_wake_page_ssr_emit_release_date(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+    from gate.app import build_app
+    from tests.fakes import FakeColab
+
+    s = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path),
+        "DEFAULT_PROFILE": "moss-image",
+        "AGENT_TOKEN_FILE": "",
+    })
+    moss = load_profile(EXAMPLES_DIR / "moss-image")
+    app = build_app(s, FakeColab(), {moss.id: moss}, run_background=False)
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        r_api = await client.get("/_gate/profiles")
+        assert r_api.status == 200
+        api_payload = await r_api.json()
+        assert api_payload["profiles"][0]["id"] == "moss-image"
+        assert api_payload["profiles"][0]["release_date"] == "2026-10-16"
+
+        r_ssr = await client.get("/")
+        assert r_ssr.status == 200
+        html = await r_ssr.text()
+        assert '"release_date": "2026-10-16"' in html or '"release_date":"2026-10-16"' in html
+    finally:
+        await client.close()
+
+
+def test_studio_cascade_release_date_display_and_sorting():
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+    index_src = (ROOT / "apps/gate/web/index.html").read_text(encoding="utf-8")
+
+    def extract_js_func(src: str, sig: str) -> str:
+        start = src.index(sig)
+        pdepth = 0
+        i = src.index("(", start)
+        n = len(src)
+        while i < n:
+            ch = src[i]
+            if ch in ("'", '"', "`"):
+                q = ch
+                i += 1
+                while i < n and src[i] != q:
+                    if src[i] == "\\":
+                        i += 1
+                    i += 1
+            elif ch == "(":
+                pdepth += 1
+            elif ch == ")":
+                pdepth -= 1
+                if pdepth == 0:
+                    i += 1
+                    break
+            i += 1
+        body_open = src.index("{", i)
+        bdepth = 0
+        i = body_open
+        while i < n:
+            ch = src[i]
+            if ch == "/" and i + 1 < n and src[i + 1] == "/":
+                nl = src.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if ch == "/" and i + 1 < n and src[i + 1] == "*":
+                endc = src.find("*/", i + 2)
+                i = n if endc < 0 else endc + 2
+                continue
+            if ch in ("'", '"', "`"):
+                q = ch
+                i += 1
+                while i < n:
+                    if src[i] == "\\":
+                        i += 2
+                        continue
+                    if src[i] == q:
+                        break
+                    i += 1
+            elif ch == "{":
+                bdepth += 1
+            elif ch == "}":
+                bdepth -= 1
+                if bdepth == 0:
+                    return src[start:i + 1]
+            i += 1
+        raise AssertionError(f"Unclosed JS block for {sig}")
+
+    mod_match = re.search(r"^\s*const MODALITY_ORDER\s*=\s*\[[^\]]+\];", studio_src, re.M)
+    assert mod_match is not None
+    extracted_studio_funcs = "\n".join([
+        mod_match.group(0),
+        extract_js_func(studio_src, "function parseIsoDateUtc("),
+        extract_js_func(studio_src, "function isFreshReleaseDate("),
+        extract_js_func(studio_src, "function formatReleaseYearMonth("),
+        extract_js_func(studio_src, "function deriveFamilyEarliestReleaseDate("),
+        extract_js_func(studio_src, "function renderFamilyReleaseMonthTagHtml("),
+        extract_js_func(studio_src, "function renderTierReleaseDateTagHtml("),
+        extract_js_func(studio_src, "function groupProfilesByFamily("),
+        extract_js_func(studio_src, "function deriveWorkflowModalities("),
+        extract_js_func(studio_src, "function deriveProfileModalities("),
+        extract_js_func(studio_src, "function deriveFamilyModalities("),
+        extract_js_func(studio_src, "function deriveFamilyStyleTags("),
+        extract_js_func(studio_src, "function modalityLabel("),
+        extract_js_func(studio_src, "function renderModalityTagsHtml("),
+        extract_js_func(studio_src, "function deriveFamilyVendor("),
+        extract_js_func(studio_src, "function renderVendorTagHtml("),
+        extract_js_func(studio_src, "function renderStyleTagsHtml("),
+        extract_js_func(studio_src, "function extractProfileWorkflowChips("),
+        extract_js_func(studio_src, "function allTiersShareWorkflows("),
+        extract_js_func(studio_src, "function allTiersShareTags("),
+        extract_js_func(studio_src, "function renderWorkflowChipsHtml("),
+        extract_js_func(studio_src, "function formatProfileBadgesHtml("),
+        extract_js_func(studio_src, "function formatProfileSummaryLine("),
+        extract_js_func(studio_src, "function buildCascadeTierButtonHtml("),
+        extract_js_func(studio_src, "function buildCascadeSharedStripHtml("),
+        extract_js_func(studio_src, "function renderCascadeL2("),
+        extract_js_func(studio_src, "function renderCascadeMenu("),
+    ])
+    extracted_index_funcs = "\n".join([
+        extract_js_func(index_src, "function validIsoReleaseDate("),
+        extract_js_func(index_src, "function formatSummaryDescHtml("),
+    ])
+
+    harness = f"""
+    const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const escapeHtml = esc;
+    let zh = true;
+    const isZh = () => zh;
+    let useDrillFlag = false;
+    const st = {{ cascadeSortMode: "default", cascadeCtx: null }};
+    const fixedNowMs = Date.UTC(2027, 0, 2, 0, 0, 0);
+    const _serverClockOffset = (fixedNowMs - Date.now()) / 1000;
+    let mockProfiles = [
+      {{ id: "flux-4b", family: "FLUX.2 Klein", vendor: "BFL", title: "FLUX 4B", short_title: "4B", quant: "FP8", release_date: "2026-01-14", size_gb_default: 15.4, tags: [], workflows: [{{ id: "t2i", title: "文生图" }}] }},
+      {{ id: "flux-9b-bf16", family: "FLUX.2 Klein", vendor: "BFL", title: "FLUX 9B BF16", short_title: "9B 满血", quant: "BF16", release_date: "2026-08-05", size_gb_default: 32.48, tags: [], workflows: [{{ id: "t2i", title: "文生图" }}] }},
+      {{ id: "flux-custom-nodate", family: "FLUX.2 Klein", vendor: "BFL", title: "FLUX Custom", short_title: "自定义无日期", quant: "FP8", release_date: "", size_gb_default: 12.0, tags: [], workflows: [{{ id: "t2i", title: "文生图" }}] }},
+      {{ id: "h3-base", family: "MiniMax-H3-Video", vendor: "MiniMax", title: "H3 写实", short_title: "写实版", quant: "INT8", release_date: "2026-11-24", size_gb_default: 42.98, tags: ["偏写实"], workflows: [{{ id: "r1", title: "主体参考有声视频" }}, {{ id: "r2", title: "首帧有声视频" }}, {{ id: "r3", title: "末帧续拍" }}, {{ id: "r4", title: "视频续接" }}, {{ id: "r5", title: "动作控制" }}] }},
+      {{ id: "h3-w4a8", family: "MiniMax-H3-Video", vendor: "MiniMax", title: "H3 省显存", short_title: "省显存版", quant: "W4A8", release_date: "2026-11-24", size_gb_default: 31.4, tags: ["偏写实"], workflows: [{{ id: "r1", title: "有声视频" }}] }},
+      {{ id: "h3-v3", family: "MiniMax-H3-Video", vendor: "MiniMax", title: "H3 电影动作", short_title: "电影动作版", quant: "INT8", release_date: "2026-12-19", size_gb_default: 42.9, tags: ["偏写实"], workflows: [{{ id: "r1", title: "有声视频" }}] }},
+      {{ id: "sense-a", family: "SenseNova-U1", vendor: "SenseTime", title: "SenseNova", short_title: "加速版", quant: "INT8", release_date: "2026-11-18", size_gb_default: 26.27, tags: [], workflows: [{{ id: "t2i", title: "文生图" }}] }},
+      {{ id: "longcat-a", family: "LongCat-Avatar", vendor: "Meituan", title: "LongCat", short_title: "加速版", quant: "INT8", release_date: "2026-11-18", size_gb_default: 21.9, tags: [], workflows: [{{ id: "a2v", title: "有声视频" }}] }},
+      {{ id: "magi2", family: "MAGI-2", vendor: "Sand AI", title: "MAGI-2", short_title: "省显存版", quant: "QTIP-1.5", release_date: "2026-12-28", size_gb_default: 123.51, tags: [], workflows: [{{ id: "t2v", title: "有声视频" }}] }},
+      {{ id: "custom-undated", family: "Custom NoDate", vendor: "", title: "Custom", short_title: "", quant: "", release_date: "", size_gb_default: 10.0, tags: [], workflows: [{{ id: "t2i", title: "文生图" }}] }},
+    ];
+    const currentProfiles = () => mockProfiles;
+
+    let focusedSort = null;
+    let scrolledRow = null;
+    let lastL2PositionedEl = null;
+    function makePanel() {{
+      let html = "";
+      const listeners = [];
+      return {{
+        hidden: true,
+        scrollTop: 99,
+        get innerHTML() {{ return html; }},
+        set innerHTML(v) {{
+          html = String(v);
+          listeners.length = 0;
+          const btnRe = /<button\\b([^>]*)>([\\s\\S]*?)<\\/button>/g;
+          let m;
+          while ((m = btnRe.exec(html)) !== null) {{
+            const attrs = m[1];
+            const body = m[2];
+            const getAttr = (name) => {{
+              const am = new RegExp(name + '="([^"]*)"').exec(attrs);
+              return am ? am[1] : null;
+            }};
+            const cls = getAttr("class") || "";
+            const obj = {{
+              attrs,
+              body,
+              id: getAttr("id"),
+              className: cls,
+              dataset: {{
+                casSort: getAttr("data-cas-sort"),
+                casFamIdx: getAttr("data-cas-fam-idx"),
+                casPid: getAttr("data-cas-pid"),
+                casReset: getAttr("data-cas-reset"),
+              }},
+              ariaPressed: getAttr("aria-pressed"),
+              onclick: null,
+              onmouseenter: null,
+              focus() {{ focusedSort = obj.dataset.casSort; }},
+              scrollIntoView() {{ scrolledRow = obj; }},
+              classList: {{ toggle() {{}} }},
+            }};
+            listeners.push(obj);
+          }}
+        }},
+        querySelectorAll(sel) {{
+          if (sel === "[data-cas-sort]") return listeners.filter((x) => x.dataset.casSort != null);
+          if (sel === "[data-cas-fam-idx]") return listeners.filter((x) => x.dataset.casFamIdx != null);
+          if (sel === "[data-cas-pid]") return listeners.filter((x) => x.dataset.casPid != null);
+          return [];
+        }},
+        querySelector(sel) {{
+          if (sel === "[data-cas-reset]") return listeners.find((x) => x.dataset.casReset != null) || null;
+          if (sel === "#kit-cas-back-btn") return listeners.find((x) => x.id === "kit-cas-back-btn") || null;
+          if (sel === ".kit-cas-fam-row.hovered") return listeners.find((x) => /\\bhovered\\b/.test(x.className)) || null;
+          if (sel === ".kit-cas-fam-row.active") return listeners.find((x) => /\\bkit-cas-fam-row\\b/.test(x.className) && /\\bactive\\b/.test(x.className)) || null;
+          const sortM = /^\\[data-cas-sort="([^"]+)"\\]$/.exec(sel);
+          if (sortM) return listeners.find((x) => x.dataset.casSort === sortM[1]) || null;
+          const idxM = /^\\[data-cas-fam-idx="(\\d+)"\\]$/.exec(sel);
+          if (idxM) return listeners.find((x) => x.dataset.casFamIdx === idxM[1]) || null;
+          return null;
+        }},
+      }};
+    }}
+    const dom = {{ "kit-cascade-l1": makePanel(), "kit-cascade-l2": makePanel() }};
+    const $ = (id) => dom[id] || null;
+    const shouldCascadeUseDrill = () => useDrillFlag;
+    const positionCascadeL1 = () => {{}};
+    const positionCascadeL2 = (el) => {{ lastL2PositionedEl = el; }};
+    const closeCascadeMenu = () => {{}};
+    const applyCascadeSelection = () => {{}};
+
+    {extracted_studio_funcs}
+    {extracted_index_funcs}
+
+    // 1. Years 0001-0099, leap years, partial YYYY-MM, and fresh 0..30d boundaries
+    if (parseIsoDateUtc("0050-05-10") === null || parseIsoDateUtc("0004-02-29") === null || validIsoReleaseDate("0050-05-10") !== "0050-05-10") {{
+      throw new Error("2-digit padded years 0001-0099 must not be mapped to 1900+y");
+    }}
+    if (parseIsoDateUtc("2024-02-29") === null || parseIsoDateUtc("2026-02-29") !== null) {{
+      throw new Error("leap year boundary wrong");
+    }}
+    if (parseIsoDateUtc("2026-11") !== null || parseIsoDateUtc("0000-01-01") !== null) {{
+      throw new Error("partial YYYY-MM and year 0000 must be rejected");
+    }}
+    if (isFreshReleaseDate("2027-01-03") !== false || isFreshReleaseDate("2027-01-02") !== true
+        || isFreshReleaseDate("2026-12-03") !== true || isFreshReleaseDate("2026-12-02") !== false) {{
+      throw new Error("fresh 0..30d window boundary wrong");
+    }}
+
+    // 2. Wake card summary line preserves 4-workflow preview and splits non-truncating date/size tail (.sel-desc-tail)
+    const h3Summary = formatProfileSummaryLine(mockProfiles[3]);
+    if (h3Summary !== "主体参考有声视频 / 首帧有声视频 / 末帧续拍 / 视频续接 等 5 项 · ~42.98 GB · 2026-11-24") {{
+      throw new Error("h3Summary unexpected: " + h3Summary);
+    }}
+    const splitHtml = formatSummaryDescHtml(h3Summary);
+    if (!splitHtml.includes('<span class="sel-desc-tail"> · ~42.98 GB · 2026-11-24</span>')) {{
+      throw new Error("formatSummaryDescHtml failed to isolate non-truncating size+date tail: " + splitHtml);
+    }}
+
+    // 3. Desktop DOM rendering, sort toggle click, DOM order in L1 & L2, tie-break stability, focus & scrollIntoView
+    st.cascadeCtx = {{ kind: "main", gpu: "", anchorEl: {{}}, currentPid: "h3-base", hasOverride: true, activeFamily: "MiniMax-H3-Video", mobileDrill: false, useDrill: false }};
+    renderCascadeMenu();
+    let l1Fams = dom["kit-cascade-l1"].querySelectorAll("[data-cas-fam-idx]");
+    if (l1Fams.length !== 6 || !l1Fams[0].body.includes("FLUX.2 Klein") || !l1Fams[0].body.includes(">2026-01<")) {{
+      throw new Error("initial L1 DOM order/date wrong");
+    }}
+    let l2Tiers = dom["kit-cascade-l2"].querySelectorAll("[data-cas-pid]");
+    if (l2Tiers.map((b) => b.dataset.casPid).join(",") !== "h3-base,h3-w4a8,h3-v3") {{
+      throw new Error("initial L2 DOM tier order wrong");
+    }}
+
+    // Switch to Latest -> verifies DOM order in L1 (tie-break: SenseNova-U1 before LongCat-Avatar on 2026-11-18, undated last), focus restored
+    let sortBtns = dom["kit-cascade-l1"].querySelectorAll("[data-cas-sort]");
+    sortBtns[1].onclick({{ stopPropagation() {{}} }});
+    if (focusedSort !== "latest" || st.cascadeCtx.activeFamily !== "MAGI-2" || dom["kit-cascade-l1"].scrollTop !== 0) {{
+      throw new Error("latest click focus/activeFamily/scrollTop wrong");
+    }}
+    l1Fams = dom["kit-cascade-l1"].querySelectorAll("[data-cas-fam-idx]");
+    const expLatNames = ["MAGI-2", "MiniMax-H3-Video", "SenseNova-U1", "LongCat-Avatar", "FLUX.2 Klein", "Custom NoDate"];
+    expLatNames.forEach((nm, idx) => {{
+      if (!l1Fams[idx].body.includes(nm)) throw new Error("L1 latest DOM row " + idx + " missing " + nm);
+    }});
+
+    // Hover MiniMax-H3-Video in Latest -> L2 renders h3-v3 first, then same-date h3-base before h3-w4a8
+    l1Fams[1].onmouseenter();
+    l2Tiers = dom["kit-cascade-l2"].querySelectorAll("[data-cas-pid]");
+    if (l2Tiers.map((b) => b.dataset.casPid).join(",") !== "h3-v3,h3-base,h3-w4a8") {{
+      throw new Error("L2 latest DOM tier order/tie-break wrong: " + l2Tiers.map((b) => b.dataset.casPid).join(","));
+    }}
+    // Hover FLUX.2 Klein in Latest -> undated variant within dated family sorts last
+    l1Fams[4].onmouseenter();
+    l2Tiers = dom["kit-cascade-l2"].querySelectorAll("[data-cas-pid]");
+    if (l2Tiers.map((b) => b.dataset.casPid).join(",") !== "flux-9b-bf16,flux-4b,flux-custom-nodate") {{
+      throw new Error("L2 mixed dated/undated tier order wrong: " + l2Tiers.map((b) => b.dataset.casPid).join(","));
+    }}
+
+    // Switch back to Default while activeFamily is MAGI-2 -> preserves activeFamily, calls scrollIntoView on hovered row, re-aligns L2, restores focus
+    l1Fams[0].onmouseenter(); // MAGI-2
+    scrolledRow = null;
+    lastL2PositionedEl = null;
+    sortBtns = dom["kit-cascade-l1"].querySelectorAll("[data-cas-sort]");
+    sortBtns[0].onclick({{ stopPropagation() {{}} }});
+    if (st.cascadeSortMode !== "default" || st.cascadeCtx.activeFamily !== "MAGI-2" || focusedSort !== "default") {{
+      throw new Error("default click did not preserve MAGI-2 or restore focus");
+    }}
+    if (!scrolledRow || !scrolledRow.body.includes("MAGI-2") || lastL2PositionedEl !== scrolledRow) {{
+      throw new Error("default click did not scrollIntoView and reposition L2 to preserved activeFamily row");
+    }}
+
+    // 4. English branch (zh = false) & Mobile single-column drill-down branch (useDrillFlag = true)
+    zh = false;
+    st.cascadeCtx.kind = "hot-switch";
+    renderCascadeMenu();
+    if (!dom["kit-cascade-l1"].innerHTML.includes("Switch Model") || !dom["kit-cascade-l1"].innerHTML.includes(">Default<")
+        || !dom["kit-cascade-l1"].innerHTML.includes(">Latest<")
+        || !dom["kit-cascade-l1"].innerHTML.includes("Earliest family release on Hugging Face:")) {{
+      throw new Error("English L1 labels missing");
+    }}
+    if (!dom["kit-cascade-l2"].innerHTML.includes("Published on Hugging Face:")) {{
+      throw new Error("English L2 tooltip missing");
+    }}
+
+    useDrillFlag = true;
+    zh = true;
+    st.cascadeSortMode = "latest";
+    st.cascadeCtx.kind = "main";
+    renderCascadeMenu();
+    if (!dom["kit-cascade-l2"].hidden) throw new Error("L2 must be hidden in mobile narrow mode");
+    // Drill into MiniMax-H3-Video (index 1 in Latest)
+    dom["kit-cascade-l1"].querySelectorAll("[data-cas-fam-idx]")[1].onclick({{ stopPropagation() {{}} }});
+    if (!st.cascadeCtx.mobileDrill) throw new Error("mobileDrill should be true");
+    const drillTiers = dom["kit-cascade-l1"].querySelectorAll("[data-cas-pid]");
+    if (drillTiers.map((b) => b.dataset.casPid).join(",") !== "h3-v3,h3-base,h3-w4a8"
+        || !dom["kit-cascade-l1"].innerHTML.includes(">2026-12-19<")
+        || !dom["kit-cascade-l1"].innerHTML.includes(">2026-11-24<")) {{
+      throw new Error("mobile drill-down tier order or full YYYY-MM-DD dates wrong");
+    }}
+    dom["kit-cascade-l1"].querySelector("#kit-cas-back-btn").onclick({{ stopPropagation() {{}} }});
+    if (st.cascadeCtx.mobileDrill !== false) throw new Error("mobile back button failed");
+
+    console.log("CASCADE_RELEASE_DATE_OK");
+    """
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, res.stderr
+    assert "CASCADE_RELEASE_DATE_OK" in res.stdout

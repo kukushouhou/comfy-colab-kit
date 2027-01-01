@@ -7,6 +7,7 @@ vendor: 阿里巴巴 · 通义万相
 title: Wan 2.2 14B 加速版
 short_title: 14B 加速版
 quant: FP8
+release_date: '2025-07-27'
 description: A14B 双专家 FP8 + 4步加速 LoRA · 文生/图生/首尾帧 + Animate 2 动作迁移 + Dancer 音乐舞蹈 · 至少 24GB 显存
 accelerator: A100
 high_mem: true

@@ -7,6 +7,7 @@ vendor: 阿里巴巴 · 通义
 title: Z-Image 极速版
 short_title: 极速版
 quant: INT8
+release_date: '2025-11-26'
 description: 阿里 Z-Image 6B 极速文生图（Turbo INT8）· 可切标准高画质与 ControlNet 构图控制 · 至少 16GB 显存
 accelerator: L4
 high_mem: false

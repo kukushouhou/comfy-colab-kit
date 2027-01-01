@@ -7,6 +7,7 @@ vendor: Black Forest Labs
 title: FLUX.2 Klein 9B
 short_title: 9B 高配版
 quant: FP8
+release_date: '2026-01-14'
 description: 90亿高配 · 4步蒸馏极速 / 20步基础高画质 / KV-Cache 多图编辑 · 文生图与精准改图 · 至少 24GB 显存
 accelerator: L4
 fallback_accelerators:
@@ -199,6 +200,7 @@ variants:
   title: FLUX.2 Klein 9B 满血版
   short_title: 9B 满血版
   quant: BF16
+  release_date: '2026-08-05'
   description: 无损 BF16 9B 底模 + 无损 BF16 Qwen3-8B 文本编码器（免鉴权镜像）· 最高画质 · 至少 40GB 显存
   accelerator: A100
   high_mem: true
@@ -213,6 +215,7 @@ variants:
   title: FLUX.2 Klein 9B 低审查版
   short_title: 9B 低审查版
   quant: BF16
+  release_date: '2026-08-05'
   description: 无损 BF16 9B 底模 + 社区去审查 Qwen3-8B 文本编码器 · 文生图与多图编辑 · 至少 40GB 显存
   accelerator: A100
   high_mem: true

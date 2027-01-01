@@ -7,6 +7,7 @@ vendor: Sand AI
 title: MAGI-2 482B 省显存版
 short_title: 省显存版
 quant: QTIP-1.5
+release_date: '2026-12-28'
 description: 4820亿 MoE 原生有声视频 · 6步 DMD2 加速 · 文生/首帧/主体参考 · 需大磁盘与至少 24GB 显存
 accelerator: A100
 high_mem: true
