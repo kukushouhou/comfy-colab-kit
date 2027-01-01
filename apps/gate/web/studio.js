@@ -434,12 +434,90 @@
     return groups;
   }
 
+  function notifyHostMenuBackdrop() {
+    if (typeof window.updateMenuBackdrop === "function") {
+      window.updateMenuBackdrop();
+    }
+  }
+
+  function hasOpenFloatingMenu() {
+    return Boolean(st.sessOpen || st.upgOpen || st.cascadeCtx);
+  }
+
+  function isHostAuthModalOpen() {
+    const tm = $("token-modal");
+    const pm = $("passwd-modal");
+    return Boolean(
+      (tm && tm.style.display && tm.style.display !== "none")
+      || (pm && pm.style.display && pm.style.display !== "none")
+      || document.querySelector?.("dialog[open]")
+    );
+  }
+
+  function resetSessionPopoverState({ closeOwnedCascade = true } = {}) {
+    if (st._sessStopTimer) {
+      clearTimeout(st._sessStopTimer);
+      st._sessStopTimer = null;
+    }
+    st.sessOpen = false;
+    st.sessStopConfirm = false;
+    st._sessSwitchSeq += 1;
+    st.sessSwitchTarget = "";
+    st.sessSwitchPreview = null;
+    st.sessSwitchLoading = false;
+    st.sessSwitchErr = "";
+    const sPop = $("sess-popover");
+    if (sPop) sPop.hidden = true;
+    const hGpu = $("h-gpu");
+    if (hGpu) {
+      hGpu.classList.remove("open");
+      hGpu.setAttribute("aria-expanded", "false");
+    }
+    if (closeOwnedCascade && st.cascadeCtx?.kind === "hot-switch") {
+      st.cascadeCtx = null;
+      const l1 = $("kit-cascade-l1");
+      const l2 = $("kit-cascade-l2");
+      if (l1) l1.hidden = true;
+      if (l2) l2.hidden = true;
+    }
+  }
+
+  function resetUpgradePopoverState({ closeOwnedCascade = true } = {}) {
+    st.upgOpen = false;
+    const uPop = $("upg-popover");
+    if (uPop) uPop.hidden = true;
+    $("upg-trigger-btn")?.setAttribute("aria-expanded", "false");
+    if (closeOwnedCascade && st.cascadeCtx?.kind === "upg-gpu") {
+      st.cascadeCtx = null;
+      const l1 = $("kit-cascade-l1");
+      const l2 = $("kit-cascade-l2");
+      if (l1) l1.hidden = true;
+      if (l2) l2.hidden = true;
+    }
+  }
+
   function closeCascadeMenu() {
     st.cascadeCtx = null;
     const l1 = $("kit-cascade-l1");
     const l2 = $("kit-cascade-l2");
     if (l1) l1.hidden = true;
     if (l2) l2.hidden = true;
+    notifyHostMenuBackdrop();
+  }
+
+  function closeFloatingMenus() {
+    st.cascadeCtx = null;
+    const l1 = $("kit-cascade-l1");
+    const l2 = $("kit-cascade-l2");
+    if (l1) l1.hidden = true;
+    if (l2) l2.hidden = true;
+    if (st.sessOpen || st._sessStopTimer || st.sessSwitchTarget || st.sessSwitchLoading) {
+      resetSessionPopoverState({ closeOwnedCascade: false });
+    }
+    if (st.upgOpen) {
+      resetUpgradePopoverState({ closeOwnedCascade: false });
+    }
+    notifyHostMenuBackdrop();
   }
 
   function resolveCascadeAnchor(ctx) {
@@ -447,51 +525,127 @@
     if (ctx.anchorEl && ctx.anchorEl.isConnected) return ctx.anchorEl;
     if (ctx.anchorSelector) {
       const found = document.querySelector(ctx.anchorSelector);
-      if (found) {
+      if (found && found.isConnected) {
         ctx.anchorEl = found;
         return found;
       }
     }
-    return ctx.anchorEl || null;
+    return null;
+  }
+
+  function isCascadeAnchorUsable(anch) {
+    if (!anch || !anch.isConnected) return false;
+    const r = anch.getBoundingClientRect();
+    return !(r.width === 0 && r.height === 0);
+  }
+
+  function liveViewportBounds() {
+    const vv = window.visualViewport;
+    const layoutH = window.innerHeight || document.documentElement.clientHeight || 800;
+    if (vv && Number(vv.scale) > 1.01) {
+      return { top: 0, height: layoutH, bottom: layoutH };
+    }
+    const top = Math.max(0, Number(vv?.offsetTop) || 0);
+    const height = Number(vv?.height) || layoutH;
+    return { top, height, bottom: top + height };
+  }
+
+  function shouldCascadeUseDrill(anchorEl) {
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const { height: vh } = liveViewportBounds();
+    if (vw <= 760 || vh <= 480) return true;
+    const liveAnchor = (anchorEl && anchorEl.isConnected) ? anchorEl : resolveCascadeAnchor(st.cascadeCtx);
+    if (!liveAnchor) return false;
+    const rect = liveAnchor.getBoundingClientRect();
+    const l1W = Math.min(268, vw - 20);
+    const l1Left = Math.max(10, Math.min(rect.left, vw - l1W - 10));
+    const l1Right = l1Left + l1W;
+    const rightSpace = vw - 10 - (l1Right + 6);
+    const leftSpace = (l1Left - 6) - 10;
+    return Math.max(rightSpace, leftSpace) < 300;
   }
 
   function positionCascadeL1(anchorEl) {
     const l1 = $("kit-cascade-l1");
     const liveAnchor = (anchorEl && anchorEl.isConnected) ? anchorEl : resolveCascadeAnchor(st.cascadeCtx);
     if (!l1 || !liveAnchor) return;
+    l1.style.maxHeight = "";
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const { top: vTop, height: vh, bottom: vBottom } = liveViewportBounds();
+    const minTop = vTop + 10;
+    const maxBottom = vBottom - 10;
     const rect = liveAnchor.getBoundingClientRect();
-    const maxW = st.cascadeCtx?.mobileDrill ? 436 : 268;
+    const useDrill = Boolean(st.cascadeCtx?.useDrill);
+    const maxW = useDrill ? 436 : 268;
     const menuW = Math.min(maxW, vw - 20);
     l1.style.width = `${Math.round(menuW)}px`;
     const left = Math.max(10, Math.min(rect.left, vw - menuW - 10));
     l1.style.left = `${Math.round(left)}px`;
-    const menuH = Math.min(l1.offsetHeight || 280, vh - 24);
-    let top = rect.bottom + 6;
-    if (top + menuH > vh - 10 && rect.top - menuH - 6 >= 10) {
-      top = rect.top - menuH - 6;
+    const capH = useDrill ? 520 : 420;
+    const measuredH = l1.scrollHeight ? (l1.scrollHeight + 2) : (l1.offsetHeight || 280);
+    const naturalH = Math.min(capH, measuredH);
+    const belowStart = Math.max(minTop, rect.bottom + 6);
+    const aboveEnd = Math.min(maxBottom, rect.top - 6);
+    const spaceBelow = maxBottom - belowStart;
+    const spaceAbove = aboveEnd - minTop;
+    let top;
+    let availH;
+    if (spaceBelow >= naturalH) {
+      top = belowStart;
+      availH = maxBottom - top;
+    } else if (spaceAbove >= naturalH) {
+      top = Math.max(minTop, aboveEnd - naturalH);
+      availH = Math.min(aboveEnd - top, maxBottom - top);
+    } else if (Math.max(spaceBelow, spaceAbove) >= 200) {
+      if (spaceBelow >= spaceAbove) {
+        top = belowStart;
+        availH = maxBottom - top;
+      } else {
+        availH = Math.min(capH, spaceAbove);
+        top = Math.max(minTop, aboveEnd - availH);
+        availH = Math.min(aboveEnd - top, maxBottom - top);
+      }
+    } else {
+      const clampedH = Math.min(naturalH, Math.max(48, vh - 20));
+      top = Math.max(minTop, Math.min(belowStart, maxBottom - clampedH));
+      availH = maxBottom - top;
     }
-    l1.style.top = `${Math.round(Math.max(10, top))}px`;
+    const finalMaxH = Math.max(48, Math.min(capH, Math.floor(availH)));
+    l1.style.maxHeight = `${finalMaxH}px`;
+    l1.style.top = `${Math.round(Math.max(minTop, top))}px`;
   }
 
   function positionCascadeL2(rowEl) {
     const l1 = $("kit-cascade-l1");
     const l2 = $("kit-cascade-l2");
     if (!l1 || !l2 || l2.hidden) return;
+    l2.style.maxHeight = "";
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const { top: vTop, height: vh, bottom: vBottom } = liveViewportBounds();
+    const minTop = vTop + 10;
+    const maxBottom = vBottom - 10;
     const r1 = l1.getBoundingClientRect();
     const rRow = rowEl ? rowEl.getBoundingClientRect() : r1;
-    const subW = Math.min(436, vw - 20);
+    // Tradeoff note: positionCascadeL2 only runs when shouldCascadeUseDrill returned false, which
+    // guarantees max(rightSpace, leftSpace) >= 300 (and body has overflow: hidden, so no root scrollbar
+    // skew exists); hence !placeRight implies leftSpace >= 300 > rightSpace, and subW never overlaps l1.
+    const rightSpace = vw - 10 - (r1.right + 6);
+    const leftSpace = (r1.left - 6) - 10;
+    const placeRight = rightSpace >= 300 && (rightSpace >= leftSpace || rightSpace >= 360);
+    const sideSpace = placeRight ? rightSpace : Math.max(rightSpace, leftSpace);
+    const subW = Math.max(240, Math.min(436, sideSpace, vw - 20));
     l2.style.width = `${Math.round(subW)}px`;
-    let left = r1.right + 6;
-    if (left + subW > vw - 10) {
-      left = Math.max(10, r1.left - subW - 6);
-    }
+    const left = placeRight
+      ? Math.min(r1.right + 6, vw - subW - 10)
+      : Math.max(10, r1.left - subW - 6);
     l2.style.left = `${Math.round(left)}px`;
-    const subH = Math.min(l2.offsetHeight || 200, vh - 24);
-    const top = Math.max(10, Math.min(rRow.top - 6, vh - subH - 10));
+    const capH = 540;
+    const measuredH = l2.scrollHeight ? (l2.scrollHeight + 2) : (l2.offsetHeight || 200);
+    const naturalH = Math.min(capH, measuredH);
+    const targetH = Math.min(naturalH, Math.max(48, vh - 20));
+    const top = Math.max(minTop, Math.min(rRow.top - 6, maxBottom - targetH));
+    const finalMaxH = Math.max(48, Math.min(capH, Math.floor(maxBottom - top)));
+    l2.style.maxHeight = `${finalMaxH}px`;
     l2.style.top = `${Math.round(top)}px`;
   }
 
@@ -851,7 +1005,9 @@
       closeCascadeMenu();
       return;
     }
-    const isNarrow = (window.innerWidth || 1280) <= 600;
+    const isNarrow = shouldCascadeUseDrill(ctx.anchorEl);
+    ctx.useDrill = isNarrow;
+    if (!isNarrow) ctx.mobileDrill = false;
     const curGroup = groups.find((g) => g.items.some((p) => p.id === ctx.currentPid)) || groups[0];
     if (!ctx.activeFamily) ctx.activeFamily = curGroup.name;
 
@@ -885,6 +1041,7 @@
           e.stopPropagation();
           ctx.mobileDrill = false;
           renderCascadeMenu();
+          l1.scrollTop = 0;
         };
       }
       l1.querySelectorAll("[data-cas-pid]").forEach((btn) => {
@@ -970,6 +1127,7 @@
         if (isNarrow) {
           ctx.mobileDrill = true;
           renderCascadeMenu();
+          l1.scrollTop = 0;
           return;
         }
         if (famGroup.items.length === 1) {
@@ -997,12 +1155,22 @@
       closeCascadeMenu();
       return;
     }
-    if (typeof window.closeAllMenus === "function") window.closeAllMenus();
-    const sel = opts.kind === "main"
+    if (opts.kind === "hot-switch") {
+      if (typeof window.closeAllMenus === "function") window.closeAllMenus({ keepStudio: true });
+      if (st.upgOpen) resetUpgradePopoverState({ closeOwnedCascade: false });
+    } else if (opts.kind === "upg-gpu") {
+      if (typeof window.closeAllMenus === "function") window.closeAllMenus({ keepStudio: true });
+      if (st.sessOpen || st._sessStopTimer || st.sessSwitchTarget || st.sessSwitchLoading) {
+        resetSessionPopoverState({ closeOwnedCascade: false });
+      }
+    } else if (typeof window.closeAllMenus === "function") {
+      window.closeAllMenus();
+    }
+    const sel = opts.anchorSelector || (opts.kind === "main"
       ? "#prof-trigger"
       : opts.kind === "wake-gpu"
         ? `[data-wake-prof-gpu="${gNorm}"]`
-        : `[data-upg-prof-gpu="${gNorm}"]`;
+        : `[data-upg-prof-gpu="${gNorm}"]`);
     st.cascadeCtx = {
       kind: opts.kind,
       gpu: gNorm,
@@ -1012,8 +1180,12 @@
       hasOverride: Boolean(opts.hasOverride),
       activeFamily: "",
       mobileDrill: false,
+      useDrill: false,
     };
     renderCascadeMenu();
+    const l1 = $("kit-cascade-l1");
+    if (l1) l1.scrollTop = 0;
+    notifyHostMenuBackdrop();
   }
 
   function formatGpuProfileChipHtml(overrideProf, defaultText, baseProf = null) {
@@ -2165,11 +2337,7 @@
   function openSessionPopoverLogs(defaultFilter = "") {
     closeCascadeMenu();
     if (typeof window.closeAllMenus === "function") window.closeAllMenus();
-    if (st.upgOpen) {
-      st.upgOpen = false;
-      const upgPop = $("upg-popover");
-      if (upgPop) upgPop.hidden = true;
-    }
+    if (st.upgOpen) resetUpgradePopoverState();
     st.sessOpen = true;
     st.sessTab = "logs";
     st.unseenLogErrors = 0;
@@ -2401,6 +2569,7 @@
       const height = bar.parentElement === document.body ? bar.offsetHeight : 0;
       document.documentElement.style.setProperty("--shutdown-height", height + "px");
       if (st.sessOpen) positionSessionPopover();
+      if (st.upgOpen) positionUpgradePopover();
     };
     const place = () => {
       const fullscreen = $("easy-fs-modal");
@@ -2438,23 +2607,32 @@
     if (!pop || pop.hidden || !trig) return;
     pop.classList.toggle("logs-wide", st.sessTab === "logs");
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const { top: vTop, bottom: vBottom } = liveViewportBounds();
+    const hdr = document.querySelector(".site-header");
+    const hdrBottom = (hdr && hdr.style.display !== "none") ? hdr.getBoundingClientRect().bottom : 54;
+    const shutBar = $("shutdown-bar");
+    const shutBottom = (shutBar && !shutBar.hidden) ? shutBar.getBoundingClientRect().bottom : 0;
     if (vw <= 640) {
-      const hdr = document.querySelector(".site-header");
-      const topPx = Math.max(hdr ? hdr.getBoundingClientRect().bottom : 54, $("shutdown-bar")?.getBoundingClientRect().bottom || 0) + 6;
-      pop.style.top = `${Math.round(topPx)}px`;
+      const rawTop = Math.round(Math.max(vTop + 10, hdrBottom + 6, shutBottom + 6));
+      const topPx = Math.max(vTop + 10, Math.min(rawTop, Math.floor(vBottom - 58)));
+      pop.style.top = `${topPx}px`;
       pop.style.left = "10px";
       pop.style.right = "10px";
       pop.style.width = "auto";
+      pop.style.maxHeight = `${Math.max(48, Math.floor(vBottom - topPx - 10))}px`;
       return;
     }
     const rect = trig.getBoundingClientRect();
     const targetW = st.sessTab === "logs" ? 580 : 436;
     const popW = Math.min(targetW, vw - 24);
     const clampedLeft = Math.max(12, Math.min(rect.left, vw - popW - 12));
+    const rawTop = Math.round(Math.max(vTop + 10, hdrBottom + 6, rect.bottom + 8, shutBottom + 6));
+    const topPx = Math.max(vTop + 10, Math.min(rawTop, Math.floor(vBottom - 58)));
     pop.style.width = `${Math.round(popW)}px`;
     pop.style.left = `${Math.round(clampedLeft)}px`;
     pop.style.right = "auto";
-    pop.style.top = `${Math.round(Math.max(54, rect.bottom + 8, ($("shutdown-bar")?.getBoundingClientRect().bottom || 0) + 6))}px`;
+    pop.style.top = `${topPx}px`;
+    pop.style.maxHeight = `${Math.max(48, Math.floor(vBottom - topPx - 10))}px`;
   }
 
   function updateSessionHeaderPill(hGpu, s) {
@@ -2560,15 +2738,8 @@
         method: "POST",
         body: JSON.stringify({ profile: targetPid }),
       });
-      st.sessSwitchTarget = "";
-      st.sessSwitchPreview = null;
-      st.sessOpen = false;
-      if (pop) pop.hidden = true;
-      const hGpu = $("h-gpu");
-      if (hGpu) {
-        hGpu.classList.remove("open");
-        hGpu.setAttribute("aria-expanded", "false");
-      }
+      resetSessionPopoverState();
+      notifyHostMenuBackdrop();
     } catch (err) {
       st.sessSwitchErr = err.message || String(err);
       if (pop && !pop.hidden && currentStatus()) renderSessionPopoverBody(pop, currentStatus(), true);
@@ -2780,7 +2951,7 @@
             <span>${esc(prof.title)}</span>
             ${prof.quant ? `<span class="kit-quant-badge">${esc(prof.quant)}</span>` : ""}
           </div>
-          ${canSwitch ? `<button type="button" class="sess-switch-btn" id="sess-switch-btn">${isZh() ? "切换预设 ▾" : "Switch ▾"}</button>` : ""}
+          ${canSwitch ? `<button type="button" class="sess-switch-btn" id="sess-switch-btn" ${st.sessSwitchBusy ? "disabled" : ""}>${isZh() ? "切换预设 ▾" : "Switch ▾"}</button>` : ""}
         </div>
         ${prof.description ? `<div class="sess-prof-desc">${esc(prof.description)}</div>` : ""}
         ${st.sessSwitchTarget ? (() => {
@@ -2959,15 +3130,7 @@
     if (openUpgBtn) {
       openUpgBtn.onclick = (e) => {
         e.stopPropagation();
-        closeCascadeMenu();
-        st.sessOpen = false;
-        st.sessStopConfirm = false;
-        pop.hidden = true;
-        const hGpu = $("h-gpu");
-        if (hGpu) {
-          hGpu.classList.remove("open");
-          hGpu.setAttribute("aria-expanded", "false");
-        }
+        resetSessionPopoverState();
         st.upgOpen = true;
         syncHeaderAndViewport();
       };
@@ -3049,10 +3212,8 @@
           renderSessionPopoverBody(pop, s, true);
           return;
         }
-        if (st._sessStopTimer) clearTimeout(st._sessStopTimer);
-        st.sessStopConfirm = false;
-        st.sessOpen = false;
-        pop.hidden = true;
+        resetSessionPopoverState();
+        notifyHostMenuBackdrop();
         const lock = kind === "lock";
         try {
           if (window.kitProjects?.stopGpu) await window.kitProjects.stopGpu(lock);
@@ -3083,18 +3244,15 @@
     if (!isReady || !s) {
       if (cap) cap.hidden = true;
       hGpu.style.display = "none";
-      pop.hidden = true;
-      st.sessOpen = false;
-      st.sessStopConfirm = false;
-      st.sessSwitchTarget = "";
-      st.sessSwitchPreview = null;
-      st.sessSwitchLoading = false;
-      st.sessSwitchErr = "";
+      const hadFloating = Boolean(st.sessOpen || st.cascadeCtx?.kind === "hot-switch" || st._sessStopTimer);
+      resetSessionPopoverState();
+      if (hadFloating) notifyHostMenuBackdrop();
       return;
     }
     if (cap) cap.hidden = false;
     updateSessionHeaderPill(hGpu, s);
     pop.hidden = !st.sessOpen;
+    notifyHostMenuBackdrop();
     if (!st.sessOpen) return;
     renderSessionPopoverBody(pop, s, false);
     positionSessionPopover();
@@ -3179,22 +3337,31 @@
     const anchor = (!trig || !wrap || wrap.hidden) ? ($("compute-capsule") || $("h-gpu")) : trig;
     if (!pop || pop.hidden || !anchor) return;
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const { top: vTop, bottom: vBottom } = liveViewportBounds();
+    const hdr = document.querySelector(".site-header");
+    const hdrBottom = (hdr && hdr.style.display !== "none") ? hdr.getBoundingClientRect().bottom : 54;
+    const shutBar = $("shutdown-bar");
+    const shutBottom = (shutBar && !shutBar.hidden) ? shutBar.getBoundingClientRect().bottom : 0;
     if (vw <= 640) {
-      const hdr = document.querySelector(".site-header");
-      const topPx = (hdr ? hdr.getBoundingClientRect().bottom : 54) + 6;
-      pop.style.top = `${Math.round(topPx)}px`;
+      const rawTop = Math.round(Math.max(vTop + 10, hdrBottom + 6, shutBottom + 6));
+      const topPx = Math.max(vTop + 10, Math.min(rawTop, Math.floor(vBottom - 58)));
+      pop.style.top = `${topPx}px`;
       pop.style.left = "10px";
       pop.style.right = "10px";
       pop.style.width = "auto";
+      pop.style.maxHeight = `${Math.max(48, Math.floor(vBottom - topPx - 10))}px`;
       return;
     }
     const rect = anchor.getBoundingClientRect();
     const popW = Math.min(490, vw - 24);
     const clampedLeft = Math.max(12, Math.min(rect.right - popW, vw - popW - 12));
+    const rawTop = Math.round(Math.max(vTop + 10, hdrBottom + 6, rect.bottom + 8, shutBottom + 6));
+    const topPx = Math.max(vTop + 10, Math.min(rawTop, Math.floor(vBottom - 58)));
     pop.style.width = `${Math.round(popW)}px`;
     pop.style.left = `${Math.round(clampedLeft)}px`;
     pop.style.right = "auto";
-    pop.style.top = `${Math.round(Math.max(54, rect.bottom + 8))}px`;
+    pop.style.top = `${topPx}px`;
+    pop.style.maxHeight = `${Math.max(48, Math.floor(vBottom - topPx - 10))}px`;
   }
 
   function renderUpgradeHeaderControl(isReady, s) {
@@ -3208,9 +3375,10 @@
     if (!canControl) {
       wrap.hidden = true;
       if (cap) cap.classList.remove("has-upg");
-      pop.hidden = true;
-      st.upgOpen = false;
+      const hadFloating = Boolean(st.upgOpen || st.cascadeCtx?.kind === "upg-gpu");
+      resetUpgradePopoverState();
       st._lastUpgState = "idle";
+      if (hadFloating) notifyHostMenuBackdrop();
       return;
     }
     const upg = s.upgrade || { state: "idle" };
@@ -3219,11 +3387,10 @@
     wrap.hidden = !showBarTrig;
     if (cap) cap.classList.toggle("has-upg", showBarTrig);
 
-    // Auto-open the popover once when a background upgrade GPU finishes pre-warming!
-    if (uState === "ready" && st._lastUpgState !== "ready") {
-      st.sessOpen = false;
-      const sessPop = $("sess-popover");
-      if (sessPop) sessPop.hidden = true;
+    // Auto-open the popover once when a background upgrade GPU finishes pre-warming (unless a modal dialog is open)!
+    if (uState === "ready" && st._lastUpgState !== "ready" && !isHostAuthModalOpen()) {
+      if (typeof window.closeAllMenus === "function") window.closeAllMenus();
+      resetSessionPopoverState();
       st.upgOpen = true;
     }
     st._lastUpgState = uState;
@@ -3236,6 +3403,7 @@
 
     trig.setAttribute("aria-expanded", String(st.upgOpen));
     pop.hidden = !st.upgOpen;
+    notifyHostMenuBackdrop();
     if (!st.upgOpen) return;
 
     renderUpgradePopoverBody(pop, s, upg);
@@ -3522,8 +3690,8 @@
     if (closeBtn) {
       closeBtn.onclick = (e) => {
         e.stopPropagation();
-        st.upgOpen = false;
-        pop.hidden = true;
+        resetUpgradePopoverState();
+        notifyHostMenuBackdrop();
       };
     }
     pop.querySelectorAll("[data-upg-chk]").forEach((chk) => {
@@ -9458,7 +9626,7 @@
 
   function openEasyFullscreen(url, title) {
     if (!url) return;
-    closeCascadeMenu();
+    closeFloatingMenus();
     const modal = ensureEasyFullscreenModal();
     const titleEl = $("easy-fs-title");
     const closeBtn = $("easy-fs-close");
@@ -9949,6 +10117,8 @@
     const ntfClose = $("notify-close-btn");
     if (ntfBtn && ntfModal) {
       ntfBtn.onclick = () => {
+        if (typeof window.closeAllMenus === "function") window.closeAllMenus();
+        else closeFloatingMenus();
         ntfModal.showModal();
         loadNotificationSettings();
       };
@@ -9983,14 +10153,9 @@
     if (hGpuBtn) {
       hGpuBtn.onclick = (e) => {
         e.stopPropagation();
-        closeCascadeMenu();
+        const nextOpen = !st.sessOpen;
         if (typeof window.closeAllMenus === "function") window.closeAllMenus();
-        if (!st.sessOpen && st.upgOpen) {
-          st.upgOpen = false;
-          const upgPop = $("upg-popover");
-          if (upgPop) upgPop.hidden = true;
-        }
-        st.sessOpen = !st.sessOpen;
+        st.sessOpen = nextOpen;
         if (st.sessOpen && st.sessTab === "logs") {
           st.unseenLogErrors = 0;
           pullLiveRuntimeLogs(false);
@@ -10009,14 +10174,9 @@
     if (upgTrig) {
       upgTrig.onclick = (e) => {
         e.stopPropagation();
-        closeCascadeMenu();
+        const nextOpen = !st.upgOpen;
         if (typeof window.closeAllMenus === "function") window.closeAllMenus();
-        if (!st.upgOpen && st.sessOpen) {
-          st.sessOpen = false;
-          const sessPop = $("sess-popover");
-          if (sessPop) sessPop.hidden = true;
-        }
-        st.upgOpen = !st.upgOpen;
+        st.upgOpen = nextOpen;
         syncHeaderAndViewport();
       };
     }
@@ -10187,9 +10347,10 @@
         const l1 = $("kit-cascade-l1");
         const l2 = $("kit-cascade-l2");
         const anch = resolveCascadeAnchor(st.cascadeCtx);
+        const profLbl = st.cascadeCtx.kind === "main" ? $("plabel-txt") : null;
         const inL1 = l1 && !l1.hidden && l1.contains(ev.target);
         const inL2 = l2 && !l2.hidden && l2.contains(ev.target);
-        const inAnch = anch && anch.contains(ev.target);
+        const inAnch = Boolean((anch && anch.contains(ev.target)) || (profLbl && profLbl.contains(ev.target)));
         if (!inL1 && !inL2 && !inAnch) {
           closeCascadeMenu();
         }
@@ -10201,16 +10362,8 @@
         const l2 = $("kit-cascade-l2");
         const inCascade = (l1 && !l1.hidden && l1.contains(ev.target)) || (l2 && !l2.hidden && l2.contains(ev.target));
         if (!inCascade && hGpu && !hGpu.contains(ev.target) && (!sPop || !sPop.contains(ev.target))) {
-          st.sessOpen = false;
-          st.sessStopConfirm = false;
-          st._sessSwitchSeq += 1;
-          st.sessSwitchTarget = "";
-          st.sessSwitchPreview = null;
-          st.sessSwitchLoading = false;
-          st.sessSwitchErr = "";
-          if (sPop) sPop.hidden = true;
-          hGpu.classList.remove("open");
-          hGpu.setAttribute("aria-expanded", "false");
+          resetSessionPopoverState({ closeOwnedCascade: false });
+          notifyHostMenuBackdrop();
         }
       }
       if (st.upgOpen) {
@@ -10221,9 +10374,8 @@
         const inCascade = (l1 && !l1.hidden && l1.contains(ev.target)) || (l2 && !l2.hidden && l2.contains(ev.target));
         const inOpenTrigger = Boolean(ev.target && ev.target.closest && ev.target.closest("#sess-open-upg-btn"));
         if (!inCascade && !inOpenTrigger && upgWrap && !upgWrap.contains(ev.target) && (!pop || !pop.contains(ev.target))) {
-          st.upgOpen = false;
-          if (pop) pop.hidden = true;
-          $("upg-trigger-btn")?.setAttribute("aria-expanded", "false");
+          resetUpgradePopoverState({ closeOwnedCascade: false });
+          notifyHostMenuBackdrop();
         }
       }
       if (st.openAssetSlotIdx < 0) return;
@@ -10236,33 +10388,29 @@
 
     document.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
+        if (isHostAuthModalOpen()) return;
         if (st.cascadeCtx) {
+          ev.stopPropagation?.();
           closeCascadeMenu();
           return;
         }
+        if (st.sessOpen || st.upgOpen) {
+          ev.stopPropagation?.();
+          closeFloatingMenus();
+          return;
+        }
+        const hostMenuOpen = Boolean(
+          $("proj-popover")?.classList.contains("open")
+          || $("user-popover")?.classList.contains("open")
+        );
+        if (hostMenuOpen) return;
         if ((st.hy15 || st.h3) && st.mode === "easy" && st.openAssetSlotIdx >= 0 && !isMobileViewport()) {
+          ev.stopPropagation?.();
           const idx = st.openAssetSlotIdx;
           st.openAssetSlotIdx = -1;
           renderEasyControls();
           document.querySelector(`[data-open-library="${idx}"]`)?.focus();
           return;
-        }
-        if (st.sessOpen) {
-          st.sessOpen = false;
-          st.sessStopConfirm = false;
-          const sPop = $("sess-popover");
-          if (sPop) sPop.hidden = true;
-          const hGpu = $("h-gpu");
-          if (hGpu) {
-            hGpu.classList.remove("open");
-            hGpu.setAttribute("aria-expanded", "false");
-          }
-        }
-        if (st.upgOpen) {
-          st.upgOpen = false;
-          const pop = $("upg-popover");
-          if (pop) pop.hidden = true;
-          $("upg-trigger-btn")?.setAttribute("aria-expanded", "false");
         }
       }
     });
@@ -10287,7 +10435,38 @@
       }
     });
 
-    window.addEventListener("resize", () => syncHeaderAndViewport());
+    const syncOpenCascadeLayout = () => {
+      if (!st.cascadeCtx || $("kit-cascade-l1")?.hidden) return;
+      const anch = resolveCascadeAnchor(st.cascadeCtx);
+      if (!isCascadeAnchorUsable(anch)) {
+        closeCascadeMenu();
+        return;
+      }
+      const nextUseDrill = shouldCascadeUseDrill(anch);
+      if (Boolean(st.cascadeCtx.useDrill) !== nextUseDrill) {
+        renderCascadeMenu();
+        return;
+      }
+      positionCascadeL1(anch);
+      if (!nextUseDrill && !$("kit-cascade-l2")?.hidden) {
+        const l1 = $("kit-cascade-l1");
+        const hov = l1?.querySelector(".kit-cas-fam-row.hovered") || l1?.querySelector(".kit-cas-fam-row.active");
+        positionCascadeL2(hov || l1);
+      }
+    };
+    const onViewportResize = () => {
+      syncHeaderAndViewport();
+      syncOpenCascadeLayout();
+    };
+    window.addEventListener("resize", onViewportResize);
+    window.visualViewport?.addEventListener("resize", onViewportResize);
+    window.visualViewport?.addEventListener("scroll", onViewportResize, { passive: true });
+    const onCascadeContainerScroll = () => {
+      syncOpenCascadeLayout();
+    };
+    $("gate-main")?.addEventListener("scroll", onCascadeContainerScroll, { capture: true, passive: true });
+    $("sess-popover")?.addEventListener("scroll", onCascadeContainerScroll, { capture: true, passive: true });
+    $("upg-popover")?.addEventListener("scroll", onCascadeContainerScroll, { capture: true, passive: true });
     const maybeAutoProbeOnFocus = () => {
       if (document.visibilityState && document.visibilityState !== "visible") return;
       if (!isSleepAdoptEligible()) return;
@@ -10474,8 +10653,6 @@
         st.libraryAssets = [];
         st.runtimeLogs = [];
         st.unseenLogErrors = 0;
-        st.sessOpen = false;
-        st.upgOpen = false;
         const easySec = $("easy-studio");
         if (easySec) easySec.hidden = true;
         const frame = $("comfy-frame");
@@ -10483,15 +10660,11 @@
           frame.classList.remove("frame-mounted", "frame-visible", "frame-hidden");
           frame.style.display = "none";
         }
-        const sPop = $("sess-popover");
-        if (sPop) sPop.hidden = true;
-        const uPop = $("upg-popover");
-        if (uPop) uPop.hidden = true;
         const pBanner = $("pro-fetch-banner");
         if (pBanner) pBanner.hidden = true;
         const eCard = $("easy-fetch-card");
         if (eCard) eCard.hidden = true;
-        closeCascadeMenu();
+        closeFloatingMenus();
         return;
       }
       if (s?.state) {
@@ -10645,6 +10818,8 @@
     useAssetAsReference: useCurrentOutputAsReference,
     canContinueVideo,
     openNotifyModal() {
+      if (typeof window.closeAllMenus === "function") window.closeAllMenus();
+      else closeFloatingMenus();
       const ntfModal = $("notify-modal");
       if (ntfModal) {
         if (!ntfModal.open) ntfModal.showModal();
@@ -10767,6 +10942,8 @@
     },
     invalidateJobCache: invalidateJobExecutionCache,
     openSessionPopoverLogs,
+    hasOpenFloatingMenu,
+    closeFloatingMenus,
     setMode,
   };
 
