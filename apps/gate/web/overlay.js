@@ -70,7 +70,7 @@
       stageKind = "sampler_prep";
     } else if (/ksampler|samplercustom|minimaxh3extender|kith3continue|\bsampler\b/.test(typeLow)) {
       stageKind = "sampler";
-    } else if (/vaedecode|createvideo|motioncontextdiskfinaldecode/.test(typeLow)) {
+    } else if (/vaedecode|interleavedecode|createvideo|motioncontextdiskfinaldecode/.test(typeLow)) {
       stageKind = "vae_decode";
     } else if (/vaeencode|referencelatent/.test(typeLow)) {
       stageKind = "vae_encode";

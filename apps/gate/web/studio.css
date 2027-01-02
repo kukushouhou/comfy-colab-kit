@@ -1451,6 +1451,22 @@
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
 }
 
+.easy-sub-tree {
+  position: relative;
+  margin-left: 8px;
+  margin-top: 2px;
+  padding: 7px 9px 7px 11px;
+  border-left: 2px solid var(--y);
+  border-radius: 0 9px 9px 0;
+  background: rgba(249, 171, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+:root[data-theme=light] .easy-sub-tree {
+  background: rgba(245, 158, 11, 0.14);
+}
+
 /* Reference Image / Media DropZone + Anchored Desktop Dropdown Popover */
 .easy-ref-list {
   display: flex;

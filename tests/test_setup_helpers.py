@@ -2262,3 +2262,1270 @@ def test_easy_audio_segment_spec_and_writeback():
     res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
     assert res.returncode == 0, res.stderr
     assert "AUDIO_SEGMENT_OK" in res.stdout
+
+def _compile_vendored_workflow_for_test(wf_path: Path) -> dict:
+    """Compile a vendored ComfyUI UI workflow JSON (including 1-level subgraphs) into API prompt_dict.
+
+    Tradeoff: intentionally scoped to the 1-level subgraph topology of vendored test workflows without
+    re-implementing full LiteGraph bypass/nested-subgraph compilation inside pytest helpers.
+    """
+    wf = json.loads(wf_path.read_text(encoding="utf-8"))
+    prompt: dict = {}
+    subdefs = {sg["id"]: sg for sg in ((wf.get("definitions") or {}).get("subgraphs") or [])}
+    top_links = {
+        link[0]: (str(link[1]), link[2])
+        for link in (wf.get("links") or [])
+        if isinstance(link, list) and len(link) >= 5
+    }
+    top_nodes = {str(n["id"]): n for n in (wf.get("nodes") or [])}
+
+    for nid, n in top_nodes.items():
+        ntype = n.get("type")
+        if ntype in subdefs:
+            sg = subdefs[ntype]
+            sg_links = {}
+            for link in (sg.get("links") or []):
+                if isinstance(link, dict):
+                    sg_links[link["id"]] = (link["origin_id"], link["origin_slot"])
+                elif isinstance(link, list) and len(link) >= 5:
+                    sg_links[link[0]] = (link[1], link[2])
+            sg_in_vals = {}
+            wvals = list(n.get("widgets_values") or [])
+            sgin_list = list(sg.get("inputs") or [])
+            n_inputs_by_name = {inp.get("name"): inp for inp in (n.get("inputs") or [])}
+            w_cursor = 0
+            same_len = len(wvals) == len(sgin_list)
+            for idx, sgin in enumerate(sgin_list):
+                ninp = n_inputs_by_name.get(sgin.get("name"))
+                lid = ninp.get("link") if ninp else None
+                if lid in top_links:
+                    sg_in_vals[idx] = list(top_links[lid])
+                    if (
+                        not same_len
+                        and str(sgin.get("type") or "").upper()
+                        not in ("IMAGE", "VIDEO", "AUDIO", "LATENT", "MODEL", "CLIP", "VAE")
+                        and w_cursor < len(wvals)
+                    ):
+                        w_cursor += 1
+                elif same_len:
+                    sg_in_vals[idx] = wvals[idx]
+                elif str(sgin.get("type") or "").upper() in ("IMAGE", "VIDEO", "AUDIO", "LATENT", "MODEL", "CLIP", "VAE"):
+                    continue
+                elif w_cursor < len(wvals):
+                    sg_in_vals[idx] = wvals[w_cursor]
+                    w_cursor += 1
+                else:
+                    sg_in_vals[idx] = False if sgin.get("type") == "BOOLEAN" else ""
+            for sn in (sg.get("nodes") or []):
+                snid = f"{nid}:{sn['id']}"
+                sinps = {}
+                sw = list(sn.get("widgets_values") or [])
+                w_idx = 0
+                for sinp in (sn.get("inputs") or []):
+                    slid = sinp.get("link")
+                    if slid in sg_links:
+                        oid, oslot = sg_links[slid]
+                        if oid == -10:
+                            if oslot in sg_in_vals:
+                                sinps[sinp["name"]] = sg_in_vals[oslot]
+                        else:
+                            sinps[sinp["name"]] = [f"{nid}:{oid}", oslot]
+                    elif sinp.get("widget") and w_idx < len(sw):
+                        sinps[sinp["name"]] = sw[w_idx]
+                        w_idx += 1
+                if sn.get("type") in ("PrimitiveBoolean", "PrimitiveStringMultiline", "PrimitiveString", "PrimitiveInt", "PrimitiveFloat") and "value" not in sinps and sw:
+                    sinps["value"] = sw[0]
+                prompt[snid] = {"class_type": sn.get("type"), "inputs": sinps}
+        else:
+            inps = {}
+            wv = list(n.get("widgets_values") or [])
+            w_idx = 0
+            for inp in (n.get("inputs") or []):
+                lid = inp.get("link")
+                if lid in top_links:
+                    oid, oslot = top_links[lid]
+                    onode = top_nodes.get(str(oid))
+                    if onode and onode.get("type") in subdefs:
+                        sg = subdefs[onode["type"]]
+                        sg_links = {
+                            (link["id"] if isinstance(link, dict) else link[0]): (
+                                (link["origin_id"], link["origin_slot"]) if isinstance(link, dict) else (link[1], link[2])
+                            )
+                            for link in (sg.get("links") or [])
+                        }
+                        for olid in (sg["outputs"][oslot].get("linkIds") or []):
+                            if olid in sg_links:
+                                so_id, so_slot = sg_links[olid]
+                                inps[inp["name"]] = [f"{oid}:{so_id}", so_slot]
+                                break
+                    else:
+                        inps[inp["name"]] = [str(oid), oslot]
+                elif inp.get("widget") and w_idx < len(wv):
+                    inps[inp["name"]] = wv[w_idx]
+                    w_idx += 1
+            if ntype in ("PrimitiveBoolean", "PrimitiveStringMultiline", "PrimitiveString", "PrimitiveInt", "PrimitiveFloat") and "value" not in inps and wv:
+                inps["value"] = wv[0]
+            prompt[nid] = {"class_type": ntype, "inputs": inps}
+    return prompt
+
+
+@pytest.mark.asyncio
+async def test_sensenova_and_krea_disable_enhancer_preserves_sampling_and_peer_switches(tmp_path):
+    from gate.config import Settings
+    from gate.db import GateDB
+    from gate.profiles import load_all
+    from gate.proxy import Proxy
+    from gate.queue import (
+        JobManager,
+        _collect_enhancer_switch_ids,
+        _is_static_bool_switch_source,
+        _resolve_linked_bool,
+        detect_enhancer_empty_output,
+        extract_enhanced_prompt,
+    )
+    from gate.session import Session
+    from gate.storage import LocalArchiveStore
+    from tests.fakes import FakeColab
+
+    assert _collect_enhancer_switch_ids({}) == set()
+
+    # Verify depth > 8 symmetry + ComfyUI real Reroute empty key "" across both _resolve_linked_bool and _is_static_bool_switch_source
+    deep_bool_graph = {
+        "b0": {"class_type": "PrimitiveBoolean", "inputs": {"value": False}},
+        "b1": {"class_type": "Reroute", "inputs": {"": ["b0", 0]}},
+        "b2": {"class_type": "Reroute", "inputs": {"": ["b1", 0]}},
+        "b3": {"class_type": "Reroute", "inputs": {"": ["b2", 0]}},
+        "b4": {"class_type": "Reroute", "inputs": {"": ["b3", 0]}},
+        "b5": {"class_type": "Reroute", "inputs": {"": ["b4", 0]}},
+        "b6": {"class_type": "Reroute", "inputs": {"": ["b5", 0]}},
+        "b7": {"class_type": "Reroute", "inputs": {"": ["b6", 0]}},
+        "57": {"class_type": "TextGenerateV2", "inputs": {"prompt": "hi"}},
+        "sw": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["b7", 0], "on_true": ["57", 0], "on_false": "raw"}},
+    }
+    assert _resolve_linked_bool(deep_bool_graph, ["b7", 0]) is False
+    assert _is_static_bool_switch_source(deep_bool_graph, ["b7", 0]) is True
+    assert _collect_enhancer_switch_ids(deep_bool_graph) == {"sw"}
+
+    # Runtime-linked Boolean.value AND non-primitive BooleanNot/BooleanAnd nodes must be rejected
+    dyn_bool_graph = {
+        "14": {"class_type": "SenseNovaConditioning", "inputs": {}},
+        "60": {"class_type": "Boolean", "inputs": {"value": ["14", 3]}},
+        "62": {"class_type": "BooleanNot", "inputs": {"value": True}},
+        "57": {"class_type": "TextGenerateV2", "inputs": {"prompt": "hi"}},
+        "61": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["60", 0], "on_true": ["57", 0], "on_false": "raw"}},
+        "63": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["62", 0], "on_true": ["57", 0], "on_false": "raw"}},
+    }
+    assert _is_static_bool_switch_source(dyn_bool_graph, ["60", 0]) is False
+    assert _is_static_bool_switch_source(dyn_bool_graph, ["62", 0]) is False
+    assert _collect_enhancer_switch_ids(dyn_bool_graph) == set()
+
+    # Deep >8-hop pure-text DAG on `on_false` reaching the same LLM must NOT asymmetrically misclassify a downstream switch
+    deep_false_dag = {
+        "b": {"class_type": "PrimitiveBoolean", "inputs": {"value": True}},
+        "llm": {"class_type": "TextGenerateV2", "inputs": {"prompt": "x"}},
+        "t0": {"class_type": "PreviewAny", "inputs": {"source": ["llm", 0]}},
+    }
+    for hop in range(1, 12):
+        deep_false_dag[f"t{hop}"] = {"class_type": "PreviewAny", "inputs": {"source": [f"t{hop - 1}", 0]}}
+    deep_false_dag["downstream_sw"] = {
+        "class_type": "ComfySwitchNode",
+        "inputs": {"switch": ["b", 0], "on_true": ["t0", 0], "on_false": ["t11", 0]},
+    }
+    assert _collect_enhancer_switch_ids(deep_false_dag) == set()
+
+    # Verify shared PrimitiveBoolean is NOT mutated globally when a non-enhancer node OR non-switch slot also consumes it
+    shared_bool_graph = {
+        "shared": {"class_type": "PrimitiveBoolean", "inputs": {"value": True}},
+        "57": {"class_type": "TextGenerateV2", "inputs": {"prompt": "hi"}},
+        "enh_sw": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["shared", 0], "on_true": ["57", 0], "on_false": "raw"}},
+        "other_sw": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["shared", 0], "on_true": "fast", "on_false": "slow"}},
+    }
+    patched_shared = JobManager._patch_prompt_disable_enhancer(shared_bool_graph, profile_id="custom", has_ref_inputs=False)
+    assert patched_shared["shared"]["inputs"]["value"] is True
+    assert patched_shared["enh_sw"]["inputs"]["switch"] is False
+    assert patched_shared["other_sw"]["inputs"]["switch"] == ["shared", 0]
+
+    self_slot_bool_graph = {
+        "b": {"class_type": "PrimitiveBoolean", "inputs": {"value": True}},
+        "57": {"class_type": "TextGenerateV2", "inputs": {"prompt": ["b", 0]}},
+        "enh_sw": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["b", 0], "on_true": ["57", 0], "on_false": ["b", 0]}},
+    }
+    patched_self_slot = JobManager._patch_prompt_disable_enhancer(self_slot_bool_graph, profile_id="custom", has_ref_inputs=False)
+    assert patched_self_slot["b"]["inputs"]["value"] is True
+    assert patched_self_slot["enh_sw"]["inputs"]["switch"] is False
+    assert patched_self_slot["enh_sw"]["inputs"]["on_false"] == ["b", 0]
+
+    # Multi-switch graph where sw1=False and sw2 resolves to None must NOT drop sw2's real caption
+    from unittest.mock import patch as _mock_patch
+    multi_sw_unresolved = {
+        "57": {"class_type": "TextGenerateV2", "inputs": {"prompt": "cat"}},
+        "b_off": {"class_type": "PrimitiveBoolean", "inputs": {"value": False}},
+        "sw1": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["b_off", 0], "on_true": ["57", 0], "on_false": "cat"}},
+        "sw2": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["unlinked_dyn", 0], "on_true": ["57", 0], "on_false": "cat"}},
+    }
+    with _mock_patch("gate.queue._collect_enhancer_switch_ids", return_value={"sw1", "sw2"}):
+        assert extract_enhanced_prompt(
+            multi_sw_unresolved,
+            {"outputs": {"57": {"text": ["A sunlit ginger cat sleeping peacefully on a wooden windowsill"]}}},
+            raw_prompt="cat",
+        ) == "A sunlit ginger cat sleeping peacefully on a wooden windowsill"
+
+    # Verify extract_enhanced_prompt does NOT drop real LLM output when no enhancer switch exists and unrelated switches are False
+    unswitched_enh_graph = {
+        "10": {"class_type": "TextGenerateV2", "inputs": {"prompt": "cat"}},
+        "20": {"class_type": "ComfySwitchNode", "inputs": {"switch": False, "on_true": "lora_a", "on_false": "lora_b"}},
+    }
+    assert extract_enhanced_prompt(
+        unswitched_enh_graph,
+        {"outputs": {"10": {"text": ["A fluffy ginger cat resting on a sunlit wooden windowsill"]}}},
+        raw_prompt="cat",
+    ) == "A fluffy ginger cat resting on a sunlit wooden windowsill"
+
+    sn_edit = _compile_vendored_workflow_for_test(
+        ROOT / "profiles/examples/sensenova-u1/workflows/official_image_sensenova_u16_image_edit.json"
+    )
+    sn_edit["34"]["inputs"]["value"] = True  # profile override: 8-step turbo
+    assert _collect_enhancer_switch_ids(sn_edit) == {"61"}
+
+    sn_t2i = _compile_vendored_workflow_for_test(
+        ROOT / "profiles/examples/sensenova-u1/workflows/official_image_sensenova_u16_t2i.json"
+    )
+    sn_t2i["34"]["inputs"]["value"] = True
+    assert _collect_enhancer_switch_ids(sn_t2i) == {"128:61", "128:94"}
+
+    krea_t2i = _compile_vendored_workflow_for_test(
+        ROOT / "profiles/examples/krea-2/workflows/official_image_krea2_turbo_t2i_int8.json"
+    )
+    krea_t2i["30:23"]["inputs"]["value"] = True  # user explicitly enabled Style LoRA
+    assert _collect_enhancer_switch_ids(krea_t2i) == {"30:21"}
+
+    settings = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path / "state"),
+        "COLAB_TUNNEL_HOST": "http://127.0.0.1:9",
+    })
+    profs = load_all(settings.profiles, ROOT)
+    sess = Session(settings, FakeColab(), profs)
+    proxy = Proxy("http://127.0.0.1:9", "", lambda: None, lambda: None, lambda: None)
+    db = GateDB(tmp_path / "state" / "gate.db")
+    store = LocalArchiveStore(tmp_path / "archive")
+    jm = JobManager(settings, sess, proxy, db, store, thumbs_dir=tmp_path / "thumbs", poll_interval_s=0.05)
+
+    try:
+        # 1) SenseNova-U1 image edit with disable_enhancer=True MUST preserve Keep Sample switch 45 -> ["14", 3]
+        sn_edit_job = await jm.enqueue_prompt(
+            sn_edit,
+            profile_id="sensenova-u1",
+            workflow_id="sensenova-u16-edit",
+            disable_enhancer=True,
+        )
+        saved_edit = db.get_job(sn_edit_job["id"], include_prompt=True)["prompt"]
+        assert saved_edit["60"]["inputs"]["value"] is False
+        assert saved_edit["45"]["inputs"]["switch"] == ["14", 3]
+        assert saved_edit["45"]["inputs"]["on_true"] == ["16", 0]
+        assert "16" in saved_edit and "23" in saved_edit
+        assert saved_edit["34"]["inputs"]["value"] is True
+        assert saved_edit["75"]["inputs"]["value"] is True
+        assert extract_enhanced_prompt(
+            saved_edit,
+            {"outputs": {"54": {"text": ["stale expanded caption that should be ignored"]}}},
+            raw_prompt="换成落日海滩",
+        ) == ""
+        assert detect_enhancer_empty_output(
+            saved_edit,
+            {"outputs": {"54": {"text": [""]}}},
+            raw_prompt="换成落日海滩",
+        ) is False
+
+        # 1b) retry_job(..., disable_enhancer=True) on a failed enhancer-enabled job MUST symmetrically preserve Keep Sample 45
+        sn_edit_on_job = await jm.enqueue_prompt(
+            sn_edit,
+            profile_id="sensenova-u1",
+            workflow_id="sensenova-u16-edit",
+            disable_enhancer=False,
+        )
+        db.update_job_status(sn_edit_on_job["id"], "failed", error_message="oom")
+        retried_job, retry_err = await jm.retry_job(sn_edit_on_job["id"], disable_enhancer=True)
+        assert retry_err == "" and retried_job is not None
+        retried_prompt = db.get_job(sn_edit_on_job["id"], include_prompt=True)["prompt"]
+        assert retried_prompt["60"]["inputs"]["value"] is False
+        assert retried_prompt["45"]["inputs"]["switch"] == ["14", 3]
+        assert retried_prompt["34"]["inputs"]["value"] is True
+        assert retried_prompt["75"]["inputs"]["value"] is True
+
+        # 2) SenseNova-U1 T2I disable_enhancer=True MUST preserve subordinate classifier switch 123 (128:124/128:126) and RegexMatch 128:122
+        sn_t2i_job = await jm.enqueue_prompt(
+            sn_t2i,
+            profile_id="sensenova-u1",
+            workflow_id="sensenova-u16-t2i",
+            disable_enhancer=True,
+        )
+        saved_t2i = db.get_job(sn_t2i_job["id"], include_prompt=True)["prompt"]
+        assert saved_t2i["60"]["inputs"]["value"] is False
+        assert saved_t2i["123"]["inputs"]["value"] is True
+        assert saved_t2i["128:124"]["inputs"]["switch"] == ["123", 0]
+        assert saved_t2i["128:126"]["inputs"]["switch"] == ["123", 0]
+        assert saved_t2i["128:122"]["inputs"]["switch"] == ["128:121", 0]
+        assert saved_t2i["45"]["inputs"]["switch"] == ["14", 3]
+        assert extract_enhanced_prompt(
+            saved_t2i,
+            {"outputs": {"128:131": {"text": ["stale expanded t2i caption"]}}},
+            raw_prompt="一只橘猫",
+        ) == ""
+        assert detect_enhancer_empty_output(
+            saved_t2i,
+            {"outputs": {"128:131": {"text": [""]}}},
+            raw_prompt="一只橘猫",
+        ) is False
+
+        # 3) Krea-2 T2I disable_enhancer=True MUST NOT turn off user's Style LoRA switch 30:23
+        krea_job = await jm.enqueue_prompt(
+            krea_t2i,
+            profile_id="krea-2",
+            workflow_id="krea2-t2i",
+            disable_enhancer=True,
+        )
+        saved_krea = db.get_job(krea_job["id"], include_prompt=True)["prompt"]
+        assert saved_krea["30:24"]["inputs"]["value"] is False
+        assert saved_krea["30:23"]["inputs"]["value"] is True
+        assert extract_enhanced_prompt(
+            saved_krea,
+            {"outputs": {"30:20": {"text": ["muted minimalist sketch style raw prompt"]}}},
+            raw_prompt="raw prompt",
+        ) == ""
+        assert detect_enhancer_empty_output(
+            saved_krea,
+            {"outputs": {"30:20": {"text": [""]}}},
+            raw_prompt="raw prompt",
+        ) is False
+    finally:
+        await proxy.close()
+
+
+def test_frontend_pipeline_plan_preserves_sensenova_sampler_and_interleave_decode():
+    import shutil
+    import subprocess
+
+    from gate.queue import JobManager
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+    overlay_src = (ROOT / "apps/gate/web/overlay.js").read_text(encoding="utf-8")
+
+    p_start = studio_src.index("function resolvePromptBool(")
+    p_end = studio_src.index("function cacheJobPipelinePlan(")
+    ov_start = overlay_src.index("function describeNodeStage(")
+    ov_end = overlay_src.index("function bindApiEvents(")
+
+    sn_edit_raw = _compile_vendored_workflow_for_test(
+        ROOT / "profiles/examples/sensenova-u1/workflows/official_image_sensenova_u16_image_edit.json"
+    )
+    sn_edit_raw["34"]["inputs"]["value"] = True
+    # Keep node 60 True in rawPrompt so `disableEnhancer: true` genuinely exercises `collectEnhancerSwitchIds` override!
+    sn_edit_raw["60"]["inputs"]["value"] = True
+    sn_edit_patched = JobManager._patch_prompt_disable_enhancer(
+        sn_edit_raw, profile_id="sensenova-u1", has_ref_inputs=True
+    )
+
+    sn_t2i_raw = _compile_vendored_workflow_for_test(
+        ROOT / "profiles/examples/sensenova-u1/workflows/official_image_sensenova_u16_t2i.json"
+    )
+    sn_t2i_raw["34"]["inputs"]["value"] = True
+    sn_t2i_raw["60"]["inputs"]["value"] = True
+    sn_t2i_raw["123"]["inputs"]["value"] = True
+
+    krea_t2i_raw = _compile_vendored_workflow_for_test(
+        ROOT / "profiles/examples/krea-2/workflows/official_image_krea2_turbo_t2i_int8.json"
+    )
+    krea_t2i_raw["30:24"]["inputs"]["value"] = True
+    krea_t2i_raw["30:23"]["inputs"]["value"] = True
+
+    harness = f"""
+    const resolveNodeAnyDepth = (id) => id === "23" ? {{ type: "SenseNovaInterleaveDecode", title: "Decode" }} : null;
+    const findWidget = () => null;
+    {overlay_src[ov_start:ov_end]}
+    {studio_src[p_start:p_end]}
+
+    const rawPrompt = {json.dumps(sn_edit_raw)};
+    const patchedPrompt = {json.dumps(sn_edit_patched)};
+    const snT2iRaw = {json.dumps(sn_t2i_raw)};
+    const kreaT2iRaw = {json.dumps(krea_t2i_raw)};
+
+    // Immediate pre-enqueue plan (from compiled_prompt with node 60 still true & disableEnhancer: true)
+    const planImmediate = buildPipelinePlanFromPrompt(rawPrompt, {{
+      disableEnhancer: true,
+      profileId: "sensenova-u1",
+      workflowId: "sensenova-u16-edit",
+    }});
+    const immLabels = planImmediate.stages.map((s) => s.labelZh);
+    const expectedOff = ["提示词与参考素材编码", "画面采样生成", "画面高清解码", "成品归档保存"];
+    if (JSON.stringify(immLabels) !== JSON.stringify(expectedOff)) {{
+      throw new Error("Immediate plan lost sampler stage: " + JSON.stringify(immLabels));
+    }}
+    const immSampler = planImmediate.stages.find((s) => s.key === "sampler");
+    if (!immSampler || !immSampler.coreNodeIds.includes("16") || immSampler.expectedSteps !== 8) {{
+      throw new Error("Expected KSampler 16 (8 steps), got: " + JSON.stringify(immSampler));
+    }}
+    if (planImmediate.nodeStageMap["23"] !== "decode") {{
+      throw new Error("Expected SenseNovaInterleaveDecode (23) mapped to decode, got: " + planImmediate.nodeStageMap["23"]);
+    }}
+
+    // Reloaded plan from GET /_gate/jobs/<id> after backend _patch_prompt_disable_enhancer
+    const planReloaded = buildPipelinePlanFromPrompt(patchedPrompt, {{
+      disableEnhancer: false,
+      profileId: "sensenova-u1",
+      workflowId: "sensenova-u16-edit",
+    }});
+    if (JSON.stringify(planReloaded.stages.map((s) => s.labelZh)) !== JSON.stringify(expectedOff)) {{
+      throw new Error("Reloaded plan mismatch: " + JSON.stringify(planReloaded.stages.map((s) => s.labelZh)));
+    }}
+
+    // With Auto-Polish ON -> 5 stages including 提示词扩写推理 + 画面采样生成 + SenseNovaInterleaveDecode
+    const planOn = buildPipelinePlanFromPrompt(rawPrompt, {{
+      disableEnhancer: false,
+      profileId: "sensenova-u1",
+      workflowId: "sensenova-u16-edit",
+    }});
+    const expectedOnKeys = ["prompt_llm", "encode", "sampler", "decode", "archive"];
+    if (JSON.stringify(planOn.stages.map((s) => s.key)) !== JSON.stringify(expectedOnKeys) || planOn.nodeStageMap["23"] !== "decode") {{
+      throw new Error("Expected 5 stages + decode map when PE is ON, got: " + JSON.stringify(planOn));
+    }}
+
+    // Subgraph workflows: SenseNova-U1 T2I (128:61, 128:94) and Krea-2 T2I (30:21, preserving LoRA 30:23 / 30:15)
+    const snT2iIds = Array.from(collectEnhancerSwitchIds(snT2iRaw)).sort();
+    if (JSON.stringify(snT2iIds) !== JSON.stringify(["128:61", "128:94"])) {{
+      throw new Error("Unexpected SenseNova T2I enhancer switch IDs: " + JSON.stringify(snT2iIds));
+    }}
+    const planT2iOff = buildPipelinePlanFromPrompt(snT2iRaw, {{
+      disableEnhancer: true,
+      profileId: "sensenova-u1",
+      workflowId: "sensenova-u16-t2i",
+    }});
+    const expectedT2iOff = ["提示词语义编码", "画面采样生成", "画面高清解码", "成品归档保存"];
+    if (JSON.stringify(planT2iOff.stages.map((s) => s.labelZh)) !== JSON.stringify(expectedT2iOff) || planT2iOff.nodeStageMap["69"] !== "decode") {{
+      throw new Error("SenseNova T2I disableEnhancer plan mismatch: " + JSON.stringify(planT2iOff.stages.map((s) => s.labelZh)));
+    }}
+    const snT2iRefineRaw = JSON.parse(JSON.stringify(snT2iRaw));
+    snT2iRefineRaw["75"].inputs.value = true;
+    const planT2iRefineOff = buildPipelinePlanFromPrompt(snT2iRefineRaw, {{
+      disableEnhancer: true,
+      profileId: "sensenova-u1",
+      workflowId: "sensenova-u16-t2i",
+    }});
+    if (JSON.stringify(planT2iRefineOff.stages.map((s) => s.labelZh)) !== JSON.stringify(expectedT2iOff) || planT2iRefineOff.nodeStageMap["23"] !== "decode") {{
+      throw new Error("SenseNova T2I (Self-Correction ON + Auto-Polish OFF) plan mismatch: " + JSON.stringify(planT2iRefineOff));
+    }}
+    // SenseNova T2I with Auto-Polish ON (60=true) and subordinate classifier OFF (123=false) -> 5 stages preserving prompt_llm & sampler
+    const snT2iTopicOff = JSON.parse(JSON.stringify(snT2iRaw));
+    snT2iTopicOff["60"].inputs.value = true;
+    snT2iTopicOff["123"].inputs.value = false;
+    const planT2iOnTopicOff = buildPipelinePlanFromPrompt(snT2iTopicOff, {{
+      disableEnhancer: false,
+      profileId: "sensenova-u1",
+      workflowId: "sensenova-u16-t2i",
+    }});
+    if (JSON.stringify(planT2iOnTopicOff.stages.map((s) => s.key)) !== JSON.stringify(expectedOnKeys)) {{
+      throw new Error("SenseNova T2I (Auto-Polish ON + Topic OFF) expected 5 stages, got: " + JSON.stringify(planT2iOnTopicOff));
+    }}
+
+    const kreaIds = Array.from(collectEnhancerSwitchIds(kreaT2iRaw));
+    if (JSON.stringify(kreaIds) !== JSON.stringify(["30:21"])) {{
+      throw new Error("Unexpected Krea-2 enhancer switch IDs: " + JSON.stringify(kreaIds));
+    }}
+    const kreaActive = collectActivePromptNodes(kreaT2iRaw, {{ disableEnhancer: true }});
+    if (!kreaActive.has("30:15") || kreaActive.has("30:18")) {{
+      throw new Error("Krea-2 disableEnhancer failed to preserve Style LoRA 30:15 or prune TextGenerate 30:18");
+    }}
+
+    // Verify JS 8-hop Reroute "" key resolution & static check, plus rejection of runtime-linked Boolean and BooleanNot
+    const deepRerouteGraph = {{
+      "b0": {{ class_type: "PrimitiveBoolean", inputs: {{ value: false }} }},
+      "b1": {{ class_type: "Reroute", inputs: {{ "": ["b0", 0] }} }},
+      "b2": {{ class_type: "Reroute", inputs: {{ "": ["b1", 0] }} }},
+      "b3": {{ class_type: "Reroute", inputs: {{ "": ["b2", 0] }} }},
+      "b4": {{ class_type: "Reroute", inputs: {{ "": ["b3", 0] }} }},
+      "b5": {{ class_type: "Reroute", inputs: {{ "": ["b4", 0] }} }},
+      "b6": {{ class_type: "Reroute", inputs: {{ "": ["b5", 0] }} }},
+      "b7": {{ class_type: "Reroute", inputs: {{ "": ["b6", 0] }} }},
+      "57": {{ class_type: "TextGenerateV2", inputs: {{ prompt: "x" }} }},
+      "sw": {{ class_type: "ComfySwitchNode", inputs: {{ switch: ["b7", 0], on_true: ["57", 0], on_false: "raw" }} }},
+    }};
+    if (resolvePromptBool(deepRerouteGraph, ["b7", 0]) !== false ||
+        !isStaticBoolSwitchSource(deepRerouteGraph, ["b7", 0]) ||
+        !collectEnhancerSwitchIds(deepRerouteGraph).has("sw")) {{
+      throw new Error("JS 8-hop Reroute empty-key boolean resolution failed");
+    }}
+    const dynGraph = {{
+      "14": {{ class_type: "SenseNovaConditioning", inputs: {{}} }},
+      "60": {{ class_type: "Boolean", inputs: {{ value: ["14", 3] }} }},
+      "62": {{ class_type: "BooleanNot", inputs: {{ value: true }} }},
+      "57": {{ class_type: "TextGenerateV2", inputs: {{ prompt: "x" }} }},
+      "61": {{ class_type: "ComfySwitchNode", inputs: {{ switch: ["60", 0], on_true: ["57", 0], on_false: "raw" }} }},
+      "63": {{ class_type: "ComfySwitchNode", inputs: {{ switch: ["62", 0], on_true: ["57", 0], on_false: "raw" }} }},
+    }};
+    if (isStaticBoolSwitchSource(dynGraph, ["60", 0]) || isStaticBoolSwitchSource(dynGraph, ["62", 0]) || collectEnhancerSwitchIds(dynGraph).size !== 0) {{
+      throw new Error("JS static bool check failed to reject runtime-linked Boolean.value or BooleanNot");
+    }}
+
+    const stg23 = describeNodeStage("23");
+    if (!stg23 || stg23.stageKind !== "vae_decode") {{
+      throw new Error("overlay describeNodeStage missed SenseNovaInterleaveDecode: " + JSON.stringify(stg23));
+    }}
+
+    // Unswitched mandatory TextGenerate workflow (e.g. FastPAN2) MUST keep prompt_llm visible even if disableEnhancer: true,
+    // whereas H3 KitH3Prompt (enhance: true) MUST hide prompt_llm when disableEnhancer: true.
+    const unswitchedLlmPrompt = {{
+      "6": {{ class_type: "TextGenerateV2", inputs: {{ prompt: "camera pan" }} }},
+      "10": {{ class_type: "CLIPTextEncode", inputs: {{ text: ["6", 0] }} }},
+      "17": {{ class_type: "KSampler", inputs: {{ positive: ["10", 0], latent_image: ["16", 0], steps: 8 }} }},
+      "16": {{ class_type: "EmptyHunyuanLatentVideo", inputs: {{}} }},
+      "19": {{ class_type: "VAEDecode", inputs: {{ samples: ["17", 0] }} }},
+      "20": {{ class_type: "SaveVideo", inputs: {{ video: ["19", 0] }} }},
+    }};
+    const unswitchedPlan = buildPipelinePlanFromPrompt(unswitchedLlmPrompt, {{
+      disableEnhancer: true,
+      profileId: "pan2-video",
+      workflowId: "fastpan2-i2v",
+    }});
+    if (!unswitchedPlan.stages.some((s) => s.key === "prompt_llm") || unswitchedPlan.nodeStageMap["6"] !== "prompt_llm") {{
+      throw new Error("Unswitched active TextGenerate node must retain prompt_llm stage and nodeStageMap");
+    }}
+    const h3VideoPrompt = {{
+      "9101": {{ class_type: "KitH3Prompt", inputs: {{ text: "ocean", enhance: true }} }},
+      "10": {{ class_type: "MiniMaxH3ImageToVideo", inputs: {{ prompt: ["9101", 0] }} }},
+      "20": {{ class_type: "KSampler", inputs: {{ positive: ["10", 0], latent_image: ["10", 1], steps: 20 }} }},
+      "30": {{ class_type: "MiniMaxH3MotionContextDiskFinalDecode", inputs: {{ samples: ["20", 0] }} }},
+    }};
+    const h3PlanOff = buildPipelinePlanFromPrompt(h3VideoPrompt, {{
+      disableEnhancer: true,
+      profileId: "minimax-h3-video",
+      workflowId: "h3-t2v",
+    }});
+    if (h3PlanOff.stages.some((s) => s.key === "prompt_llm")) {{
+      throw new Error("KitH3Prompt must hide prompt_llm stage when disableEnhancer is true");
+    }}
+    const h3PlanOn = buildPipelinePlanFromPrompt(h3VideoPrompt, {{
+      disableEnhancer: false,
+      profileId: "minimax-h3-video",
+      workflowId: "h3-t2v",
+    }});
+    if (!h3PlanOn.stages.some((s) => s.key === "prompt_llm")) {{
+      throw new Error("KitH3Prompt with enhance: true must show prompt_llm when disableEnhancer is false");
+    }}
+    console.log("SENSENOVA_PIPELINE_OK");
+    """
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "SENSENOVA_PIPELINE_OK" in res.stdout
+
+
+def test_easy_mode_parent_child_ui_linkage_expand_collapse_and_preserve_values():
+    import shutil
+    import subprocess
+    import yaml
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    studio_src = (ROOT / "apps/gate/web/studio.js").read_text(encoding="utf-8")
+
+    fb_start = studio_src.index("function isVideoWorkflowContext(")
+    fb_end = studio_src.index("function wfShortTitle(")
+    enh_start = studio_src.index("function flushPendingBridgeWrites(")
+    enh_end = studio_src.index("async function uploadFileToComfy(")
+    hlp_start = studio_src.index("function isMegapixelWidget(")
+    hlp_end = studio_src.index("async function handleDirectFileUploadForSlot(")
+    run_start = studio_src.index("async function runEasyGeneration(")
+    run_end = studio_src.index("async function refreshEasyJobs(")
+    plan_start = studio_src.index("function resolvePromptBool(")
+    plan_end = studio_src.index("function fallbackPipelinePlanForJob(")
+
+    sn_t2i_compiled = _compile_vendored_workflow_for_test(
+        ROOT / "profiles/examples/sensenova-u1/workflows/official_image_sensenova_u16_t2i.json"
+    )
+    krea_style_ref_compiled = _compile_vendored_workflow_for_test(
+        ROOT / "profiles/examples/krea-2/workflows/official_image_krea2_turbo_int8_image_style_reference.json"
+    )
+    assert krea_style_ref_compiled["30:15"]["inputs"]["strength_model"] == 1
+
+    sn_prof = yaml.safe_load((ROOT / "profiles/examples/sensenova-u1/profile.yaml").read_text(encoding="utf-8"))
+    krea_prof = yaml.safe_load((ROOT / "profiles/examples/krea-2/profile.yaml").read_text(encoding="utf-8"))
+    sv_prof = yaml.safe_load((ROOT / "profiles/examples/seedvr2-upscale/profile.yaml").read_text(encoding="utf-8"))
+
+    def _to_summary(p):
+        return {
+            "id": p["id"],
+            "family": p["family"],
+            "quant": p.get("quant", "INT8"),
+            "accelerator": p.get("accelerator", "L4"),
+            "workflows": [
+                {
+                    "id": w["id"],
+                    "title": w["title"],
+                    "app_inputs": (w.get("app") or {}).get("inputs") or [],
+                }
+                for w in (p.get("workflows") or [])
+            ],
+        }
+
+    harness = f"""
+    const isZh = () => true;
+    const isMobileViewport = () => false;
+    const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const cssEsc = (s) => String(s ?? "");
+    let activeProf = null;
+    let mockBridge = null;
+    var activeProfileObj = () => activeProf;
+    var currentStatus = () => ({{ state: "ready", accelerator: "L4" }});
+    var currentActiveProjectId = () => "default";
+    var getBridge = () => mockBridge;
+    var currentWorkflowError = () => false;
+    var isWorkflowLoading = () => false;
+    var preparingStudio = () => false;
+    var emptyEditorReady = () => false;
+    var renderOnDemandFetchUi = () => {{}};
+    var syncEasyRunButtonStatus = () => {{}};
+    var refreshEasyJobs = async () => {{}};
+    var selectJob = () => {{}};
+    var writeWidgetToBridge = () => false;
+    var saveEnhancerPref = () => {{}};
+    var syncEasyFormWarnBanner = () => {{}};
+    var syncMobileQuickBar = () => {{}};
+    var isVideoDecoderWidget = () => false;
+    var buildVideoDecoderOptionItems = () => [];
+    var formatComboOptionDisplay = (_w, v) => String(v);
+    var renderAssetLibraryBodyHtml = () => ({{ html: "", filtered: [] }});
+    var bindAssetLibraryEvents = () => {{}};
+    var bindSlotFileInputs = () => {{}};
+    var stopEasyAudio = () => {{}};
+    var window = {{ kitProjects: {{ getProjects: () => [] }}, kitH3: {{ RATIOS: [] }} }};
+
+    function toCamelAttr(dashName) {{
+      return dashName.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    }}
+    function parseInteractiveDom(html) {{
+      const els = [];
+      const tagRe = /<(button|input|span|select|textarea)\\b([^>]*)>([\\s\\S]*?)<\\/\\1>|<(input)\\b([^>]*?)\\/?>/gi;
+      let m;
+      while ((m = tagRe.exec(html)) !== null) {{
+        const tag = (m[1] || m[4] || "").toLowerCase();
+        const attrStr = m[2] ?? m[5] ?? "";
+        const inner = m[3] ?? "";
+        const attrs = {{}};
+        const dataset = {{}};
+        const attrRe = /([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g;
+        let am;
+        while ((am = attrRe.exec(attrStr)) !== null) {{
+          const k = am[1];
+          const v = am[2] ?? "";
+          attrs[k] = v;
+          if (k.startsWith("data-")) {{
+            dataset[toCamelAttr(k.slice(5))] = v;
+          }}
+        }}
+        els.push({{
+          tagName: tag.toUpperCase(),
+          attrs,
+          dataset,
+          value: attrs.value ?? "",
+          min: attrs.min ?? "",
+          max: attrs.max ?? "",
+          step: attrs.step ?? "",
+          checked: Object.prototype.hasOwnProperty.call(attrs, "checked"),
+          hidden: Object.prototype.hasOwnProperty.call(attrs, "hidden"),
+          textContent: inner.replace(/<[^>]+>/g, ""),
+          classList: {{ toggle() {{}}, add() {{}}, remove() {{}} }},
+          addEventListener(ev, fn) {{ this["_on_" + ev] = fn; }},
+        }});
+      }}
+      return els;
+    }}
+    function matchSelector(el, sel) {{
+      const exactM = sel.match(/^\\[([a-zA-Z0-9_-]+)="([^"]*)"\\]$/);
+      if (exactM) return el.attrs[exactM[1]] === exactM[2];
+      const hasM = sel.match(/^\\[([a-zA-Z0-9_-]+)\\]$/);
+      if (hasM) return Object.prototype.hasOwnProperty.call(el.attrs, hasM[1]);
+      return false;
+    }}
+    const formEl = {{
+      _html: "",
+      _els: [],
+      get innerHTML() {{ return this._html; }},
+      set innerHTML(v) {{
+        this._html = String(v ?? "");
+        this._els = parseInteractiveDom(this._html);
+      }},
+      classList: {{ toggle() {{}}, add() {{}}, remove() {{}} }},
+      querySelectorAll(sel) {{ return this._els.filter((el) => matchSelector(el, sel)); }},
+      querySelector(sel) {{ return this._els.find((el) => matchSelector(el, sel)) || null; }},
+      addEventListener() {{}},
+    }};
+    const $ = (id) => id === "easy-form-scroll" ? formEl : (formEl._els.find((el) => el.attrs.id === id) || null);
+
+    const st = {{
+      mode: "easy",
+      activeWorkflowId: "",
+      widgets: [],
+      enhancerPref: null,
+      uploadedThumbs: {{}},
+      refDimsCache: {{}},
+      dimFollowRef: {{}},
+      seedLocked: {{}},
+      easyAdvOpen: false,
+      openAssetSlotIdx: -1,
+      mobilePickerSlotIdx: -1,
+      preBridgeEdits: {{}},
+      _pendingTextWrites: new Map(),
+      jobPipelines: {{}},
+      _fetchingJobPipelines: new Set(),
+      liveExecByPid: {{}},
+      jobs: [],
+      selectedJobId: "",
+      submitting: false,
+      plainLoading: null,
+      plainError: false,
+    }};
+
+    {studio_src[fb_start:fb_end]}
+    {studio_src[enh_start:enh_end]}
+    {studio_src[hlp_start:hlp_end]}
+    {studio_src[run_start:run_end]}
+    {studio_src[plan_start:plan_end]}
+
+    const snProf = {json.dumps(_to_summary(sn_prof))};
+    const kreaProf = {json.dumps(_to_summary(krea_prof))};
+    const svProf = {json.dumps(_to_summary(sv_prof))};
+    const snT2iCompiled = {json.dumps(sn_t2i_compiled)};
+
+    (async () => {{
+    // 1) SenseNova-U1 T2I: 自动润色提示词 (60:value) -> 按题材匹配润色风格 (123:value) via REAL DOM onclick handlers
+    activeProf = snProf;
+    st.activeWorkflowId = "sensenova-u16-t2i";
+    st.widgets = fallbackInputsFromProfile(snProf.workflows[0]);
+    const snEnh = st.widgets.find((w) => Number(w.nodeId) === 60);
+    const snTopic = st.widgets.find((w) => Number(w.nodeId) === 123);
+    const snTurbo = st.widgets.find((w) => Number(w.nodeId) === 34);
+    const snRefine = st.widgets.find((w) => Number(w.nodeId) === 75);
+    if (!snEnh || !snTopic || snEnh.kind !== "boolean" || snTopic.kind !== "boolean") {{
+      throw new Error("SenseNova boolean widgets misclassified");
+    }}
+    if (isEnhancerWidget(snTopic)) {{
+      throw new Error("Subordinate topic widget must NOT match isEnhancerWidget");
+    }}
+    snEnh.value = true;
+    snTopic.value = true;
+    renderEasyControls();
+    if (!formEl.innerHTML.includes('data-sub-of="60:value"') || !formEl.innerHTML.includes("按题材匹配润色风格")) {{
+      throw new Error("Expected expanded subordinate topic switch when Auto-Polish is ON");
+    }}
+    if ((formEl.innerHTML.match(/data-bool-key="123:value"/g) || []).length !== 1 || !formEl.innerHTML.includes('aria-label="按题材匹配润色风格"')) {{
+      throw new Error("Subordinate topic switch must render once with aria-label");
+    }}
+    // First verify child=true is preserved across parent OFF -> ON collapse/expand!
+    $("easy-enh-btn").onclick();
+    if (snTopic.value !== true || formEl.innerHTML.includes("按题材匹配润色风格")) {{
+      throw new Error("Expected child=true preserved while collapsed");
+    }}
+    $("easy-enh-btn").onclick();
+    if (formEl.querySelector('[data-bool-key="123:value"]')?.attrs["aria-checked"] !== "true" || snTopic.value !== true) {{
+      throw new Error("Re-expanding Auto-Polish failed to restore aria-checked=true on child switch");
+    }}
+    // Click child switch OFF, then click parent Auto-Polish switch OFF via real bound onclick handlers
+    formEl.querySelector('[data-bool-key="123:value"]').onclick();
+    $("easy-enh-btn").onclick();
+    if (formEl.innerHTML.includes("按题材匹配润色风格") || formEl.innerHTML.includes('data-sub-of="60:value"')) {{
+      throw new Error("Expected subordinate topic switch to auto-collapse when Auto-Polish is OFF");
+    }}
+    if (!formEl.innerHTML.includes("8步加速模式") || !formEl.innerHTML.includes("自我反思精修")) {{
+      throw new Error("Independent peer switches (8步加速模式 / 自我反思精修) must remain visible");
+    }}
+    if (snTopic.value !== false || snTurbo.value !== true || snRefine.value !== false || st.enhancerPref !== false) {{
+      throw new Error("Child or peer widget value lost on collapse");
+    }}
+    $("easy-enh-btn").onclick();
+    const reExpandedTopicBtn = formEl.querySelector('[data-bool-key="123:value"]');
+    if (!reExpandedTopicBtn || reExpandedTopicBtn.attrs["aria-checked"] !== "false" || snTopic.value !== false) {{
+      throw new Error("Re-expanding Auto-Polish failed to restore aria-checked=false on child switch");
+    }}
+    // End-to-end chain: set child=true, collapse parent Auto-Polish=false, and run `runEasyGeneration()` -> `compileAndSubmit` -> `buildPipelinePlanFromPrompt`
+    formEl.querySelector('[data-bool-key="123:value"]').onclick();
+    $("easy-enh-btn").onclick();
+    let capturedSubmitOpts = null;
+    mockBridge = {{
+      isReady: () => true,
+      getActiveWorkflowId: () => "sensenova-u16-t2i",
+      compileAndSubmit: async (opts) => {{
+        capturedSubmitOpts = opts;
+        return {{ job_id: "job-sn-e2e", prompt_id: "pid-sn-e2e", compiled_prompt: snT2iCompiled }};
+      }},
+    }};
+      await runEasyGeneration();
+      if (!capturedSubmitOpts || capturedSubmitOpts.disableEnhancer !== true) {{
+        throw new Error("Expected runEasyGeneration to submit disableEnhancer: true when Auto-Polish is OFF");
+      }}
+      const submittedTopic = capturedSubmitOpts.widgetValues.find((x) => Number(x.nodeId) === 123);
+      if (!submittedTopic || submittedTopic.value !== true) {{
+        throw new Error("Collapsed child value (123: true) was not preserved in compileAndSubmit payload");
+      }}
+      const cachedPlan = st.jobPipelines["job-sn-e2e"];
+      if (!cachedPlan || cachedPlan.stages.length !== 4 ||
+          cachedPlan.stages.some((s) => s.key === "prompt_llm") ||
+          !cachedPlan.stages.some((s) => s.key === "sampler")) {{
+        throw new Error("runEasyGeneration failed to cache 4-stage pipeline plan with sampler stage");
+      }}
+    mockBridge = null;
+    // Negative isolation: SenseNova-U1 image edit has NO subordinate classifier switch
+    st.activeWorkflowId = "sensenova-u16-edit";
+    st.widgets = fallbackInputsFromProfile(snProf.workflows[1]);
+    renderEasyControls();
+    if (formEl.innerHTML.includes("easy-sub-tree") || formEl.innerHTML.includes("按题材匹配润色风格")) {{
+      throw new Error("sensenova-u16-edit must NOT render subordinate topic switch");
+    }}
+
+    // 2) Krea-2 T2I: 启用风格 LoRA (30:value_3) -> 风格 LoRA 强度 (30:strength_model_1) via REAL slider oninput & onchange
+    activeProf = kreaProf;
+    st.activeWorkflowId = "krea2-t2i";
+    st.widgets = fallbackInputsFromProfile(kreaProf.workflows[0]);
+    const kLora = st.widgets.find((w) => w.widgetName === "value_3");
+    const kStr = st.widgets.find((w) => w.widgetName === "strength_model_1");
+    if (!kLora || kLora.kind !== "boolean" || kLora.value !== false || !kStr || kStr.kind !== "number") {{
+      throw new Error("Krea-2 fallback types wrong: " + JSON.stringify([kLora, kStr]));
+    }}
+    const synthLoraVal = fallbackInputsFromProfile({{
+      id: "synth-lora",
+      app_inputs: [[30, "value_3", "启用风格 LoRA"], [30, "value_2", "风格 LoRA 强度"], [30, "value", "截取时长（秒）"]],
+    }});
+    if (synthLoraVal[0]?.kind !== "boolean" || synthLoraVal[1]?.kind !== "number" || synthLoraVal[2]?.kind !== "number") {{
+      throw new Error("Subgraph value_N boolean vs numeric disambiguation failed: " + JSON.stringify(synthLoraVal));
+    }}
+    renderEasyControls();
+    if (formEl.innerHTML.includes("风格 LoRA 强度")) {{
+      throw new Error("Expected 风格 LoRA 强度 to be collapsed when 启用风格 LoRA is OFF");
+    }}
+    formEl.querySelector('[data-bool-key="30:value_3"]').onclick();
+    const loraSlider = formEl.querySelector('[data-lora-slider="30:strength_model_1"]');
+    const loraReadout = formEl.querySelector('[data-lora-readout="30:strength_model_1"]');
+    if (!loraSlider || !loraReadout || !formEl.innerHTML.includes('data-sub-of="30:value_3"')) {{
+      throw new Error("Expected 风格 LoRA 强度 slider inside easy-sub-tree when 启用风格 LoRA is ON");
+    }}
+    loraSlider.value = "1.25";
+    loraSlider.oninput();
+    if (kStr.value !== 1.25 || loraReadout.textContent !== "1.25") {{
+      throw new Error("LoRA slider oninput failed to update widget value and readout");
+    }}
+    loraSlider.value = "1.35";
+    loraSlider.onchange();
+    if (kStr.value !== 1.35 || loraReadout.textContent !== "1.35" || st.preBridgeEdits["krea2-t2i:30:strength_model_1"] !== 1.35) {{
+      throw new Error("LoRA slider onchange failed to persist value");
+    }}
+    // Toggle OFF and ON -> preserves 1.35; Pro-mode out-of-range value 2.4 -> truthful 2.40 readout & expanded max
+    formEl.querySelector('[data-bool-key="30:value_3"]').onclick();
+    formEl.querySelector('[data-bool-key="30:value_3"]').onclick();
+    if (kStr.value !== 1.35 || formEl.querySelector('[data-lora-readout="30:strength_model_1"]')?.textContent !== "1.35") {{
+      throw new Error("Krea-2 LoRA strength value not preserved across off/on toggle");
+    }}
+    kStr.value = 2.4;
+    renderEasyControls();
+    if (formEl.querySelector('[data-lora-readout="30:strength_model_1"]')?.textContent !== "2.40" ||
+        formEl.querySelector('[data-lora-slider="30:strength_model_1"]')?.max !== "2.4") {{
+      throw new Error("Out-of-range Pro mode LoRA strength must display truthful value without silent distortion");
+    }}
+    // Krea-2 style-ref workflow (no parent boolean toggle): 风格参考强度 must default to 1 (matching upstream JSON) and render top-level!
+    st.activeWorkflowId = "krea2-style-ref";
+    st.widgets = fallbackInputsFromProfile(kreaProf.workflows[1]);
+    const kStyleRefStr = st.widgets.find((w) => w.widgetName === "strength_model_1");
+    if (!kStyleRefStr || kStyleRefStr.value !== 1) {{
+      throw new Error("Expected krea2-style-ref fallback strength_model_1 default 1, got: " + JSON.stringify(kStyleRefStr));
+    }}
+    renderEasyControls();
+    if (!formEl.innerHTML.includes("风格参考强度") || formEl.innerHTML.includes("easy-sub-tree")) {{
+      throw new Error("Standalone 风格参考强度 in krea2-style-ref should remain top-level visible");
+    }}
+
+    // 3) SeedVR2 Video: 裁切视频片段 (66:switch) -> 起始时间（秒）(66:start_time) & 截取时长（秒）(66:duration) + bounds rollback
+    activeProf = svProf;
+    st.activeWorkflowId = "seedvr2-3b-video";
+    st.easyAdvOpen = true;
+    st.widgets = fallbackInputsFromProfile(svProf.workflows[0]);
+    const svTrim = st.widgets.find((w) => w.widgetName === "switch");
+    const svStart = st.widgets.find((w) => w.widgetName === "start_time");
+    const svDur = st.widgets.find((w) => w.widgetName === "duration");
+    const svSplit = st.widgets.find((w) => w.widgetName === "value");
+    if (!svTrim || svTrim.kind !== "boolean" || svTrim.value !== false || svStart?.kind !== "number" || svDur?.kind !== "number") {{
+      throw new Error("SeedVR2 fallback types wrong: " + JSON.stringify([svTrim, svStart, svDur]));
+    }}
+    renderEasyControls();
+    if (formEl.innerHTML.includes("起始时间（秒）") || formEl.innerHTML.includes("截取时长（秒）")) {{
+      throw new Error("Expected SeedVR2 trim children collapsed when 裁切视频片段 is OFF");
+    }}
+    formEl.querySelector('[data-bool-key="66:switch"]').onclick();
+    const startInp = formEl.querySelector('[data-wkey="66:start_time"]');
+    const durInp = formEl.querySelector('[data-wkey="66:duration"]');
+    if (!startInp || !durInp || !formEl.innerHTML.includes('data-sub-of="66:switch"')) {{
+      throw new Error("Expected SeedVR2 trim children expanded inside easy-sub-tree when ON");
+    }}
+    startInp.value = "12";
+    startInp.onchange();
+    durInp.value = "95"; // > 60s long-video clip must NOT be artificially blocked
+    durInp.onchange();
+    if (svStart.value !== 12 || svDur.value !== 95) {{
+      throw new Error("Valid SeedVR2 trim inputs failed to commit: " + JSON.stringify([svStart.value, svDur.value]));
+    }}
+    // Valid duration = 0 ("slice until end of video") MUST be allowed in fallback mode too, while negatives/blanks roll back!
+    startInp.value = "-3";
+    startInp.onchange();
+    if (svStart.value !== 12 || startInp.value !== "12") {{
+      throw new Error("Negative start_time failed to roll back: " + startInp.value);
+    }}
+    durInp.value = "0";
+    durInp.onchange();
+    if (svDur.value !== 0 || durInp.value !== "0") {{
+      throw new Error("Valid duration=0 ('slice to end') was rejected in fallback mode: " + durInp.value);
+    }}
+    // Verify falsy `0` duration is preserved across collapse & re-expand of parent switch!
+    formEl.querySelector('[data-bool-key="66:switch"]').onclick();
+    formEl.querySelector('[data-bool-key="66:switch"]').onclick();
+    if (svDur.value !== 0 || formEl.querySelector('[data-wkey="66:duration"]')?.value !== "0") {{
+      throw new Error("Falsy duration=0 was lost across parent collapse/re-expand");
+    }}
+    const durInpRe = formEl.querySelector('[data-wkey="66:duration"]');
+    durInpRe.value = "95";
+    durInpRe.onchange();
+    durInpRe.value = "-2";
+    durInpRe.onchange();
+    if (svDur.value !== 95 || durInpRe.value !== "95") {{
+      throw new Error("Negative duration failed to roll back: " + durInpRe.value);
+    }}
+    durInpRe.value = "";
+    durInpRe.onchange();
+    if (svDur.value !== 95 || durInpRe.value !== "95") {{
+      throw new Error("Empty duration failed to roll back: " + durInpRe.value);
+    }}
+    // Collapse & re-expand parent switch: child input DOM values & peer 分块显存优化 switch (default false matching upstream 105) must stay preserved
+    formEl.querySelector('[data-bool-key="66:switch"]').onclick();
+    if (!formEl.innerHTML.includes("分块显存优化") || svSplit?.value !== false) {{
+      throw new Error("Peer switch 分块显存优化 must remain visible and default false matching upstream JSON");
+    }}
+    formEl.querySelector('[data-bool-key="66:switch"]').onclick();
+    if (formEl.querySelector('[data-wkey="66:start_time"]')?.value !== "12" ||
+        formEl.querySelector('[data-wkey="66:duration"]')?.value !== "95") {{
+      throw new Error("SeedVR2 trim child DOM values not preserved across off/on toggle");
+    }}
+    // Live bridge options.min = 0 on Video Slice duration allows 0 ("slice until end of video")
+    svDur.options = {{ min: 0, step: 0.5 }};
+    renderEasyControls();
+    const liveDurInp = formEl.querySelector('[data-wkey="66:duration"]');
+    liveDurInp.value = "0";
+    liveDurInp.onchange();
+    if (svDur.value !== 0) {{
+      throw new Error("Live bridge Video Slice options.min=0 must allow duration=0");
+    }}
+    // Negative isolation: SeedVR2 image upscale workflow has NO `.easy-sub-tree`
+    st.activeWorkflowId = "seedvr2-3b-image";
+    st.widgets = fallbackInputsFromProfile(svProf.workflows[1]);
+    renderEasyControls();
+    if (formEl.innerHTML.includes("easy-sub-tree")) {{
+      throw new Error("seedvr2-3b-image must NOT render easy-sub-tree");
+    }}
+
+    console.log("PARENT_CHILD_LINKAGE_OK");
+    }})().catch((err) => {{
+      console.error(err);
+      process.exit(1);
+    }});
+    """
+    res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "PARENT_CHILD_LINKAGE_OK" in res.stdout
+
+
+@pytest.mark.asyncio
+async def test_retry_ref_scan_partial_history_guard_and_cancel_interrupt_warning(tmp_path, caplog):
+    import asyncio
+    import logging
+    from aiohttp import web
+
+    from gate.config import Settings
+    from gate.db import GateDB
+    from gate.profiles import load_all
+    from gate.proxy import Proxy
+    from gate.queue import JobManager
+    from gate.session import Session
+    from gate.state import State
+    from gate.storage import LocalArchiveStore
+    from tests.fakes import FakeColab
+
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    poll_counts: dict[str, int] = {}
+    interrupt_hits = 0
+    interrupt_mode = "http500"
+    prompt_gate: asyncio.Event | None = None
+    prompt_entered = asyncio.Event()
+    interrupt_gate: asyncio.Event | None = None
+    interrupt_entered = asyncio.Event()
+    dispatched_pids: list[str] = []
+
+    async def fake_prompt(req: web.Request) -> web.Response:
+        body = await req.json()
+        pid = str(body.get("prompt_id") or "pid-x")
+        dispatched_pids.append(pid)
+        if pid.startswith("00000000-0000-0000-0000-000000000006") and prompt_gate is not None:
+            prompt_entered.set()
+            await prompt_gate.wait()
+        return web.json_response({"prompt_id": pid})
+
+    async def fake_interrupt(req: web.Request) -> web.Response:
+        nonlocal interrupt_hits
+        interrupt_hits += 1
+        if interrupt_gate is not None:
+            interrupt_entered.set()
+            await interrupt_gate.wait()
+        if interrupt_mode == "ok":
+            return web.json_response({})
+        if interrupt_mode == "drop" and req.transport is not None:
+            req.transport.abort()
+            await asyncio.sleep(0.1)
+        raise web.HTTPInternalServerError(text="simulated interrupt HTTP 500")
+
+    async def fake_history(req: web.Request) -> web.Response:
+        pid = req.match_info["pid"]
+        poll_counts[pid] = poll_counts.get(pid, 0) + 1
+        c = poll_counts[pid]
+        if pid.startswith("00000000-0000-0000-0000-000000000002"):
+            # Legacy minimal response without `status` dict -> fallback archives via `outputs`
+            return web.json_response({
+                pid: {
+                    "outputs": {
+                        "9": {"images": [{"filename": "legacy.png", "subfolder": "", "type": "output"}]},
+                    },
+                }
+            })
+        if (
+            pid.startswith("00000000-0000-0000-0000-000000000003")
+            or pid.startswith("00000000-0000-0000-0000-000000000004")
+            or pid.startswith("00000000-0000-0000-0000-000000000006")
+        ):
+            # Keep running so cancel path can fire
+            return web.json_response({})
+        if pid.startswith("00000000-0000-0000-0000-000000000005"):
+            # Non-success terminal status (`interrupted` with `completed=True`) MUST NOT archive as `completed`!
+            return web.json_response({
+                pid: {
+                    "outputs": {
+                        "1": {"images": [{"filename": "partial.png", "subfolder": "", "type": "output"}]},
+                    },
+                    "status": {"status_str": "interrupted", "completed": True, "messages": []},
+                }
+            })
+        if c == 1:
+            # Explicit `completed: False` even with `status_str: "success"` + partial outputs -> MUST NOT prematurely archive!
+            return web.json_response({
+                pid: {
+                    "outputs": {
+                        "1": {"images": [{"filename": "part1.png", "subfolder": "", "type": "output"}]},
+                    },
+                    "status": {"status_str": "success", "completed": False, "messages": []},
+                }
+            })
+        return web.json_response({
+            pid: {
+                "outputs": {
+                    "1": {"images": [{"filename": "part1.png", "subfolder": "", "type": "output"}]},
+                    "9": {"images": [{"filename": "part2.png", "subfolder": "", "type": "output"}]},
+                },
+                "status": {"status_str": "success", "completed": True, "messages": []},
+            }
+        })
+
+    async def fake_view(_req: web.Request) -> web.Response:
+        return web.Response(body=png_bytes, content_type="image/png")
+
+    backend_app = web.Application()
+    backend_app.router.add_post("/prompt", fake_prompt)
+    backend_app.router.add_post("/interrupt", fake_interrupt)
+    backend_app.router.add_get("/history/{pid}", fake_history)
+    backend_app.router.add_get("/view", fake_view)
+    runner = web.AppRunner(backend_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    settings = Settings.from_env({
+        "AUTH_DISABLED": "true",
+        "STATE_DIR": str(tmp_path / "state"),
+        "COLAB_TUNNEL_HOST": f"http://127.0.0.1:{port}",
+    })
+    profs = load_all(settings.profiles, ROOT)
+    sess = Session(settings, FakeColab(), profs)
+    sess.machine.profile = "qwen-image"
+    sess.machine.to(State.ALLOCATING)
+    sess.machine.to(State.INSTALLING)
+    sess.machine.to(State.READY)
+    proxy = Proxy(f"http://127.0.0.1:{port}", "", lambda: None, lambda: None, lambda: None)
+    db = GateDB(tmp_path / "state" / "gate.db")
+    store = LocalArchiveStore(tmp_path / "archive")
+    jm = JobManager(settings, sess, proxy, db, store, thumbs_dir=tmp_path / "thumbs", poll_interval_s=0.04)
+
+    worker: asyncio.Task | None = None
+    try:
+        # 1) retry_job(..., disable_enhancer=True) scans prompt strings for registered project input assets even if job["inputs"] is empty
+        db.upsert_input_asset(
+            sha256="a" * 64,
+            filename="custom_source_photo.png",
+            mime="image/png",
+            size_bytes=len(png_bytes),
+            storage_backend="local",
+            storage_key="inputs/custom_source_photo.png",
+            project_id="default",
+        )
+        qwen_no_loadimage = {
+            "2": {"class_type": "CustomImageReader", "inputs": {"path": "custom_source_photo.png"}},
+            "10": {"class_type": "PrimitiveBoolean", "inputs": {"value": True}},
+            "11": {"class_type": "TextGenerateV2", "inputs": {"prompt": "add sunglasses"}},
+            "12": {"class_type": "PrimitiveStringMultiline", "inputs": {"value": "add sunglasses"}},
+            "13": {"class_type": "ComfySwitchNode", "inputs": {"switch": ["10", 0], "on_true": ["11", 0], "on_false": ["12", 0]}},
+        }
+        created_qwen = db.create_job(
+            client_prompt_id="00000000-0000-0000-0000-000000000099",
+            profile_id="qwen-image",
+            prompt_json=qwen_no_loadimage,
+            status="queued",
+        )
+        db.update_job_status(created_qwen["id"], "failed", error_message="llm error")
+        assert db.get_job(created_qwen["id"])["inputs"] == []
+        retried, err = await jm.retry_job(created_qwen["id"], disable_enhancer=True)
+        assert err == "" and retried is not None
+        retried_p = db.get_job(created_qwen["id"], include_prompt=True)["prompt"]
+        assert retried_p["10"]["inputs"]["value"] is False
+        assert retried_p["12"]["inputs"]["value"] == "<image1> add sunglasses"
+
+        # Cancel that queued retry before starting worker loop so we test streaming & cancel cleanly
+        db.update_job_status(created_qwen["id"], "canceled")
+
+        # 2) _execute_job waits for completed=True when `status` dict exists (archiving both part1.png and part2.png),
+        #    and falls back to `outputs` when legacy response omits `status`.
+        worker = asyncio.create_task(jm.run())
+        j_stream = await jm.enqueue_prompt(
+            {"9": {"class_type": "SaveImage", "inputs": {}}},
+            profile_id="qwen-image",
+            client_prompt_id="00000000-0000-0000-0000-000000000001",
+        )
+        j_legacy = await jm.enqueue_prompt(
+            {"9": {"class_type": "SaveImage", "inputs": {}}},
+            profile_id="qwen-image",
+            client_prompt_id="00000000-0000-0000-0000-000000000002",
+        )
+        for _ in range(60):
+            s1 = db.get_job(j_stream["id"])
+            s2 = db.get_job(j_legacy["id"])
+            if s1["status"] == "completed" and s2["status"] == "completed":
+                break
+            await asyncio.sleep(0.03)
+        s1_final = db.get_job(j_stream["id"])
+        s2_final = db.get_job(j_legacy["id"])
+        assert s1_final["status"] == "completed"
+        assert len(s1_final["outputs"]) == 2
+        assert poll_counts.get("00000000-0000-0000-0000-000000000001", 0) >= 2
+        assert s2_final["status"] == "completed"
+        assert len(s2_final["outputs"]) == 1
+
+        # 2b) Non-success `status_str="interrupted"` with `completed=True` transitions to terminal `failed` (even with default queue_auto_retry=True!)
+        j_intr = await jm.enqueue_prompt(
+            {"9": {"class_type": "SaveImage", "inputs": {}}},
+            profile_id="qwen-image",
+            client_prompt_id="00000000-0000-0000-0000-000000000005",
+        )
+        for _ in range(40):
+            if db.get_job(j_intr["id"])["status"] == "failed" and jm._active_job_id is None:
+                break
+            await asyncio.sleep(0.03)
+        assert db.get_job(j_intr["id"])["status"] == "failed"
+        assert dispatched_pids.count("00000000-0000-0000-0000-000000000005") == 1
+
+        # 3a) Cancel running job when `/interrupt` returns HTTP 500 -> called ONCE (no duplicate from _execute_job), logs HTTP 500 warning
+        caplog.set_level(logging.WARNING, logger="gate.queue")
+        j_cancel = await jm.enqueue_prompt(
+            {"9": {"class_type": "SaveImage", "inputs": {}}},
+            profile_id="qwen-image",
+            client_prompt_id="00000000-0000-0000-0000-000000000003",
+        )
+        for _ in range(40):
+            if poll_counts.get("00000000-0000-0000-0000-000000000003", 0) >= 1:
+                break
+            await asyncio.sleep(0.02)
+        await jm.cancel_job(j_cancel["id"])
+        for _ in range(40):
+            if jm._active_job_id is None:
+                break
+            await asyncio.sleep(0.02)
+        assert db.get_job(j_cancel["id"])["status"] == "canceled"
+        assert interrupt_hits == 1
+        assert any("returned HTTP 500" in r.message and j_cancel["id"] in r.message for r in caplog.records)
+
+        # 3b) Cancel running job when `/interrupt` drops TCP connection -> covers `except Exception:` warning branch too
+        interrupt_mode = "drop"
+        caplog.clear()
+        j_cancel_net = await jm.enqueue_prompt(
+            {"9": {"class_type": "SaveImage", "inputs": {}}},
+            profile_id="qwen-image",
+            client_prompt_id="00000000-0000-0000-0000-000000000004",
+        )
+        for _ in range(40):
+            if poll_counts.get("00000000-0000-0000-0000-000000000004", 0) >= 1:
+                break
+            await asyncio.sleep(0.02)
+        await jm.cancel_job(j_cancel_net["id"])
+        for _ in range(40):
+            if jm._active_job_id is None:
+                break
+            await asyncio.sleep(0.02)
+        assert db.get_job(j_cancel_net["id"])["status"] == "canceled"
+        assert interrupt_hits == 2
+        assert any("request failed while canceling job" in r.message and j_cancel_net["id"] in r.message for r in caplog.records)
+
+        # 3c) Cancel during `POST /prompt` in-flight window + slow `/interrupt`: sends `/interrupt` once after admit,
+        #     and holds `_active_job_id` until `/interrupt` finishes so the next job is never killed by a late `/interrupt`!
+        #     Also canceling an `"archiving"` job does NOT fire `/interrupt`.
+        interrupt_mode = "ok"
+        prompt_gate = asyncio.Event()
+        interrupt_gate = asyncio.Event()
+        j_inflight = await jm.enqueue_prompt(
+            {"9": {"class_type": "SaveImage", "inputs": {}}},
+            profile_id="qwen-image",
+            client_prompt_id="00000000-0000-0000-0000-000000000006",
+        )
+        await asyncio.wait_for(prompt_entered.wait(), timeout=2.0)
+        await jm.cancel_job(j_inflight["id"])
+        assert interrupt_hits == 2  # deferred until POST /prompt completes
+        prompt_gate.set()
+        await asyncio.wait_for(interrupt_entered.wait(), timeout=2.0)
+        assert interrupt_hits == 3
+        assert jm._active_job_id == j_inflight["id"]  # slot held while /interrupt is still in flight!
+        interrupt_gate.set()
+        for _ in range(40):
+            if jm._active_job_id is None:
+                break
+            await asyncio.sleep(0.02)
+        assert jm._active_job_id is None
+
+        j_arch = db.create_job(
+            client_prompt_id="00000000-0000-0000-0000-000000000007",
+            profile_id="qwen-image",
+            prompt_json={"9": {"class_type": "SaveImage", "inputs": {}}},
+            status="archiving",
+        )
+        await jm.cancel_job(j_arch["id"])
+        assert interrupt_hits == 3  # archiving cancel must NOT send global /interrupt
+    finally:
+        await jm.wait_stopped()
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        await proxy.close()
+        await runner.cleanup()
+

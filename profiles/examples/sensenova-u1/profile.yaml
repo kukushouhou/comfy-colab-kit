@@ -90,6 +90,9 @@ workflows:
     - - 60
       - value
       - 自动润色提示词
+    - - 123
+      - value
+      - 按题材匹配润色风格
     - - 42
       - aspect_ratio
       - 画面比例

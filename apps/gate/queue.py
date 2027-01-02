@@ -371,8 +371,17 @@ def _clean_enhanced_candidate(raw: str) -> str:
     return s
 
 
+def _is_bool_literal(val: Any) -> bool:
+    if isinstance(val, bool):
+        return True
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "false", "1", "0", "yes", "no", "on", "off")
+    return False
+
+
 def _resolve_linked_bool(prompt_dict: dict[str, Any], val: Any, depth: int = 0) -> bool | None:
-    if depth > 6:
+    # Tradeoff: fixed depth cap matches studio.js `resolvePromptBool` (depth > 8) to bound cyclic graphs without per-call visited sets.
+    if depth > 8:
         return None
     if isinstance(val, bool):
         return val
@@ -392,24 +401,148 @@ def _resolve_linked_bool(prompt_dict: dict[str, Any], val: Any, depth: int = 0) 
                         res = _resolve_linked_bool(prompt_dict, inputs[k], depth + 1)
                         if res is not None:
                             return res
+                if str(node.get("class_type") or "").lower() == "reroute":
+                    for child_v in inputs.values():
+                        res = _resolve_linked_bool(prompt_dict, child_v, depth + 1)
+                        if res is not None:
+                            return res
     return None
 
 
-def _traces_to_enhancer_llm(prompt_dict: dict[str, Any], val: Any, depth: int = 0) -> bool:
-    if depth > 8 or not (isinstance(val, list) and len(val) >= 1):
+# Tradeoff: substring boundary tokens intentionally catch custom encode/decode/sampler/latent node variants
+# (e.g. SenseNovaInterleaveDecode, TextEncodeQwenImage21) without maintaining brittle exact-name whitelists.
+_NON_PROMPT_ENHANCER_BOUNDARY_RE = re.compile(
+    r"(sampler|textencode|conditioning|startloop|endloop|loadimage|loadvideo|"
+    r"vaeencode|vaedecode|interleavedecode|latent|loader|lora|saveimage|savevideo|"
+    r"createvideo|videocombine|numberconvert|mathexpression)",
+    re.IGNORECASE,
+)
+
+
+def _is_static_bool_switch_source(prompt_dict: dict[str, Any], sw_val: Any, depth: int = 0) -> bool:
+    if depth > 8:
         return False
-    node = prompt_dict.get(str(val[0]))
-    if not isinstance(node, dict):
-        return False
-    ct = str(node.get("class_type") or "").lower()
-    if "textgenerate" in ct or "jsonextract" in ct:
+    if _is_bool_literal(sw_val):
         return True
-    inps = node.get("inputs") or {}
-    if isinstance(inps, dict):
-        for child_v in inps.values():
-            if _traces_to_enhancer_llm(prompt_dict, child_v, depth + 1):
-                return True
+    if isinstance(sw_val, list) and len(sw_val) >= 1:
+        src = prompt_dict.get(str(sw_val[0]))
+        if isinstance(src, dict):
+            sct = str(src.get("class_type") or "").lower()
+            sinps = src.get("inputs") if isinstance(src.get("inputs"), dict) else {}
+            if sct in ("primitiveboolean", "boolean", "bool") and "value" in sinps:
+                if any(isinstance(v, list) for k, v in sinps.items() if k != "value"):
+                    return False
+                return _is_static_bool_switch_source(prompt_dict, sinps.get("value"), depth + 1)
+            if sct == "reroute" and sinps:
+                return any(_is_static_bool_switch_source(prompt_dict, v, depth + 1) for v in sinps.values())
     return False
+
+
+def _traces_to_enhancer_llm(prompt_dict: dict[str, Any], val: Any) -> bool:
+    """Trace a switch value branch upstream to an enhancer LLM without crossing non-prompt boundaries.
+
+    Uses iterative `visited` memoization across the pure-text subgraph (bounded by
+    `_NON_PROMPT_ENHANCER_BOUNDARY_RE`) so diamond text DAGs are visited once and deep
+    `on_false` branches never suffer asymmetric depth truncation.
+    """
+    if not isinstance(prompt_dict, dict) or not (isinstance(val, list) and len(val) >= 1):
+        return False
+    stack = [str(val[0])]
+    visited: set[str] = set()
+    while stack:
+        nid = stack.pop()
+        if nid in visited:
+            continue
+        visited.add(nid)
+        node = prompt_dict.get(nid)
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "")
+        ct_low = ct.lower()
+        if "textgenerate" in ct_low or "jsonextract" in ct_low:
+            return True
+        if _NON_PROMPT_ENHANCER_BOUNDARY_RE.search(ct):
+            continue
+        inps = node.get("inputs")
+        if not isinstance(inps, dict):
+            continue
+        iter_vals = (
+            (inps.get("on_true"), inps.get("on_false"))
+            if "switch" in ct_low
+            else tuple(inps.values())
+        )
+        for child_v in iter_vals:
+            if isinstance(child_v, list) and len(child_v) >= 1:
+                stack.append(str(child_v[0]))
+    return False
+
+
+def _collect_enhancer_switch_ids(prompt_dict: dict[str, Any]) -> set[str]:
+    """Identify true outer Prompt Enhancer master switches across all workflows.
+
+    Four structural invariants:
+    1. Both `on_true` and `on_false` value branches exist (excludes single-sided loop gates).
+    2. `switch` comes from a static boolean or boolean primitive (excludes runtime predicates).
+    3. `on_true` traces via pure text nodes to `TextGenerate*`/`JsonExtract*` while `on_false` does not
+       (excludes downstream feature switches such as Krea-2 LoRA trigger-word concatenation).
+    4. Outer master switches take precedence over sub-switches nested strictly inside `on_true`
+       (preserves subordinate toggles such as SenseNova-U1's topic classifier switch).
+    """
+    if not isinstance(prompt_dict, dict) or not prompt_dict:
+        return set()
+    candidates: set[str] = set()
+    for nid, node in prompt_dict.items():
+        if not isinstance(node, dict):
+            continue
+        ct = str(node.get("class_type") or "").lower()
+        inps = node.get("inputs")
+        if "switch" not in ct or not isinstance(inps, dict):
+            continue
+        if inps.get("on_true") is None or inps.get("on_false") is None:
+            continue
+        if not _is_static_bool_switch_source(prompt_dict, inps.get("switch")):
+            continue
+        if not _traces_to_enhancer_llm(prompt_dict, inps.get("on_true")):
+            continue
+        if _traces_to_enhancer_llm(prompt_dict, inps.get("on_false")):
+            continue
+        candidates.add(str(nid))
+
+    if len(candidates) <= 1:
+        return candidates
+
+    # Tradeoff: valid ComfyUI pure-text subgraphs are acyclic DAGs (loops cross StartLoop/EndLoop boundaries)
+    # and subordinate switches sit strictly inside their outer master switch's `on_true` subgraph.
+    nested: set[str] = set()
+    for outer_id in candidates:
+        outer_inps = (prompt_dict.get(outer_id) or {}).get("inputs") or {}
+        start = outer_inps.get("on_true")
+        stack = [str(start[0])] if isinstance(start, list) and len(start) >= 1 else []
+        visited: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited or cur == outer_id:
+                continue
+            visited.add(cur)
+            if cur in candidates:
+                nested.add(cur)
+            cur_node = prompt_dict.get(cur)
+            if not isinstance(cur_node, dict):
+                continue
+            cur_ct = str(cur_node.get("class_type") or "")
+            if _NON_PROMPT_ENHANCER_BOUNDARY_RE.search(cur_ct):
+                continue
+            cur_inps = cur_node.get("inputs")
+            if isinstance(cur_inps, dict):
+                iter_vals = (
+                    (cur_inps.get("on_true"), cur_inps.get("on_false"))
+                    if "switch" in cur_ct.lower()
+                    else tuple(cur_inps.values())
+                )
+                for cv in iter_vals:
+                    if isinstance(cv, list) and len(cv) >= 1:
+                        stack.append(str(cv[0]))
+    return candidates - nested
 
 
 ENHANCER_EMPTY_WARNING = (
@@ -453,23 +586,22 @@ def extract_enhanced_prompt(
     h3 = _h3_enhancement(prompt_dict, outputs)
     if h3 is not None:
         return h3[0]
-    # If the workflow contains enhancer switch nodes and ALL of them resolved to False, enhancer was disabled
+    # If the workflow contains true enhancer master switches and ALL of them resolved to False, enhancer was disabled.
+    # Never fall back to unrelated feature switches (LoRA/trim/self-correction), which would drop real LLM captions.
     if isinstance(prompt_dict, dict) and prompt_dict:
+        enhancer_switch_ids = _collect_enhancer_switch_ids(prompt_dict)
         enh_switches: list[bool] = []
-        all_switches: list[bool] = []
-        for node in prompt_dict.values():
-            if not isinstance(node, dict):
-                continue
-            ct = str(node.get("class_type") or "").lower()
-            inputs = node.get("inputs") or {}
-            if "switch" in ct and isinstance(inputs, dict) and "switch" in inputs:
+        saw_unresolved = False
+        for nid in enhancer_switch_ids:
+            node = prompt_dict.get(nid)
+            inputs = node.get("inputs") if isinstance(node, dict) else None
+            if isinstance(inputs, dict) and "switch" in inputs:
                 resolved = _resolve_linked_bool(prompt_dict, inputs.get("switch"))
-                if resolved is not None:
-                    all_switches.append(resolved)
-                    if _traces_to_enhancer_llm(prompt_dict, inputs.get("on_true")):
-                        enh_switches.append(resolved)
-        target_switches = enh_switches if enh_switches else all_switches
-        if target_switches and not any(target_switches):
+                if resolved is None:
+                    saw_unresolved = True
+                else:
+                    enh_switches.append(resolved)
+        if enh_switches and not saw_unresolved and not any(enh_switches):
             return ""
 
     raw_norm = (raw_prompt or "").strip()
@@ -524,17 +656,18 @@ def detect_enhancer_empty_output(
     if not (raw_prompt or "").strip():
         return False
 
+    enhancer_switch_ids = _collect_enhancer_switch_ids(prompt_dict)
     has_active_enhancer_switch = False
-    for node in prompt_dict.values():
+    for nid in enhancer_switch_ids:
+        node = prompt_dict.get(nid)
         if not isinstance(node, dict):
             continue
-        ct = str(node.get("class_type") or "").lower()
         inps = node.get("inputs") or {}
-        if "switch" not in ct or not isinstance(inps, dict):
-            continue
-        if not _traces_to_enhancer_llm(prompt_dict, inps.get("on_true")):
+        if not isinstance(inps, dict):
             continue
         resolved = _resolve_linked_bool(prompt_dict, inps.get("switch"))
+        # Tradeoff: when a recognized enhancer switch has an unresolvable `None` source, keep checking actual `/history`
+        # enhancer output slots conservatively rather than suppressing empty-output warnings silently.
         if resolved is None or resolved is True:
             has_active_enhancer_switch = True
             break
@@ -799,7 +932,10 @@ class JobManager:
         self._staging_tasks: dict[str, asyncio.Task] = {}
         self._vm_epoch: int = 0
         self._active_job_id: str | None = None
+        self._prompt_in_flight_job_id: str | None = None
         self._canceled_jobs: set[str] = set()
+        self._interrupt_sent_jobs: set[str] = set()
+        self._inflight_interrupts: dict[str, asyncio.Event] = {}
         self._wake_event = asyncio.Event()
         self._terminal_waiters: dict[str, list[asyncio.Event]] = {}
         self._backup_lock = asyncio.Lock()
@@ -1640,6 +1776,7 @@ class JobManager:
                 has_ref_inputs=has_ref,
             )
         else:
+            # Tradeoff: skip TextGenerate zero-seed randomization when disable_enhancer=True is explicitly requested.
             _randomize_zero_textgen_seeds(prompt_payload, force_new=False)
 
         raw_cpid = (client_prompt_id or "").strip()
@@ -1909,6 +2046,44 @@ class JobManager:
                 lst.remove(ev)
         return self.db.get_job(job_id, include_prompt=True)
 
+    async def _interrupt_backend_best_effort(self, job_id: str, comfy_pid: str = "") -> None:
+        # Tradeoff: degrade gracefully so user cancellation always completes locally even if backend /interrupt fails.
+        if not self.proxy.backend:
+            return
+        ev = asyncio.Event()
+        self._inflight_interrupts[job_id] = ev
+        try:
+            client = await self.proxy.client()
+            async with client.post(
+                f"{self.proxy.backend}/interrupt",
+                headers=self._backend_headers(),
+                json={},
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as ir:
+                if ir.status >= 400:
+                    log.warning(
+                        "backend /interrupt returned HTTP %s while canceling job %s (prompt %s)",
+                        ir.status,
+                        job_id,
+                        comfy_pid,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "backend /interrupt request failed while canceling job %s (prompt %s): %s",
+                job_id,
+                comfy_pid,
+                exc,
+            )
+        finally:
+            ev.set()
+            if self._inflight_interrupts.get(job_id) is ev:
+                self._inflight_interrupts.pop(job_id, None)
+
+    async def _wait_inflight_interrupt(self, job_id: str) -> None:
+        ev = self._inflight_interrupts.get(job_id)
+        if ev is not None:
+            await ev.wait()
+
     # ── Job Controls ──────────────────────────────────────────────────────────
     async def cancel_job(self, job_id: str) -> tuple[dict[str, Any] | None, str]:
         job = self.db.get_job(job_id, include_prompt=False)
@@ -1917,18 +2092,13 @@ class JobManager:
         if job["status"] in ("completed", "failed", "canceled"):
             return job, "already_finished"
         self._canceled_jobs.add(job_id)
-        if job["status"] in ("running", "archiving") and self.session.machine.state == State.READY:
-            try:
-                client = await self.proxy.client()
-                async with client.post(
-                    f"{self.proxy.backend}/interrupt",
-                    headers=self._backend_headers(),
-                    json={},
-                    timeout=aiohttp.ClientTimeout(total=5),
-                ):
-                    pass
-            except Exception:  # noqa: BLE001
-                pass
+        was_active_on_backend = (
+            job["status"] == "running"
+            and self.session.machine.state == State.READY
+            and self._prompt_in_flight_job_id != job_id
+        )
+        if was_active_on_backend:
+            self._interrupt_sent_jobs.add(job_id)
         updated = self.db.update_job_status(
             job_id,
             "canceled",
@@ -1936,6 +2106,8 @@ class JobManager:
             error_message="canceled by user",
         )
         self.mark_db_dirty()
+        if was_active_on_backend:
+            await self._interrupt_backend_best_effort(job_id, str(job.get("comfy_prompt_id") or ""))
         await self._finish_job(updated, "canceled")
         return updated, ""
 
@@ -1950,6 +2122,8 @@ class JobManager:
             return patched
 
         def _auto_bind_raw_branch(val: Any, depth: int = 0) -> None:
+            # Tradeoff: Qwen-Image workflows wire `on_false` to the user's raw prompt input (whose only other
+            # consumer is the bypassed enhancer branch), so in-place `<image1> ` binding avoids cloning nodes.
             if not has_ref_inputs or depth > 6:
                 return
             pid_low = (profile_id or "").lower()
@@ -1978,8 +2152,46 @@ class JobManager:
             for n in patched.values()
         )
         has_ref_inputs = has_loader_image
+        enhancer_switch_ids = _collect_enhancer_switch_ids(patched)
 
-        for node in patched.values():
+        def _value_links_to(val_obj: Any, target_id: str) -> bool:
+            # Tradeoff: conservatively treat any 2-element [id, int_slot] list as a potential link;
+            # false positives safely fall back to overriding inps["switch"] = False directly.
+            if isinstance(val_obj, list):
+                if len(val_obj) == 2 and isinstance(val_obj[1], int) and not isinstance(val_obj[1], bool):
+                    return str(val_obj[0]) == target_id
+                return any(_value_links_to(item, target_id) for item in val_obj)
+            if isinstance(val_obj, dict):
+                return any(_value_links_to(v, target_id) for v in val_obj.values())
+            return False
+
+        def _can_safely_mutate_bool_source(src_id: str) -> bool:
+            src_node = patched.get(src_id)
+            if not isinstance(src_node, dict):
+                return False
+            sct = str(src_node.get("class_type") or "").lower()
+            sinps = src_node.get("inputs")
+            if not isinstance(sinps, dict) or "value" not in sinps:
+                return False
+            if sct not in ("primitiveboolean", "boolean", "bool"):
+                return False
+            if any(isinstance(v, list) for k, v in sinps.items() if k != "value"):
+                return False
+            if not _is_bool_literal(sinps.get("value")):
+                return False
+            for other_nid, other_node in patched.items():
+                if not isinstance(other_node, dict):
+                    continue
+                other_inps = other_node.get("inputs")
+                if not isinstance(other_inps, dict):
+                    continue
+                for slot_key, slot_val in other_inps.items():
+                    if _value_links_to(slot_val, src_id):
+                        if str(other_nid) not in enhancer_switch_ids or slot_key != "switch":
+                            return False
+            return True
+
+        for nid, node in patched.items():
             if not isinstance(node, dict):
                 continue
             ct = str(node.get("class_type") or "").lower()
@@ -1990,15 +2202,11 @@ class JobManager:
                 continue
             if "switch" not in ct or not isinstance(inps, dict):
                 continue
-            if not _traces_to_enhancer_llm(patched, inps.get("on_true")):
+            if str(nid) not in enhancer_switch_ids:
                 continue
             sw_val = inps.get("switch")
-            if isinstance(sw_val, list) and len(sw_val) >= 1:
-                src_node = patched.get(str(sw_val[0]))
-                if isinstance(src_node, dict) and isinstance(src_node.get("inputs"), dict) and "value" in src_node["inputs"]:
-                    src_node["inputs"]["value"] = False
-                else:
-                    inps["switch"] = False
+            if isinstance(sw_val, list) and len(sw_val) >= 1 and _can_safely_mutate_bool_source(str(sw_val[0])):
+                patched[str(sw_val[0])]["inputs"]["value"] = False
             else:
                 inps["switch"] = False
             if "on_false" in inps:
@@ -2051,12 +2259,22 @@ class JobManager:
         if not prompt_payload:
             return None, "missing_prompt"
         if disable_enhancer:
+            # Tradeoff: scope string-scan asset lookup strictly to {pid} so retry_job never cross-matches
+            # another project's assets without requiring a caller session key.
+            has_ref = bool(
+                dec_job.get("inputs")
+                or any(
+                    self._match_input_asset(v, project_id=pid, allowed_project_ids={pid})
+                    for _, _, v in iter_input_string_values(prompt_payload)
+                )
+            )
             prompt_payload = self._patch_prompt_disable_enhancer(
                 prompt_payload,
                 profile_id=str(job.get("profile_id") or ""),
-                has_ref_inputs=bool(job.get("inputs")),
+                has_ref_inputs=has_ref,
             )
         else:
+            # Tradeoff: skip TextGenerate zero-seed randomization when disable_enhancer=True is explicitly requested.
             _randomize_zero_textgen_seeds(prompt_payload, force_new=True)
         cpid = str(job.get("client_prompt_id") or "")
         stored_pjson: dict[str, Any] | str = (
@@ -2090,6 +2308,7 @@ class JobManager:
         if is_vault and self.session.machine.state not in (State.SLEEPING, State.STOPPING, State.FAILED):
             self.vault.register_inflight_job(pid, job_id)
         self._canceled_jobs.discard(job_id)
+        self._interrupt_sent_jobs.discard(job_id)
         self._wake_event.set()
         self.mark_db_dirty()
         if updated and is_vault and eff_dek:
@@ -3477,6 +3696,7 @@ class JobManager:
                     payload["client_id"] = ed["client_id"]
 
             client = await self.proxy.client()
+            self._prompt_in_flight_job_id = job_id
             try:
                 async with client.post(
                     f"{self.proxy.backend}/prompt",
@@ -3512,7 +3732,24 @@ class JobManager:
                         return
                     p_out = await resp.json()
             except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
-                if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
+                if self._vm_epoch != start_epoch:
+                    return
+                if job_id in self._canceled_jobs:
+                    if self.session.machine.state == State.READY and job_id not in self._interrupt_sent_jobs:
+                        self._interrupt_sent_jobs.add(job_id)
+                        await self._interrupt_backend_best_effort(job_id, dispatch_pid)
+                    else:
+                        await self._wait_inflight_interrupt(job_id)
+                    cur_j = self.db.get_job(job_id, include_prompt=False)
+                    if not cur_j or cur_j["status"] != "canceled":
+                        updated = self.db.update_job_status(
+                            job_id,
+                            "canceled",
+                            finished_at=self.session.clock(),
+                            error_message="canceled by user",
+                        )
+                        self.mark_db_dirty()
+                        await self._finish_job(updated, "canceled")
                     return
                 updated = self.db.update_job_status(
                     job_id,
@@ -3523,12 +3760,33 @@ class JobManager:
                 self._publish_job_event(updated, "interrupted")
                 await asyncio.sleep(min(2.0, self.poll_interval_s))
                 return
+            finally:
+                if self._prompt_in_flight_job_id == job_id:
+                    self._prompt_in_flight_job_id = None
 
             # The stop listener may already have marked this row interrupted
             # while the old VM was returning its submission receipt.
-            if self._vm_epoch != start_epoch or job_id in self._canceled_jobs:
-                return
             comfy_pid = str((p_out or {}).get("prompt_id") or dispatch_pid)
+            if self._vm_epoch != start_epoch:
+                return
+            if job_id in self._canceled_jobs:
+                # Cancellation arrived while `POST /prompt` was in flight: send `/interrupt` once now that ComfyUI admitted it.
+                if self.session.machine.state == State.READY and job_id not in self._interrupt_sent_jobs:
+                    self._interrupt_sent_jobs.add(job_id)
+                    await self._interrupt_backend_best_effort(job_id, comfy_pid)
+                else:
+                    await self._wait_inflight_interrupt(job_id)
+                cur_j = self.db.get_job(job_id, include_prompt=False)
+                if not cur_j or cur_j["status"] != "canceled":
+                    updated = self.db.update_job_status(
+                        job_id,
+                        "canceled",
+                        finished_at=self.session.clock(),
+                        error_message="canceled by user",
+                    )
+                    self.mark_db_dirty()
+                    await self._finish_job(updated, "canceled")
+                return
             if comfy_pid != dispatch_pid:
                 assigned = self.db.update_job_status(job_id, "running", comfy_prompt_id=comfy_pid)
                 self.mark_db_dirty()
@@ -3547,25 +3805,21 @@ class JobManager:
                     # Listener already marked running jobs interrupted
                     return
                 if job_id in self._canceled_jobs:
-                    try:
-                        cur_client = await self.proxy.client()
-                        async with cur_client.post(
-                            f"{self.proxy.backend}/interrupt",
-                            headers=self._backend_headers(),
-                            json={},
-                            timeout=aiohttp.ClientTimeout(total=5),
-                        ):
-                            pass
-                    except Exception:  # noqa: BLE001
-                        pass
-                    updated = self.db.update_job_status(
-                        job_id,
-                        "canceled",
-                        finished_at=self.session.clock(),
-                        error_message="canceled by user",
-                    )
-                    self.mark_db_dirty()
-                    await self._finish_job(updated, "canceled")
+                    if job_id not in self._interrupt_sent_jobs:
+                        self._interrupt_sent_jobs.add(job_id)
+                        await self._interrupt_backend_best_effort(job_id, comfy_pid)
+                    else:
+                        await self._wait_inflight_interrupt(job_id)
+                    cur_j = self.db.get_job(job_id, include_prompt=False)
+                    if not cur_j or cur_j["status"] != "canceled":
+                        updated = self.db.update_job_status(
+                            job_id,
+                            "canceled",
+                            finished_at=self.session.clock(),
+                            error_message="canceled by user",
+                        )
+                        self.mark_db_dirty()
+                        await self._finish_job(updated, "canceled")
                     return
 
                 poll_count += 1
@@ -3584,7 +3838,9 @@ class JobManager:
                                 return
                             if isinstance(h_out, dict) and comfy_pid in h_out:
                                 item = h_out[comfy_pid]
-                                st = item.get("status") or {}
+                                # Tradeoff: normalize non-dict `status` safely; malformed payloads fall back without crashing the poll loop.
+                                raw_st = item.get("status") if isinstance(item, dict) else None
+                                st = raw_st if isinstance(raw_st, dict) else {}
                                 status_str = str(st.get("status_str") or "").lower()
                                 if status_str == "error":
                                     err_node = ""
@@ -3623,7 +3879,57 @@ class JobManager:
                                     self._publish_job_event(updated, "failed")
                                     return
 
-                                if st.get("completed") or status_str == "success" or item.get("outputs"):
+                                if status_str in ("interrupted", "cancelled", "canceled", "failed"):
+                                    fin = self.session.clock()
+                                    el = round(max(0.0, fin - start_time), 3)
+                                    cu = round((el / 3600.0) * self.session._cu_per_hour(), 6)
+                                    if status_str in ("cancelled", "canceled"):
+                                        updated = self.db.update_job_status(
+                                            job_id,
+                                            "canceled",
+                                            error_message=f"ComfyUI execution {status_str}",
+                                            finished_at=fin,
+                                            elapsed_s=el,
+                                            est_cu=cu,
+                                        )
+                                        self.mark_db_dirty()
+                                        await self._finish_job(updated, "canceled")
+                                    else:
+                                        err_txt = (
+                                            json.dumps(st)[:500]
+                                            if status_str == "failed"
+                                            else f"ComfyUI execution {status_str}"
+                                        )
+                                        updated = self.db.update_job_status(
+                                            job_id,
+                                            "failed",
+                                            error_message=err_txt,
+                                            finished_at=fin,
+                                            elapsed_s=el,
+                                            est_cu=cu,
+                                        )
+                                        self.mark_db_dirty()
+                                        self._publish_job_event(updated, "failed")
+                                    return
+
+                                # Tradeoff: when ComfyUI provides a non-empty `status` dict, require `completed is True`
+                                # (with a non-failure `status_str`) or `completed is None` + `status_str == "success"` so
+                                # explicit `completed=False` streaming partial `outputs` never truncate archiving; empty
+                                # `"status": {}`, normalized non-dict `status`, and legacy responses without `status`
+                                # intentionally share the `outputs`-only fallback (matching `packages/colab/setup.py`).
+                                completed_flag = st.get("completed")
+                                is_archive_ready = (
+                                    (
+                                        (
+                                            completed_flag is True
+                                            and status_str not in ("error", "interrupted", "cancelled", "canceled", "failed")
+                                        )
+                                        or (completed_flag is None and status_str == "success")
+                                    )
+                                    if st
+                                    else bool(item.get("outputs"))
+                                )
+                                if is_archive_ready:
                                     old_text = str(dec_job.get("prompt_text") or "")
                                     raw_pt, enh_txt, warn_msg = _archive_prompts(prompt_to_send, item, old_text)
                                     arch_kwargs: dict[str, Any] = {
@@ -3807,12 +4113,49 @@ class JobManager:
                                                     self.mark_db_dirty()
                                                     self._publish_job_event(updated, "interrupted")
                                                 return
+                                            h2_item = h2.get(comfy_pid)
+                                            h2_st = h2_item.get("status") if isinstance(h2_item, dict) else None
+                                            h2_st_dict = h2_st if isinstance(h2_st, dict) else {}
+                                            h2_str = str(h2_st_dict.get("status_str") or "").lower()
+                                            h2_comp = h2_st_dict.get("completed")
+                                            h2_terminal_or_ready = isinstance(h2_item, dict) and (
+                                                h2_str in ("error", "interrupted", "cancelled", "canceled", "failed")
+                                                or (
+                                                    (
+                                                        (
+                                                            h2_comp is True
+                                                            and h2_str not in ("error", "interrupted", "cancelled", "canceled", "failed")
+                                                        )
+                                                        or (h2_comp is None and h2_str == "success")
+                                                    )
+                                                    if h2_st_dict
+                                                    else bool(h2_item.get("outputs"))
+                                                )
+                                            )
+                                            if not h2_terminal_or_ready:
+                                                if job_id in self._canceled_jobs or self._vm_epoch != start_epoch:
+                                                    return
+                                                fin = self.session.clock()
+                                                el = round(max(0.0, fin - start_time), 3)
+                                                cu = round((el / 3600.0) * self.session._cu_per_hour(), 6)
+                                                updated = self.db.update_job_status(
+                                                    job_id,
+                                                    "failed",
+                                                    error_message=f"ComfyUI prompt exited queue without completion status ({h2_str or 'incomplete'})",
+                                                    finished_at=fin,
+                                                    elapsed_s=el,
+                                                    est_cu=cu,
+                                                )
+                                                self.mark_db_dirty()
+                                                self._publish_job_event(updated, "failed")
+                                                return
                                 else:
                                     missing_from_queue_streak = 0
                     except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
                         pass
         finally:
             self._active_job_id = None
+            self._interrupt_sent_jobs.discard(job_id)
             if self._vm_epoch == start_epoch:
                 self.session.work_finished(saved=saved)
             if is_vault:
@@ -3891,6 +4234,8 @@ class JobManager:
                                      and (pid in self._unsaved or pid in self._direct_prompts
                                           or existing["error_message"] == "gate restarted")):
                     continue
+                # Tradeoff: unscoped background `/history` recovery intentionally enforces strict `completed is True`
+                # and `status_str in ("success", None)` so external incomplete entries are never auto-ingested.
                 status = item.get("status")
                 if not isinstance(status, dict) or status.get("completed") is not True:
                     if isinstance(status, dict) and status.get("status_str") == "error":

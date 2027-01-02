@@ -4360,7 +4360,7 @@
         kind = "combo";
         defaultVal = "clip_by_clip";
         options = { values: ["clip_by_clip", "full"] };
-      } else if (widgetName === "start_time" || widgetName === "end_time") {
+      } else if ((widgetName === "start_time" || widgetName === "end_time") && !/秒|\bsec|[(\uff08]\s*s\s*[)\uff09]/i.test(rawLbl)) {
         kind = "text";
         defaultVal = widgetName === "start_time" ? "0:00" : "0:30";
       } else if (widgetName === "choice" || widgetName === "choice_1" || widgetName === "choice_2") {
@@ -4379,16 +4379,25 @@
           defaultVal = options.values[0];
         }
       } else if (
+        // Tradeoff: fallback boolean regex targets promoted profile labels before the iframe canvas loads;
+        // once `bridge.readPromotedInputs` is live, authoritative LiteGraph widget types take over.
         widgetName === "switch" ||
         widgetName === "switch_1" ||
-        (/润色|扩写|增强|enhancer|refine|自定义|4步|4-step|加速\s*lora|生成模式/i.test(rawLbl) && !["choice", "stage_1"].includes(widgetName))
+        (/润色|扩写|增强|enhancer|refine|自定义|4步|4-step|8步|8-step|加速\s*lora|生成模式|精修|self-correction|题材|分类|classifier|启用.*风格|启用.*lora|enable.*lora|裁切|裁剪|trim|分块|split_latent/i.test(rawLbl) &&
+          !["choice", "stage_1", "width", "height", "resize_type.width", "resize_type.height_1", "denoise", "steps", "length", "batch_size", "strength", "strength_model", "strength_model_1", "resolution", "fps", "frame_rate", "duration", "start_index", "start_time", "block_num", "context_length"].includes(widgetName) &&
+          !/^strength_model/i.test(String(widgetName || "")) &&
+          !(/^value(_\d+)?$/i.test(String(widgetName || "")) && /秒|时长|duration|步数|steps|帧|frames|宽|高|width|height|强度|strength/i.test(rawLbl)))
       ) {
         kind = "boolean";
-        const isEnh = !/自定义|尺寸|size|\bslg\b|生成模式|4步|4-step|lora/i.test(rawLbl) && (/润色|扩写|增强|enhancer|refine|\bpe\b/i.test(rawLbl) || (widgetName === "switch" && (!rawLbl || rawLbl.toLowerCase() === "switch")));
+        const isEnh = !/自定义|尺寸|size|\bslg\b|生成模式|4步|4-step|8步|8-step|精修|self-correction|题材|分类|classifier|裁切|裁剪|trim|分块|split_latent|lora/i.test(rawLbl) && (/润色|扩写|增强|enhancer|refine|\bpe\b/i.test(rawLbl) || (widgetName === "switch" && (!rawLbl || rawLbl.toLowerCase() === "switch")));
         if (isEnh && st.enhancerPref !== null) {
           defaultVal = st.enhancerPref;
+        } else if (/自定义|custom|启用.*风格|启用.*lora|enable.*lora|裁切|裁剪|trim|分块|split_latent/i.test(rawLbl)) {
+          defaultVal = false;
+        } else if (/精修|self-correction/i.test(rawLbl)) {
+          defaultVal = /edit|i2i/i.test(String(wf?.id || ""));
         } else {
-          defaultVal = !/自定义|custom/i.test(rawLbl) && (widgetName !== "switch" || isEnh);
+          defaultVal = widgetName !== "switch" || isEnh;
         }
       } else if (widgetName === "aspect_ratio") {
         kind = "combo";
@@ -4411,13 +4420,14 @@
         kind = "seed";
         defaultVal = 573390858548243;
       } else if (
-        ["width", "height", "resize_type.width", "resize_type.height_1", "denoise", "steps", "length", "batch_size", "strength", "resolution", "fps", "frame_rate", "duration", "start_index", "block_num", "context_length", "value_1", "value_2", "value_3", "value_4", "value_5"].includes(widgetName) ||
-        (widgetName === "value" && /秒|时长|duration|步数|steps|帧|frames|宽|高|width|height/i.test(rawLbl))
+        ["width", "height", "resize_type.width", "resize_type.height_1", "denoise", "steps", "length", "batch_size", "strength", "strength_model", "strength_model_1", "resolution", "fps", "frame_rate", "duration", "start_index", "start_time", "block_num", "context_length", "value_1", "value_2", "value_3", "value_4", "value_5"].includes(widgetName) ||
+        /^strength_model/i.test(String(widgetName || "")) ||
+        (/^value(_\d+)?$/i.test(String(widgetName || "")) && /秒|时长|duration|步数|steps|帧|frames|宽|高|width|height|强度|strength/i.test(rawLbl))
       ) {
         kind = "number";
         const isW = widgetName === "width" || widgetName === "resize_type.width" || /宽|width/i.test(rawLbl);
         const isH = widgetName === "height" || widgetName === "resize_type.height_1" || /高|height/i.test(rawLbl);
-        const isDur = /秒|时长|duration/i.test(rawLbl) || (widgetName === "value_1" && isVideoWf && !isH);
+        const isDur = (/秒|时长|duration/i.test(rawLbl) && widgetName !== "start_time" && widgetName !== "start_index") || (widgetName === "value_1" && isVideoWf && !isH);
         const isFps = widgetName === "fps" || widgetName === "frame_rate" || /流畅度|帧率|\bfps\b/i.test(rawLbl);
         if (isW) defaultVal = wf.hy15?.width ?? (isVideoWf ? 832 : 1024);
         else if (isH) defaultVal = wf.hy15?.height ?? (isVideoWf ? 480 : 1024);
@@ -4425,7 +4435,10 @@
         else if (isFps) defaultVal = 24;
         else if (widgetName === "denoise") defaultVal = 0.75;
         else if (widgetName === "strength") defaultVal = 0.85;
-        else if (widgetName === "start_index") defaultVal = 0;
+        else if (/^strength_model/i.test(String(widgetName || ""))) {
+          defaultVal = /参考|reference/i.test(rawLbl) ? 1 : 0.8;
+          options = { min: 0, max: 2, step: 0.05 };
+        } else if (widgetName === "start_index" || widgetName === "start_time") defaultVal = 0;
         else if (widgetName === "block_num") defaultVal = effGpu === "L4" ? 4 : 0;
         else if (widgetName === "context_length") defaultVal = 22;
         else if (isDur) defaultVal = 5;
@@ -5333,11 +5346,13 @@
     if (rerender) renderEasyControls();
   }
 
+  // Tradeoff: Easy Mode form grouping intentionally uses profile-agnostic label/widget-name semantics rather than
+  // live API graph topology or hardcoded node IDs so fallback forms render immediately before the iframe canvas loads.
   function isEnhancerWidget(w) {
     if (!w || w.kind !== "boolean") return false;
     if (Number(w.nodeId) === 9101 && w.widgetName === "enhance") return true;
     const lbl = String(w.label || "");
-    if (/自定义|尺寸|size|\bslg\b|生成模式|4步|4-step|lora/i.test(lbl)) return false;
+    if (/自定义|尺寸|size|\bslg\b|生成模式|4步|4-step|8步|8-step|精修|self-correction|题材|分类|classifier|裁切|裁剪|trim|分块|split_latent|lora/i.test(lbl)) return false;
     if (/润色|扩写|增强|enhancer|refine|\bpe\b/i.test(lbl)) return true;
     return w.requestedName === "switch" && (!lbl || lbl.toLowerCase() === "switch");
   }
@@ -6396,6 +6411,69 @@
     </div>`;
   }
 
+  function isEnhancerSubordinateWidget(w) {
+    if (!w || w.kind !== "boolean" || isEnhancerWidget(w)) return false;
+    return /题材.*润色|分类.*润色|润色.*(?:题材|分类|风格)|prompt.*classifier|enable.*classifier/i.test(String(w.label || ""));
+  }
+
+  function isLoraToggleParentWidget(w) {
+    if (!w || w.kind !== "boolean" || isEnhancerWidget(w) || isTurboModeBoolWidget(w)) return false;
+    return /启用.*(?:风格|lora)|enable.*lora/i.test(String(w.label || ""));
+  }
+
+  function isLoraStrengthChildWidget(w) {
+    if (!w || w.kind !== "number") return false;
+    const lbl = String(w.label || "");
+    const req = String(w.requestedName || w.widgetName || "");
+    if (/参考.*强度|reference.*strength/i.test(lbl)) return false;
+    return /lora.*强度|风格.*强度|lora.*strength/i.test(lbl) || /^strength_model/i.test(req);
+  }
+
+  function isVideoTrimParentWidget(w) {
+    if (!w || w.kind !== "boolean" || isEnhancerWidget(w)) return false;
+    return /裁切.*片段|裁剪.*片段|截取.*片段|trim.*video/i.test(String(w.label || ""));
+  }
+
+  function isVideoTrimChildWidget(w) {
+    if (!w || w.kind !== "number") return false;
+    const req = String(w.requestedName || w.widgetName || "");
+    const lbl = String(w.label || "");
+    if (/音|乐|audio|music/i.test(lbl)) return false;
+    if (["start_time", "start_index"].includes(req) && /起始|裁剪|裁切|截取|trim|start/i.test(lbl)) return true;
+    return req === "duration" && /截取|裁剪|裁切|trim/i.test(lbl);
+  }
+
+  function resolveParentChildControlGroups(enhancerWidget, otherWidgets, hasAudioSpec) {
+    // Tradeoff: each workflow promotes at most one style-LoRA toggle and at most one video-trim toggle (mutually
+    // exclusive with `!hasAudioSpec` so audio waveform `start_time` fields are never absorbed into `video_trim`).
+    const list = Array.isArray(otherWidgets) ? otherWidgets : [];
+    const enhChildren = enhancerWidget ? list.filter(isEnhancerSubordinateWidget) : [];
+    const childrenByParent = new Map();
+    const subordinateSet = new Set(enhChildren);
+
+    const loraParent = list.find(isLoraToggleParentWidget) || null;
+    if (loraParent) {
+      const loraChildren = list.filter((w) => w !== loraParent && !subordinateSet.has(w) && isLoraStrengthChildWidget(w));
+      if (loraChildren.length > 0) {
+        childrenByParent.set(loraParent, { kind: "lora_strength", children: loraChildren });
+        for (const c of loraChildren) subordinateSet.add(c);
+      }
+    }
+
+    if (!hasAudioSpec) {
+      const trimParent = list.find(isVideoTrimParentWidget) || null;
+      if (trimParent) {
+        const trimChildren = list.filter((w) => w !== trimParent && !subordinateSet.has(w) && isVideoTrimChildWidget(w));
+        if (trimChildren.length > 0) {
+          childrenByParent.set(trimParent, { kind: "video_trim", children: trimChildren });
+          for (const c of trimChildren) subordinateSet.add(c);
+        }
+      }
+    }
+
+    return { enhChildren, childrenByParent, subordinateSet };
+  }
+
   function renderEasyControls() {
     const formEl = $("easy-form-scroll");
     if (!formEl) return;
@@ -6593,6 +6671,25 @@
     }
 
     // 2. Main Prompt + Optional Auto-Polish Switch + Active Reference Quick-Insert Tags
+    const { enhChildren, childrenByParent, subordinateSet } = resolveParentChildControlGroups(
+      enhancerWidget,
+      otherWidgets,
+      Boolean(audioSpec)
+    );
+    const enhSubTreeHtml = (enhancerWidget && Boolean(enhancerWidget.value) && enhChildren.length > 0)
+      ? `<div class="easy-sub-tree" data-sub-of="${esc(`${enhancerWidget.nodeId}:${enhancerWidget.widgetName}`)}">${enhChildren.map((cw) => {
+          const cKey = `${cw.nodeId}:${cw.widgetName}`;
+          const cLbl = cleanEasyLabel(cw.label, cw);
+          return `
+            <div class="easy-field-head">
+              <span class="easy-lbl">${esc(cLbl)}</span>
+              <button type="button" class="easy-switch-btn" data-bool-key="${esc(cKey)}" role="switch" aria-label="${esc(cLbl)}" aria-checked="${Boolean(cw.value)}">
+                <span class="easy-switch-track ${cw.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
+              </button>
+            </div>
+          `;
+        }).join("")}</div>`
+      : "";
     if (mainPrompt) {
       const enhHtml = enhancerWidget ? `
         <button type="button" class="easy-switch-btn" id="easy-enh-btn" role="switch" aria-checked="${Boolean(enhancerWidget.value)}">
@@ -6624,6 +6721,7 @@
           ${refTagsBarHtml}
           <textarea id="easy-main-prompt" class="easy-textarea" rows="${h3?.cont ? 2 : 4}" placeholder="${placeholder}">${esc(mainPrompt.value ?? "")}</textarea>
           ${enhHintHtml}
+          ${enhSubTreeHtml}
         </div>
       `);
     } else if (enhancerWidget) {
@@ -6635,6 +6733,7 @@
               <span class="easy-switch-track ${enhancerWidget.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
             </button>
           </div>
+          ${enhSubTreeHtml}
         </div>
       `);
     }
@@ -6674,7 +6773,7 @@
     if (hySpec && !pairedSet.size) htmlParts.push(clarityHtml(getDimensionClarityTiers(true, 16, hySpec), hyTier));
 
     for (const w of otherWidgets) {
-      if (segSkip.has(w)) continue;
+      if (segSkip.has(w) || subordinateSet.has(w)) continue;
       const wkey = `${w.nodeId}:${w.widgetName}`;
       const cleanLbl = cleanEasyLabel(w.label, w);
 
@@ -6970,6 +7069,64 @@
       const targetBucket = isSecondaryMoreSettingWidget(w) ? advParts : htmlParts;
 
       if (w.kind === "boolean") {
+        const subGroup = childrenByParent.get(w) || null;
+        let subTreeHtml = "";
+        if (subGroup && Boolean(w.value)) {
+          if (subGroup.kind === "lora_strength") {
+            subTreeHtml = `<div class="easy-sub-tree" data-sub-of="${esc(wkey)}">${subGroup.children.map((cw) => {
+              const cKey = `${cw.nodeId}:${cw.widgetName}`;
+              const cDomId = `easy-lora-${cKey.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+              const cLbl = cleanEasyLabel(cw.label, cw);
+              const rawVal = cw.value;
+              const hasRaw = rawVal !== null && rawVal !== undefined && String(rawVal).trim() !== "";
+              const rawNum = hasRaw ? Number(rawVal) : NaN;
+              // Tradeoff: clamp the interactive slider track to [0, 2] for fine 0.05 control even when upstream
+              // nodes declare broad max caps (e.g. 100), while preserving any existing out-of-range value via minV/maxV.
+              const baseMin = Number.isFinite(cw.options?.min) ? Math.max(0, cw.options.min) : 0;
+              const baseMax = Number.isFinite(cw.options?.max) ? Math.min(2, cw.options.max) : 1.5;
+              const rawStep = Number.isFinite(cw.options?.step) && cw.options.step > 0 ? cw.options.step : 0.05;
+              const curFloat = Number.isFinite(rawNum) ? rawNum : 0.8;
+              const minV = Math.min(baseMin, curFloat);
+              const maxV = Math.max(baseMax, curFloat);
+              const stepDecimals = String(rawStep).includes(".") ? String(rawStep).split(".")[1].length : 0;
+              const valDecimals = String(curFloat).includes(".") ? String(curFloat).split(".")[1].length : 0;
+              const dispDecimals = Math.min(6, Math.max(2, stepDecimals, valDecimals));
+              const misaligned = Math.abs(Math.round((curFloat - minV) / rawStep) * rawStep + minV - curFloat) > 1e-6;
+              const stepV = misaligned ? Number((10 ** -dispDecimals).toFixed(dispDecimals)) : rawStep;
+              return `
+                <div class="easy-field">
+                  <div class="easy-field-head">
+                    <label class="easy-lbl" for="${esc(cDomId)}">${esc(cLbl)}</label>
+                    <span data-lora-readout="${esc(cKey)}" style="font:700 12px var(--mono);color:var(--y)">${curFloat.toFixed(dispDecimals)}</span>
+                  </div>
+                  <input type="range" id="${esc(cDomId)}" aria-label="${esc(cLbl)}" class="easy-range-slider" data-lora-slider="${esc(cKey)}" min="${minV}" max="${maxV}" step="${stepV}" value="${curFloat}">
+                </div>
+              `;
+            }).join("")}</div>`;
+          } else if (subGroup.kind === "video_trim") {
+            // Tradeoff: upstream `Video Slice` accepts open-ended float seconds without the preview demo's 60s/600s cap,
+            // and treats `duration = 0` as slicing to the end of the video; allow `>= 0` while rolling back negatives/blanks.
+            const innerFields = subGroup.children.map((cw) => {
+              const cKey = `${cw.nodeId}:${cw.widgetName}`;
+              const cDomId = `easy-trim-${cKey.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+              const cLbl = cleanEasyLabel(cw.label, cw);
+              const reqName = String(cw.requestedName || cw.widgetName || "");
+              const isStart = ["start_time", "start_index"].includes(reqName);
+              const defV = isStart ? 0 : 5;
+              const minAttr = Number.isFinite(cw.options?.min) ? Math.max(0, cw.options.min) : 0;
+              const stepAttr = cw.options?.step || (reqName === "start_index" ? 1 : 0.5);
+              return `
+                <div class="easy-field">
+                  <label class="easy-lbl" for="${esc(cDomId)}">${esc(cLbl)}</label>
+                  <input type="number" id="${esc(cDomId)}" aria-label="${esc(cLbl)}" class="easy-input" data-trim-child="1" data-wkey="${esc(cKey)}" value="${esc(cw.value ?? defV)}" step="${stepAttr}" min="${minAttr}" ${cw.options?.max != null ? `max="${cw.options.max}"` : ""}>
+                </div>
+              `;
+            }).join("");
+            subTreeHtml = `<div class="easy-sub-tree" data-sub-of="${esc(wkey)}">${
+              subGroup.children.length === 2 ? `<div class="easy-num-pair">${innerFields}</div>` : innerFields
+            }</div>`;
+          }
+        }
         targetBucket.push(`
           <div class="easy-field">
             <div class="easy-field-head">
@@ -6978,6 +7135,7 @@
                 <span class="easy-switch-track ${w.value ? "on" : ""}"><span class="easy-switch-thumb"></span></span>
               </button>
             </div>
+            ${subTreeHtml}
           </div>
         `);
       } else if (isVideoDecoderWidget(w) && Array.isArray(w.options.values) && w.options.values.length > 0) {
@@ -7409,6 +7567,26 @@
       };
     });
 
+    formEl.querySelectorAll("[data-lora-slider]").forEach((rng) => {
+      const syncLoraSlider = () => {
+        const w = findByKey(rng.dataset.loraSlider);
+        if (!w) return;
+        const v = Number(rng.value);
+        if (!Number.isFinite(v)) return;
+        const stepStr = String(rng.step || "0.05");
+        const dec = Math.min(6, Math.max(2, stepStr.includes(".") ? stepStr.split(".")[1].length : 2));
+        const nextVal = Number(v.toFixed(dec));
+        const fmtTxt = nextVal.toFixed(dec);
+        const k = cssEsc(rng.dataset.loraSlider);
+        const ro = formEl.querySelector(`[data-lora-readout="${k}"]`);
+        if (w.value === nextVal && (!ro || ro.textContent === fmtTxt)) return;
+        if (ro) ro.textContent = fmtTxt;
+        setWidgetVal(w, nextVal, false);
+      };
+      rng.oninput = syncLoraSlider;
+      rng.onchange = syncLoraSlider;
+    });
+
     formEl.querySelectorAll("[data-mp-key]").forEach((pill) => {
       pill.onclick = () => {
         const w = findByKey(pill.dataset.mpKey);
@@ -7487,21 +7665,36 @@
       inp.onchange = () => {
         const w = findByKey(inp.dataset.wkey);
         if (!w) return;
+        const rawTrim = String(inp.value ?? "").trim();
         const n = Number(inp.value);
-        if (hySpec && (inp.value === "" || (inp.checkValidity && !inp.checkValidity()))) {
-          inp.value = String(w.value);
+        const minAttr = inp.min !== "" && inp.min != null ? Number(inp.min) : -Infinity;
+        const maxAttr = inp.max !== "" && inp.max != null ? Number(inp.max) : Infinity;
+        const outOfRange = (Number.isFinite(minAttr) && n < minAttr - 1e-9) || (Number.isFinite(maxAttr) && n > maxAttr + 1e-9);
+        const isTrimChild = inp.dataset.trimChild === "1";
+        const isStartIdx = isTrimChild && String(w.requestedName || w.widgetName || "") === "start_index";
+        const invalidVal = rawTrim === "" || !Number.isFinite(n) || outOfRange ||
+          (isStartIdx && !Number.isInteger(n)) ||
+          (!isTrimChild && inp.checkValidity && !inp.checkValidity());
+        if ((hySpec || st.h3 || isTrimChild) && invalidVal) {
+          inp.value = String(w.value ?? "");
+          if (!isTrimChild) syncMpUi(w.value);
           return;
         }
-        if (!Number.isNaN(n)) {
-          syncMpUi(n);
-          if (inp.dataset.dimCustom === "1") {
-            st.dimFollowRef[curWf?.id || st.activeWorkflowId || ""] = false;
-            if (hySpec) {
-              hy.custom[hySpec.resolution] = [w === widthW ? n : widthW.value, w === heightW ? n : heightW.value];
-            }
-          }
-          setWidgetVal(w, n, inp.dataset.rerenderChange === "1");
+        // Tradeoff note: plain workflows enforce declared min/max bounds (outOfRange) while omitting
+        // browser stepMismatch (checkValidity) so coarse upstream widget step hints never block valid decimals.
+        if (rawTrim === "" || !Number.isFinite(n) || outOfRange) {
+          inp.value = String(w.value ?? "");
+          syncMpUi(w.value);
+          return;
         }
+        syncMpUi(n);
+        if (inp.dataset.dimCustom === "1") {
+          st.dimFollowRef[curWf?.id || st.activeWorkflowId || ""] = false;
+          if (hySpec) {
+            hy.custom[hySpec.resolution] = [w === widthW ? n : widthW.value, w === heightW ? n : heightW.value];
+          }
+        }
+        setWidgetVal(w, n, inp.dataset.rerenderChange === "1");
       };
     });
 
@@ -8059,6 +8252,12 @@
             if (r !== null) return r;
           }
         }
+        if (String(node.class_type || "").toLowerCase() === "reroute") {
+          for (const childVal of Object.values(inps)) {
+            const r = resolvePromptBool(promptDict, childVal, depth + 1);
+            if (r !== null) return r;
+          }
+        }
       }
     }
     return null;
@@ -8076,6 +8275,7 @@
       const ct = String(node.class_type || "");
       const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
       if (/switch/i.test(ct) && ("on_true" in inps || "on_false" in inps)) {
+        // Tradeoff: `resolvePromptBool` is non-mutually-recursive with its own `depth > 8` cap, keeping a full boolean budget.
         const sw = resolvePromptBool(promptDict, inps.switch);
         if (sw === true) return resolvePromptInt(promptDict, inps.on_true, depth + 1);
         if (sw === false) return resolvePromptInt(promptDict, inps.on_false, depth + 1);
@@ -8090,17 +8290,103 @@
     return null;
   }
 
-  function promptInputTracesToEnhancer(promptDict, val, depth = 0) {
-    if (depth > 8 || !Array.isArray(val) || val.length < 1 || !promptDict) return false;
-    const node = promptDict[String(val[0])];
-    if (!node || typeof node !== "object") return false;
-    const ct = String(node.class_type || "");
-    if (/textgenerate|jsonextract/i.test(ct)) return true;
-    const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
-    for (const childVal of Object.values(inps)) {
-      if (promptInputTracesToEnhancer(promptDict, childVal, depth + 1)) return true;
+  // Tradeoff: substring boundary tokens mirror `queue.py:_NON_PROMPT_ENHANCER_BOUNDARY_RE` to catch custom encode/decode/sampler/latent variants.
+  const NON_PROMPT_ENHANCER_BOUNDARY_RE =
+    /sampler|textencode|conditioning|startloop|endloop|loadimage|loadvideo|vaeencode|vaedecode|interleavedecode|latent|loader|lora|saveimage|savevideo|createvideo|videocombine|numberconvert|mathexpression/i;
+
+  function isStaticBoolSwitchSource(promptDict, swVal, depth = 0) {
+    if (depth > 8 || !promptDict) return false;
+    if (typeof swVal === "boolean") return true;
+    if (typeof swVal === "string" && ["true", "false", "1", "0", "yes", "no", "on", "off"].includes(swVal.trim().toLowerCase())) {
+      return true;
+    }
+    if (Array.isArray(swVal) && swVal.length >= 1) {
+      const src = promptDict[String(swVal[0])];
+      if (src && typeof src === "object") {
+        const sct = String(src.class_type || "").toLowerCase();
+        const sinps = src.inputs && typeof src.inputs === "object" ? src.inputs : {};
+        if (["primitiveboolean", "boolean", "bool"].includes(sct) && Object.prototype.hasOwnProperty.call(sinps, "value")) {
+          if (Object.entries(sinps).some(([k, v]) => k !== "value" && Array.isArray(v))) return false;
+          return isStaticBoolSwitchSource(promptDict, sinps.value, depth + 1);
+        }
+        if (sct === "reroute") {
+          const vals = Object.values(sinps);
+          return vals.length > 0 && vals.some((v) => isStaticBoolSwitchSource(promptDict, v, depth + 1));
+        }
+      }
     }
     return false;
+  }
+
+  function promptInputTracesToEnhancer(promptDict, val) {
+    if (!Array.isArray(val) || val.length < 1 || !promptDict) return false;
+    const stack = [String(val[0])];
+    const visited = new Set();
+    while (stack.length > 0) {
+      const nid = stack.pop();
+      if (visited.has(nid)) continue;
+      visited.add(nid);
+      const node = promptDict[nid];
+      if (!node || typeof node !== "object") continue;
+      const ct = String(node.class_type || "");
+      if (/textgenerate|jsonextract/i.test(ct)) return true;
+      // Stop at non-prompt boundaries so loop/sampling switches (e.g. SenseNova Keep Sample) never misclassify as PE.
+      if (NON_PROMPT_ENHANCER_BOUNDARY_RE.test(ct)) continue;
+      const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
+      const iterVals = /switch/i.test(ct)
+        ? [inps.on_true, inps.on_false]
+        : Object.values(inps);
+      for (const childVal of iterVals) {
+        if (Array.isArray(childVal) && childVal.length >= 1) {
+          stack.push(String(childVal[0]));
+        }
+      }
+    }
+    return false;
+  }
+
+  function collectEnhancerSwitchIds(promptDict) {
+    const candidates = new Set();
+    if (!promptDict || typeof promptDict !== "object") return candidates;
+    for (const [nid, node] of Object.entries(promptDict)) {
+      if (!node || typeof node !== "object") continue;
+      const ct = String(node.class_type || "");
+      const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : null;
+      if (!/switch/i.test(ct) || !inps) continue;
+      if (inps.on_true === undefined || inps.on_true === null || inps.on_false === undefined || inps.on_false === null) continue;
+      if (!isStaticBoolSwitchSource(promptDict, inps.switch)) continue;
+      if (!promptInputTracesToEnhancer(promptDict, inps.on_true)) continue;
+      if (promptInputTracesToEnhancer(promptDict, inps.on_false)) continue;
+      candidates.add(String(nid));
+    }
+    if (candidates.size <= 1) return candidates;
+    // Tradeoff: valid ComfyUI pure-text subgraphs are acyclic DAGs (loops cross StartLoop/EndLoop boundaries)
+    // and subordinate switches sit strictly inside their outer master switch's `on_true` subgraph.
+    const nested = new Set();
+    for (const outerId of candidates) {
+      const start = promptDict[outerId]?.inputs?.on_true;
+      const stack = Array.isArray(start) && start.length >= 1 ? [String(start[0])] : [];
+      const visited = new Set();
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (visited.has(cur) || cur === outerId) continue;
+        visited.add(cur);
+        if (candidates.has(cur)) nested.add(cur);
+        const curNode = promptDict[cur];
+        if (!curNode || typeof curNode !== "object") continue;
+        const curCt = String(curNode.class_type || "");
+        if (NON_PROMPT_ENHANCER_BOUNDARY_RE.test(curCt)) continue;
+        const curInps = curNode.inputs && typeof curNode.inputs === "object" ? curNode.inputs : {};
+        const iterVals = /switch/i.test(curCt)
+          ? [curInps.on_true, curInps.on_false]
+          : Object.values(curInps);
+        for (const cv of iterVals) {
+          if (Array.isArray(cv) && cv.length >= 1) stack.push(String(cv[0]));
+        }
+      }
+    }
+    for (const id of nested) candidates.delete(id);
+    return candidates;
   }
 
   function isActualSamplerClass(classType, inputs) {
@@ -8151,6 +8437,7 @@
       .filter(([, n]) => /^(PreviewImage|PreviewAny|ImageCompare)$/i.test(String(n.class_type || "")))
       .map(([k]) => String(k));
     const seeds = saveSinks.length > 0 ? saveSinks : (previewSinks.length > 0 ? previewSinks : allIds);
+    const enhancerSwitchIds = opts.disableEnhancer ? collectEnhancerSwitchIds(promptDict) : null;
     const active = new Set();
     const stack = [...seeds];
     while (stack.length > 0) {
@@ -8163,7 +8450,7 @@
       const inps = node.inputs && typeof node.inputs === "object" ? node.inputs : {};
       if (/switch/i.test(ct) && ("on_true" in inps || "on_false" in inps)) {
         let sw = resolvePromptBool(promptDict, inps.switch);
-        if (opts.disableEnhancer && promptInputTracesToEnhancer(promptDict, inps.on_true)) {
+        if (enhancerSwitchIds && enhancerSwitchIds.has(nid)) {
           sw = false;
         }
         const keysToWalk = sw === true
@@ -8294,11 +8581,16 @@
         }
       }
 
-      if (/textgenerate|jsonextract/i.test(ct) || (ct === "KitH3Prompt" && resolvePromptBool(promptDict, inps.enhance))) {
+      // Tradeoff: `KitH3Prompt` is registered with exact class name in `h3_prompt.py`; unresolved dynamic `enhance`
+      // links conservatively omit pre-showing `prompt_llm` rather than guessing runtime expansion state.
+      if (
+        /textgenerate|jsonextract/i.test(ct) ||
+        (ct === "KitH3Prompt" && !opts.disableEnhancer && resolvePromptBool(promptDict, inps.enhance))
+      ) {
         llmIds.push(nid);
       } else if (/SDPose|RTDETR|DWPreprocessor|DepthAnything|Canny/i.test(ct)) {
         ctrlIds.push(nid);
-      } else if (/^(VAEDecode|VAEDecodeTiled|VAEDecodeAudio|CreateVideo|SaveVideo|SaveImage|SaveImageAdvanced|SaveAnimatedWEBP|SaveAnimatedPNG|VHS_VideoCombine|MiniMaxH3MotionContextDiskFinalDecode)$/i.test(ct)) {
+      } else if (/^(VAEDecode|VAEDecodeTiled|VAEDecodeAudio|SenseNovaInterleaveDecode|CreateVideo|SaveVideo|SaveImage|SaveImageAdvanced|SaveAnimatedWEBP|SaveAnimatedPNG|VHS_VideoCombine|MiniMaxH3MotionContextDiskFinalDecode)$/i.test(ct)) {
         decodeIds.push(nid);
       } else if (/^(CLIPTextEncode|TextEncodeQwenImage21|MiniMaxH3ImageConditioning|MiniMaxH3ReferenceToVideo|MiniMaxH3ImageToVideo|MiniMaxH3FunControlNetApply|ControlNetApply|ControlNetApplyAdvanced|LTXVConditioning|LTXVImgToVideo|Wan22ImageToVideoLatent|VAEEncode|VAEEncodeTiled)$/i.test(ct)) {
         encodeIds.push(nid);
@@ -8307,7 +8599,9 @@
 
     const stages = [];
     const nodeStageMap = {};
-    if (llmIds.length > 0 && !opts.disableEnhancer) {
+    // Switched LLM branches are already pruned from `activeSet` when `opts.disableEnhancer` is true, and H3
+    // `KitH3Prompt` checks `!opts.disableEnhancer` above; any unswitched active LLM node still runs and stays shown.
+    if (llmIds.length > 0) {
       for (const id of llmIds) nodeStageMap[id] = "prompt_llm";
       stages.push({
         key: "prompt_llm",
