@@ -146,14 +146,22 @@ def test_plan_contains_comfy_passthrough_and_dedups_models():
     core = {m["id"] for m in plan["models"] if m["core"]}
     assert {"sft-bf16", "te-int8", "vae", "deband-l37-41", "akhaliq-4step-v2"} <= core
     assert all(m["core"] for m in plan["models"])  # nothing non-core is downloaded unless asked for
-    assert "chinoll-edit-patch" not in {m["id"] for m in plan["models"]}  # optional workflow not selected
+    assert "chinoll-edit-patch" not in {m["id"] for m in plan["models"]}  # optional workflow weights stay deferred
     assert plan["on_demand"] == {}
-    assert plan["custom_nodes"] == []
+    assert [n["id"] for n in plan["custom_nodes"]] == ["moss-image-edit"]  # Python node plugin pre-installed before ComfyUI starts
+    assert build_plan(p, s, [])["custom_nodes"] == plan["custom_nodes"]  # empty workflow list matches None default boot
     assert plan["model_aliases"]["qwen3.5_9b_w4a8_gptq.safetensors"] == "qwen3.5_9b_int8_convrot.safetensors"
     assert plan["model_aliases"]["darask0_moss_sft_4step_dmad_lora.safetensors"] == "moss_image_sft_4step_v2.0.safetensors"
     plan2 = build_plan(p, s, ["kijai-4step"])
     assert {w["id"] for w in plan2["workflows"]} == {"kijai-4step", "matlowai-presets"}
     assert "kijai-4step-v2" in {m["id"] for m in plan2["models"]}
+    assert plan2["custom_nodes"] == []
+    assert plan2["on_demand"] == {}
+
+    fk = load_profile(EXAMPLES_DIR / "flux-klein-9b")
+    fk_plan = build_plan(fk, s, actual_accelerator="L4")
+    gated_ids = {m["id"] for m in fk_plan["models"] if m.get("gated")}
+    assert "flux2-klein-base-9b-fp8" in gated_ids
 
 
 def test_workflow_file_and_loras(tmp_path):

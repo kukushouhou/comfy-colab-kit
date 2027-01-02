@@ -52,6 +52,7 @@ class Model:
     sha256: str | None = None
     license: str = ""
     core: bool = False
+    gated: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,15 +102,21 @@ class Workflow:
 
     def app_fields(self, hy15: dict | None, *, include_mode: bool = True, enhancer: dict | None = None) -> dict:
         inputs = [list(x) for x in self.app_inputs]
+        outputs = list(self.app_outputs)
         if h3.uses_prompt_node(self.id, inputs):
             # The schema also allows "9101". The installed H3 prompt node has a numeric ID.
             for item in inputs:
                 if item[0] == "9101":
                     item[0] = 9101
+        if h3.uses_multi_ref_edit(self.id, inputs):
+            for item in inputs:
+                if isinstance(item[0], str) and item[0].isdecimal():
+                    item[0] = int(item[0])
+            outputs = [int(x) if isinstance(x, str) and x.isdecimal() else x for x in outputs]
         if hy15 and hy15["cfg"] == 1:
             # Negative guidance is inactive. Keep node 93 wired in the original graph.
             inputs = [x for x in inputs if x[0] != 93]
-        fields = {"app_inputs": inputs, "app_outputs": list(self.app_outputs)}
+        fields = {"app_inputs": inputs, "app_outputs": outputs}
         if hy15 and include_mode:
             fields["hy15"] = hy15
         if enhancer:
@@ -223,6 +230,48 @@ class Profile:
             for w in self.workflows.values()
         ]
 
+    def effective_quant(self, accelerator: str | None = None) -> str:
+        """Infer active backbone quantization when a fallback GPU swaps primary diffusion weights."""
+        if not accelerator or accelerator not in self.model_aliases_by_gpu:
+            return self.quant
+        default_wids = (
+            [self.app_default]
+            if self.app_default and self.app_default in self.workflows
+            else ([next(iter(self.workflows))] if self.workflows else [])
+        )
+        candidates: list[Model] = []
+        for wid in default_wids:
+            wf = self.workflows[wid]
+            if wf.fixed_models:
+                continue
+            for mid in wf.models:
+                base_mid = self.resolve_model_id(mid, None)
+                gpu_mid = self.resolve_model_id(mid, accelerator)
+                if gpu_mid != base_mid and gpu_mid in self.models:
+                    m = self.models[gpu_mid]
+                    if m.dest.startswith(("diffusion_models/", "unet/", "checkpoints/")) and m not in candidates:
+                        candidates.append(m)
+        patterns = (
+            (r"qtip[-_]?2(?:\.0)?", "QTIP-2"),
+            (r"qtip[-_]?1(?:[._]5)?", "QTIP-1.5"),
+            (r"w6a8", "W6A8"),
+            (r"w4a8", "W4A8"),
+            (r"nvfp4", "NVFP4"),
+            (r"int8", "INT8"),
+            (r"int4", "INT4"),
+            (r"fp8", "FP8"),
+            (r"bf16", "BF16"),
+            (r"fp16", "FP16"),
+            (r"fp32", "FP32"),
+        )
+        for model in candidates:
+            basename = model.dest.rsplit("/", 1)[-1].lower()
+            for probe in (basename, model.id.lower()):
+                for pat, tag in patterns:
+                    if re.search(rf"(?<![a-z0-9]){pat}(?![a-z0-9])", probe):
+                        return tag
+        return self.quant
+
     def summary(self) -> dict:
         eff_family = self.family or re.split(r"[（(·]", self.title, maxsplit=1)[0].strip() or self.id
         hy15 = hunyuan.catalog(self)
@@ -237,6 +286,11 @@ class Profile:
                 actual = self._workflow_summaries(hunyuan.catalog(self, gpu), gpu)
                 if actual != workflows:
                     by_gpu[gpu] = actual
+        quant_by_gpu = {
+            gpu: q
+            for gpu in sorted(self.model_aliases_by_gpu)
+            if (q := self.effective_quant(gpu)) and q != self.quant
+        }
         return {
             "id": self.id,
             "family": eff_family,
@@ -244,6 +298,7 @@ class Profile:
             "title": self.title,
             "short_title": self.short_title,
             "quant": self.quant,
+            **({"quant_by_gpu": quant_by_gpu} if quant_by_gpu else {}),
             "release_date": self.release_date,
             "description": self.description,
             "tags": list(self.tags),
@@ -375,7 +430,7 @@ def parse_profile(data: dict, path: Path) -> Profile:
         if sha is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", str(sha)):
             raise ProfileError(f"{ctx}: sha256 must be 64 hex chars")
         models[mid] = Model(mid, dest, _url(_req(m, "url", ctx), ctx), m.get("size_gb"), sha,
-                            str(m.get("license", "")), bool(m.get("core", False)))
+                            str(m.get("license", "")), bool(m.get("core", False)), bool(m.get("gated", False)))
     nodes: dict[str, CustomNode] = {}
     for i, n in enumerate(data.get("custom_nodes") or []):
         ctx = f"{pid}.custom_nodes[{i}]"

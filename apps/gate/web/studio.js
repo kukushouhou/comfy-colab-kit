@@ -2258,14 +2258,14 @@
     try { localStorage.setItem("kit.view_mode", st.mode); } catch (_) { /* ignore */ }
     syncHeaderAndViewport();
     if (st.mode === "easy") {
-      if (previous === "pro" && st.h3Session && !st.h3Session.loading && !st.h3Session.isolating) {
+      if (previous === "pro" && st.h3 && st.h3Session && !st.h3Session.loading && !st.h3Session.isolating) {
         const bridge = getBridge();
         const opened = bridge?.getActiveWorkflowId();
         const target = activeProfileObj()?.workflows?.find((w) => w.id === opened);
         if (target && (opened !== st.h3Session.proStart || opened === st.activeWorkflowId)) {
           st.activeWorkflowId = opened;
           const marker = bridge.getH3Workflow?.();
-          st.h3Session.fromPro = Boolean(!preparingStudio() && target.h3_enhancer && marker?.id === opened &&
+          st.h3Session.fromPro = Boolean(target.h3_enhancer && marker?.id === opened &&
             marker.enhancer?.filename === target.h3_enhancer.filename);
           if (st.h3Session.fromPro) st.h3Session.loadError = st.h3Session.reload = false;
         }
@@ -2278,12 +2278,25 @@
           adoptHy15Workflow(opened);
         }
       }
+      if (previous === "pro" && !st.h3 && !st.hy15 && !st.plainLoading) {
+        const bridge = getBridge();
+        const opened = bridge?.getActiveWorkflowId?.() || "";
+        if (bridge?.isReady?.() && opened && (opened !== st.plainProStart || opened === st.activeWorkflowId)) {
+          const matching = activeProfileObj()?.workflows?.find((w) => w.id === opened);
+          if (matching) {
+            st.activeWorkflowId = opened;
+            st.plainError = false;
+            st.frameError = false;
+          }
+        }
+      }
       syncEasyFormFromBridge();
       refreshEasyJobs();
     } else {
       const bridge = getBridge();
       if (st.hy15 && previous !== "pro") st.hy15.proStart = bridge?.getActiveWorkflowId();
       if (st.h3Session && previous !== "pro") st.h3Session.proStart = bridge?.getActiveWorkflowId();
+      if (!st.hy15 && !st.h3 && previous !== "pro") st.plainProStart = bridge?.getActiveWorkflowId?.() || "";
       if (isolatingCanvas()) syncEasyFormFromBridge();
       else if (bridge?.isReady()) bridge.setProGraphMode?.();
     }
@@ -2303,9 +2316,10 @@
     const hdrExt = $("hdr-ext-btn");
     const notifyBtnLbl = $("notify-btn-lbl");
 
-    // Tradeoff note: all private_task_gate.locked transitions enter through index.html applyGateStatus() -> render() ->
-    // studio.js _onRenderImpl(), which already close all floating menus and cascade popovers immediately on lock.
+    // Tradeoff note: all private_task_gate.locked transitions enter through index.html render() and
+    // studio.js _onRenderImpl(), which already close all floating menus and clear the backdrop.
     if (s?.private_task_gate?.locked) {
+      renderEasyModelStrip();
       if (modeSeg) modeSeg.hidden = true;
       if (hdrStop) hdrStop.hidden = true;
       if (hdrExt) hdrExt.hidden = true;
@@ -2350,14 +2364,13 @@
     // Format interactive header GPU + remaining minutes pill & Session Details popover
     renderSessionHeaderControl(isReady, s);
     renderUpgradeHeaderControl(isReady, s);
+    renderEasyModelStrip();
 
     if (isReady) {
       if (frame) {
         frame.classList.add("frame-mounted");
-        const visible = st.mode === "pro" && !isolatingCanvas();
-        // In Pro the native startup remains visible, but its temporary default
-        // graph can still be replaced. Never expose a previous project's graph.
-        frame.inert = preparingStudio() && !emptyEditorReady(getBridge());
+        const visible = st.mode === "pro";
+        frame.inert = false;
         frame.classList.toggle("frame-visible", visible);
         frame.classList.toggle("frame-hidden", !visible);
       }
@@ -2911,13 +2924,15 @@
       ? (isZh() ? `时长上限剩余 ${capLeft}` : `Session time left: ${capLeft}`)
       : (isZh() ? "本次使用时长已到" : "Session time is up");
 
-    const prof = findProfileById(s.profile) || {
+    const rawProf = findProfileById(s.profile) || {
       id: s.profile || "",
       title: s.profile || "—",
       quant: "",
       description: "",
     };
     const gpu = s.accelerator || "GPU";
+    const effQuant = String(rawProf.quant_by_gpu?.[String(gpu).toUpperCase()] || rawProf.quant || "");
+    const prof = effQuant !== rawProf.quant ? { ...rawProf, quant: effQuant } : rawProf;
     const catalogMeta = serverGpus().find((g) => g.id === gpu);
     const vram = s.vram || catalogMeta?.vram || "";
     const cu = s.cu || null;
@@ -4036,62 +4051,111 @@
     return !bridge || st.preparedBridge !== bridge || isolatingCanvas();
   }
 
+  function workflowErrorTooltip() {
+    return isZh()
+      ? "工作流未能打开，请切换工作流或在高级视图检查。"
+      : "The workflow could not open. Switch workflows or inspect in Pro view.";
+  }
+
+  function currentWorkflowError() {
+    const s = currentStatus();
+    if (s?.state !== "ready" || s.private_task_gate?.locked) return false;
+    if (s.models?.on_demand?.includes(st.activeWorkflowId) || s.models?.fetching?.includes(st.activeWorkflowId)) {
+      return false;
+    }
+    const h = st.h3 || st.hy15;
+    if (h?.waiting) return false;
+    return Boolean(st.frameError || (h ? h.loadError : st.plainError));
+  }
+
+  function isWorkflowLoading() {
+    const s = currentStatus();
+    if (s?.state !== "ready" || s.private_task_gate?.locked) return false;
+    if (s.models?.on_demand?.includes(st.activeWorkflowId) || s.models?.fetching?.includes(st.activeWorkflowId)) {
+      return false;
+    }
+    const bridge = getBridge();
+    if (emptyEditorReady(bridge) || currentWorkflowError()) return false;
+    const h = st.h3 || st.hy15;
+    return Boolean(preparingStudio() || h?.loading || st.plainLoading);
+  }
+
+  function syncEasyRunButtonStatus() {
+    if (st.submitting || st.mode !== "easy") return;
+    const s = currentStatus();
+    if (s?.state !== "ready" || s.private_task_gate?.locked) return;
+    const onDemand = Array.isArray(s.models?.on_demand) ? s.models.on_demand : [];
+    const fetching = Array.isArray(s.models?.fetching) ? s.models.fetching : [];
+    if (onDemand.includes(st.activeWorkflowId) || fetching.includes(st.activeWorkflowId)) return;
+    const runBtn = $("easy-run-btn");
+    const mobRun = $("easy-mobile-run");
+    if (currentWorkflowError()) {
+      const errTxt = isZh() ? "工作流出错" : "Workflow error";
+      const errTip = workflowErrorTooltip();
+      if (runBtn) { runBtn.disabled = true; runBtn.textContent = errTxt; runBtn.title = errTip; }
+      if (mobRun) { mobRun.disabled = true; mobRun.textContent = errTxt; mobRun.title = errTip; }
+      return;
+    }
+    if (s.shutdown?.restricted) return;
+    if (isWorkflowLoading() || emptyEditorReady(getBridge())) {
+      const runTxt = isZh() ? "运行" : "Run";
+      if (runBtn) { runBtn.disabled = true; runBtn.textContent = runTxt; if (!st.h3) runBtn.title = ""; }
+      if (mobRun) { mobRun.disabled = true; mobRun.textContent = runTxt; if (!st.h3) mobRun.title = ""; }
+      return;
+    }
+    if (!st.h3 && !st.hy15) {
+      const runTxt = isZh() ? "运行" : "Run";
+      if (runBtn) { runBtn.disabled = false; runBtn.textContent = runTxt; runBtn.title = ""; }
+      if (mobRun) { mobRun.disabled = false; mobRun.textContent = runTxt; mobRun.title = ""; }
+    }
+  }
+
   function renderStudioLoading() {
     const panel = $("studio-loading");
     if (!panel) return;
     const s = currentStatus();
     const h = st.h3 || st.hy15;
-    const busy = s?.state === "ready" && !s.private_task_gate?.locked && preparingStudio();
-    const download = s?.models?.on_demand?.includes(st.activeWorkflowId) || s?.models?.fetching?.includes(st.activeWorkflowId);
-    // An on-demand download must remain reachable even on the very first tab.
+    const sReady = Boolean(s?.state === "ready" && !s.private_task_gate?.locked);
+    const bridge = getBridge();
+    const empty = sReady && emptyEditorReady(bridge);
+    const download = Boolean(s?.models?.on_demand?.includes(st.activeWorkflowId) || s?.models?.fetching?.includes(st.activeWorkflowId));
+    const activelyLoading = isWorkflowLoading();
+    // Keep #easy-wf-tabs reachable at all times (only lock the whole column when a profile has zero workflows).
     for (const id of ["easy-controls-col", "easy-mobile-bar"]) {
       const el = $(id);
-      if (el) el.inert = busy && !download;
+      if (el) el.inert = Boolean(empty);
     }
+    const editorReady = Boolean(bridge?.canLoadWorkflow?.() ?? bridge?.isReady());
+    const lockForm = Boolean(activelyLoading || (sReady && !editorReady && download));
     for (const id of ["easy-form-scroll", "easy-mobile-enh-wrap", "easy-mobile-prompt"]) {
       const el = $(id);
-      if (el) el.inert = Boolean(busy && download);
+      if (el) el.inert = lockForm;
     }
+    syncEasyRunButtonStatus();
     const pro = st.mode === "pro";
-    const failed = st.frameError || Boolean(h ? h.loadError : st.plainError);
-    panel.hidden = !busy || (pro && !failed && !isolatingCanvas() && !h?.loading && !st.plainLoading);
+    const stageHost = $("easy-stage-col");
+    if (stageHost && panel.parentElement !== stageHost) stageHost.prepend(panel);
+    panel.classList.remove("pro");
+    panel.hidden = pro || (!activelyLoading && !empty);
     if (panel.hidden) return;
-    const bridge = getBridge();
+    if (activelyLoading && !download && st.mobileDrawerOpen) {
+      st.mobileDrawerOpen = false;
+      $("easy-studio")?.classList.remove("drawer-open");
+    }
     const editor = bridge?.hasEditor?.() || bridge?.isReady();
-    const empty = emptyEditorReady(bridge);
     const wf = activeProfileObj()?.workflows?.find(w => w.id === st.activeWorkflowId);
     const opening = h?.loading || st.plainLoading || bridge?.getActiveWorkflowId?.() === wf?.id;
     const label = opening && wf ? wfShortTitle(wf) : "";
     const zh = isZh();
-    const host = pro ? document.body : $("easy-stage-col");
-    if (host && panel.parentElement !== host) host.prepend(panel);
-    panel.classList.toggle("pro", pro);
-    panel.classList.toggle("failed", Boolean(failed || empty));
-    panel.classList.toggle("compact", !pro && st.jobs.some(j => ["running","queued","archiving"].includes(j.status)));
+    panel.classList.toggle("failed", Boolean(empty));
+    panel.classList.toggle("compact", st.jobs.some(j => ["running","queued","archiving"].includes(j.status)));
     $("studio-loading-title").textContent = empty ? (zh ? "此预设没有内置工作流" : "No preset workflow")
-      : download ? (zh ? "正在准备模型" : "Preparing models")
-      : st.frameError ? (zh ? "ComfyUI 未能加载" : "Could not load ComfyUI")
-      : failed ? (zh ? "工作流未能打开" : "Could not open workflow")
       : !editor ? (zh ? "正在加载 ComfyUI" : "Loading ComfyUI")
       : (zh ? `正在打开${label}工作流` : `Opening ${label || "workflow"}`);
     $("studio-loading-detail").textContent = empty ? (zh ? "请在高级视图中打开工作流。" : "Open a workflow in Pro.")
-      : download
-      ? (s.models.fetching?.includes(st.activeWorkflowId)
-        ? (zh ? "模型下载完成后会自动打开工作流。" : "The workflow will open after the download.")
-        : (zh ? "请先下载当前工作流需要的模型。" : "Download the required models to open this workflow."))
-      : h?.loadError === "not_installed"
-      ? (zh ? "当前显卡上没有匹配的工作流，请重新启动显卡会话。" : "The installed workflow does not match. Restart the GPU session.")
-      : failed
-      ? (zh ? "已保留当前输入，请重试。" : "Your entries have been kept. Try again.")
       : (zh ? "加载完成后即可编辑参数。" : "You can edit settings once loading finishes.");
     const retry = $("studio-retry");
-    retry.textContent = zh ? "重试" : "Retry";
-    // A slow startup alone is not a failure.
-    retry.hidden = Boolean(download) || !failed;
-    if (st.mobileDrawerOpen && !download) {
-      st.mobileDrawerOpen = false;
-      $("easy-studio")?.classList.remove("drawer-open");
-    }
+    if (retry) retry.hidden = true;
   }
 
   function studioPrepared(bridge) {
@@ -4160,7 +4224,15 @@
     const prof = currentProfiles().find((p) => p.id === pid) || currentProfiles()[0] || null;
     const gpu = String(s?.accelerator || s?.gpu || "").toUpperCase();
     const workflows = prof?.workflows_by_gpu?.[gpu];
-    return Array.isArray(workflows) && workflows.length ? { ...prof, workflows } : prof;
+    const quant = prof?.quant_by_gpu?.[gpu];
+    if (prof && ((Array.isArray(workflows) && workflows.length) || quant)) {
+      return {
+        ...prof,
+        ...(Array.isArray(workflows) && workflows.length ? { workflows } : {}),
+        ...(quant ? { quant } : {}),
+      };
+    }
+    return prof;
   }
 
   function isVideoDecoderWidget(w) {
@@ -4403,7 +4475,7 @@
         kind = "combo";
         defaultVal = "1:1 (Square)";
         options = { values: ["1:1 (Square)", "16:9 (Widescreen)", "9:16 (Vertical)", "4:3 (Standard)", "3:4 (Portrait)", "3:2 (Photo)", "2:3 (Classic Portrait)"] };
-        if (isH3Video && wf.h3_enhancer) {
+        if ((isH3Video || (wf.id === "h3-edit" && Number(nodeId) === 115)) && wf.h3_enhancer) {
           options = { values: window.kitH3.RATIOS };
           defaultVal = ["h3-controlnet", "h3-t2v"].includes(wf.id) ? "16:9 (Widescreen)" : "original";
         }
@@ -4412,6 +4484,9 @@
         if (isVideoWf) {
           defaultVal = effGpu === "L4" ? 0.4 : ((effGpu === "G4" || effGpu === "H100") ? 0.9 : 0.8);
           options = { min: 0.2, max: 4, step: 0.05 };
+        } else if (wf.id === "h3-edit" && Number(nodeId) === 115 && wf.h3_enhancer) {
+          defaultVal = 4;
+          options = { min: 0.1, max: 16, step: 0.01 };
         } else {
           defaultVal = 4;
           options = { min: 0.25, max: 16, step: 0.1 };
@@ -4573,15 +4648,16 @@
     const zh = isZh();
     const ready = hy15CanWrite(getBridge(), wf.id);
     const starting = h.fetchRequest === wf.id;
+    const wfErr = Boolean(st.frameError || h.loadError) && !pending && !downloading && !starting;
     const state = downloading || starting ? (zh ? "下载中，尚未运行" : "Downloading")
       : failed ? (zh ? "下载失败，尚未运行" : "Download failed")
       : pending ? (zh ? "需下载模型，尚未运行" : "Download required")
-      : h.loadError ? (zh ? "加载失败，尚未运行" : "Could not load")
+      : wfErr ? (zh ? "工作流出错，尚未运行" : "Workflow error")
       : !ready ? (zh ? "准备中，尚未运行" : "Preparing") : "";
     h.planState = state ? (zh ? `计划参数 · ${state}` : `Planned settings · ${state}`) : "";
     const stateEl = $("hy15-plan-state");
     if (stateEl) stateEl.textContent = h.planState;
-    card.hidden = st.mode !== "easy" || ready || (!pending && !downloading && !h.loadError);
+    card.hidden = st.mode !== "easy" || ready || (!pending && !downloading);
     if (card.hidden) {
       card.innerHTML = "";
     } else if (downloading || starting) {
@@ -4591,29 +4667,33 @@
         <div class="kit-fetch-prog-track"><div class="kit-fetch-prog-fill" style="width:${pct}%"></div></div>
         <div class="easy-fetch-meta">${downloading ? esc([`${prog.doneGb} / ${prog.totalGb} GB`, prog.rateTxt, prog.etaTxt].filter(Boolean).join(" · ")) : ""}</div>`;
     } else {
-      const retry = failed || h.loadError;
-      const msg = h.loadError
-        ? (zh ? "当前模式未能加载，视频尚未生成。请重试，若刚升级过，请重新启动显卡会话。" : "Could not load this mode. Retry or restart the GPU session after an upgrade.")
-        : failed ? (zh ? "下载未完成，视频尚未生成。请重试。" : "Download failed. No video generated. Please retry.")
+      const retry = failed;
+      const msg = failed ? (zh ? "下载未完成，视频尚未生成。请重试。" : "Download failed. No video generated. Please retry.")
         : (zh ? "当前模式需要下载模型。下载完成后，点击「运行」生成视频。" : "Download the model first. Click Run when ready to generate a video.");
       card.className = "easy-fetch-card" + (retry ? " error" : "");
       card.innerHTML = `<div class="easy-fetch-head"><span class="easy-fetch-title">${msg}</span>
         <button type="button" class="kit-fetch-btn" id="easy-fetch-${retry ? "retry" : "start"}-btn">${retry ? (zh ? "重试" : "Retry") : (zh ? "立即下载" : "Download")}</button></div>`;
-      card.querySelector("button").onclick = () => pending ? triggerOnDemandFetch(wf.id) : selectEasyWorkflow(wf.id);
+      card.querySelector("button").onclick = () => triggerOnDemandFetch(wf.id);
     }
     if (st.submitting || st.mode !== "easy") return;
     const staging = h.spec?.task === "i2v" && h.imageRequest;
     const run = $("easy-run-btn");
+    const hyTip = wfErr ? workflowErrorTooltip() : "";
     if (run) {
-      run.disabled = Boolean(!ready || staging);
-      run.textContent = zh ? "运行" : "Run";
+      run.disabled = Boolean(!ready || staging || wfErr);
+      run.textContent = wfErr ? (zh ? "工作流出错" : "Workflow error") : (zh ? "运行" : "Run");
+      run.title = hyTip;
     }
     // The collapsed mobile bar is never shown alongside the download card.
     const mobile = $("easy-mobile-run");
     if (mobile) {
-      mobile.disabled = Boolean(starting || downloading || (!pending && (!ready || staging)));
+      mobile.disabled = Boolean(starting || downloading || wfErr || (!pending && (!ready || staging)));
       mobile.textContent = starting || downloading ? `${downloading ? prog.pct : 0}%`
-        : failed ? (zh ? "重试" : "Retry") : pending ? (zh ? "下载" : "Download") : (zh ? "运行" : "Run");
+        : failed ? (zh ? "重试" : "Retry")
+        : pending ? (zh ? "下载" : "Download")
+        : wfErr ? (zh ? "工作流出错" : "Workflow error")
+        : (zh ? "运行" : "Run");
+      mobile.title = hyTip;
     }
   }
 
@@ -4649,11 +4729,18 @@
     // the downloader's measured total describes the outstanding transfer.
     const prog = computeFetchProgress(s, fetchingWf?.h3_enhancer ? null : fetchingWf);
     if (s.shutdown?.restricted) {
-      // Keep showing progress for a download that started before the limit.
-      for (const button of [runBtn, mobRun]) {
-        if (button) {
-          button.disabled = true;
-          button.textContent = isZh() ? "运行" : "Run";
+      // Keep showing progress for a download that started before the limit, while preserving
+      // the explicit "工作流出错" label if the current workflow also failed to open.
+      if (!st.submitting && st.mode === "easy") {
+        const isErr = currentWorkflowError();
+        const btnTxt = isErr ? (isZh() ? "工作流出错" : "Workflow error") : (isZh() ? "运行" : "Run");
+        const btnTip = isErr ? workflowErrorTooltip() : "";
+        for (const button of [runBtn, mobRun]) {
+          if (button) {
+            button.disabled = true;
+            button.textContent = btnTxt;
+            if (!st.h3) button.title = btnTip;
+          }
         }
       }
       if (easyCard) easyCard.hidden = !fetching.length || st.mode !== "easy";
@@ -4727,6 +4814,13 @@
 
       // Sync Run buttons cleanly when not actively submitting a generation
       if (!st.submitting && st.mode === "easy") {
+        const wfErr = currentWorkflowError();
+        const wfLoading = isWorkflowLoading() || emptyEditorReady(getBridge());
+        if (!st.h3) {
+          const tip = wfErr ? workflowErrorTooltip() : "";
+          if (runBtn) runBtn.title = tip;
+          if (mobRun) mobRun.title = tip;
+        }
         if (curIsFetching) {
           if (runBtn) { runBtn.disabled = true; runBtn.textContent = isZh() ? `模型下载中 ${prog.pct}%…` : `Downloading ${prog.pct}%…`; }
           if (mobRun) { mobRun.disabled = true; mobRun.textContent = `${prog.pct}%`; }
@@ -4736,6 +4830,14 @@
         } else if (curIsPending) {
           if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "下载模型" : "Download model"; }
           if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "下载" : "Fetch"; }
+        } else if (wfErr) {
+          const errTxt = isZh() ? "工作流出错" : "Workflow error";
+          if (runBtn) { runBtn.disabled = true; runBtn.textContent = errTxt; }
+          if (mobRun) { mobRun.disabled = true; mobRun.textContent = errTxt; }
+        } else if (wfLoading) {
+          const runTxt = isZh() ? "运行" : "Run";
+          if (runBtn) { runBtn.disabled = true; runBtn.textContent = runTxt; }
+          if (mobRun) { mobRun.disabled = true; mobRun.textContent = runTxt; }
         } else {
           if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
           if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "运行" : "Run"; }
@@ -4853,8 +4955,8 @@
     // Filenames alone do not identify configured modes. Preserve a manually
     // opened legacy graph or an old same-name file as the user's native graph.
     const native = !wf.hy15 || getBridge()?.getHy15WorkflowId?.() !== id;
-    // Simply returning from Pro cannot validate the same rejected default.
-    if (native && preparingStudio()) return;
+    // Simply returning from Pro cannot validate the same rejected default while still loading.
+    if (native && isWorkflowLoading()) return;
     if (!st.hy15) renderWorkflowTabs();
     st.hy15.nativeId = native ? id : "";
     st.activeWorkflowId = id;
@@ -4985,7 +5087,7 @@
     h.readyId = live ? id : "";
     if (live) h.opened = "";
     st.widgets = widgets;
-    if (h.isolating && live) h.isolating = false;
+    if (h.isolating && (live || waiting)) h.isolating = false;
     if (canLoad && !live && (st.mode === "easy" || h.isolating || preparingStudio())) {
       // There is only one Comfy canvas. Finish the current load before loading
       // the latest selection, never applying the draft to an intermediate graph.
@@ -4997,6 +5099,7 @@
       }).then((loaded) => {
         if (h !== st.hy15 || bridge !== getBridge()) return;
         h.loading = "";
+        if (st.activeWorkflowId === id) h.isolating = false;
         if (st.activeWorkflowId === id && (!loaded || !bridge.isReady() || !hy15GraphMatches(bridge, id))) {
           h.loadError = true;
           renderOnDemandFetchUi();
@@ -5008,6 +5111,7 @@
       }).catch((err) => {
         if (h !== st.hy15 || bridge !== getBridge()) return;
         h.loading = "";
+        if (st.activeWorkflowId === id) h.isolating = false;
         if (st.activeWorkflowId !== id) return syncEasyFormFromBridge();
         h.loadError = err?.code === "not_installed" ? "not_installed" : true;
         renderOnDemandFetchUi();
@@ -5020,7 +5124,42 @@
     else renderStudioLoading();
   }
 
+  function renderEasyModelStrip() {
+    const stripEl = $("easy-model-strip");
+    if (!stripEl) return;
+    const s = currentStatus();
+    const activeId = s?.state === "ready" && !s?.private_task_gate?.locked ? String(s?.profile || "").trim() : "";
+    const matched = activeId ? currentProfiles().find((p) => p.id === activeId) || null : null;
+    if (!activeId) {
+      stripEl.hidden = true;
+      if (stripEl.dataset.sig) {
+        stripEl.dataset.sig = "";
+        stripEl.innerHTML = "";
+      }
+      return;
+    }
+    const gpu = String(s?.accelerator || s?.gpu || "").trim().toUpperCase();
+    const title = String(matched?.title || s?.profile_title || activeId).trim();
+    const quant = String(matched?.quant_by_gpu?.[gpu] || matched?.quant || "").trim();
+    // Tradeoff note: pipe-delimited dataset.sig avoids redundant DOM rebuilds on 2s status polls;
+    // profile titles and short quant tags do not form colliding pipe tuples in normal configs.
+    const sig = `${title}|${quant}|${gpu}`;
+    stripEl.hidden = false;
+    if (stripEl.dataset.sig !== sig) {
+      stripEl.dataset.sig = sig;
+      stripEl.innerHTML = `
+        <div class="easy-model-strip-main">
+          <span class="easy-model-strip-dot" aria-hidden="true"></span>
+          <span class="easy-model-strip-name">${esc(title)}</span>
+          ${quant ? `<span class="kit-quant-badge">${esc(quant)}</span>` : ""}
+        </div>
+        ${gpu ? `<span class="easy-model-strip-gpu">${esc(gpu)}</span>` : ""}
+      `;
+    }
+  }
+
   function renderWorkflowTabs() {
+    renderEasyModelStrip();
     const tabsEl = $("easy-wf-tabs");
     if (!tabsEl) return;
     const prof = activeProfileObj();
@@ -5082,7 +5221,7 @@
 
     tabsEl.querySelectorAll(".easy-wf-tab").forEach((btn) => {
       btn.onclick = () => {
-        if ((st.hy15 || st.h3 && !st.h3.loadError) && btn.dataset.wf === st.activeWorkflowId) return;
+        if (!st.frameError && (st.hy15 && !st.hy15.loadError || st.h3 && !st.h3.loadError) && btn.dataset.wf === st.activeWorkflowId) return;
         selectEasyWorkflow(btn.dataset.wf);
       };
     });
@@ -5096,7 +5235,7 @@
 
   async function selectEasyWorkflow(wfId, pendingUpload = null) {
     if (!wfId) return;
-    if (st.hy15 && wfId === st.activeWorkflowId && !pendingUpload && !st.hy15.loadError && st.hy15.nativeId !== wfId) return;
+    if (st.hy15 && wfId === st.activeWorkflowId && !pendingUpload && !st.hy15.loadError && !st.frameError && st.hy15.nativeId !== wfId) return;
     flushPendingBridgeWrites(st.mode === "easy");
     if (st.hy15) st.hy15.nativeId = "";
     st.activeWorkflowId = wfId;
@@ -5106,18 +5245,34 @@
     st.mobilePickerSlotIdx = -1;
     stopEasyAudio();
     st.pendingRefUpload = pendingUpload;
+    if (st.frameError && !getBridge()?.canLoadWorkflow?.()) {
+      retryStudioLoading();
+      renderWorkflowTabs();
+      syncEasyFormFromBridge();
+      return;
+    }
+    st.frameError = false;
     renderWorkflowTabs();
 
     const s = currentStatus();
     const onDemand = s?.models?.on_demand || [];
     const fetching = s?.models?.fetching || [];
     const needsModels = onDemand.includes(wfId) || fetching.includes(wfId);
+    const targetWf = activeProfileObj()?.workflows?.find((w) => w.id === wfId);
     if (st.h3) {
+      if (st.plainIsolating && targetWf?.h3_enhancer) {
+        st.h3.isolating = true;
+        st.plainIsolating = false;
+      }
       st.h3.loadError = false;
       syncEasyFormFromBridge();
       return;
     }
     if (st.hy15) {
+      if (st.plainIsolating) {
+        st.hy15.isolating = true;
+        st.plainIsolating = false;
+      }
       st.hy15.opened = "";
       st.hy15.reload = Boolean(st.hy15.loadError || st.hy15.isolating);
       st.hy15.loadError = false;
@@ -5147,14 +5302,18 @@
       && st.activeWorkflowId === id && !st.hy15 && !st.h3;
     const load = bridge.loadWorkflow(id, { isCurrentWorkflow: current });
     st.plainLoading = load;
+    renderStudioLoading();
     try {
       const loaded = await load;
       if (current()) {
         st.plainError = !loaded || !bridge.isReady() || bridge.getActiveWorkflowId() !== id;
-        if (!st.plainError) st.plainIsolating = false;
+        st.plainIsolating = false;
       }
     } catch (_) {
-      if (current()) st.plainError = true;
+      if (current()) {
+        st.plainError = true;
+        st.plainIsolating = false;
+      }
     } finally {
       if (st.plainLoading === load) {
         st.plainLoading = null;
@@ -5175,11 +5334,23 @@
     const onDemand = s?.models?.on_demand || [];
     const fetching = s?.models?.fetching || [];
     const wfWaitingModels = onDemand.includes(wf.id) || fetching.includes(wf.id);
+    if (wfWaitingModels && st.plainIsolating) st.plainIsolating = false;
 
     const bridge = getBridge();
     if (wf.hy15 || st.hy15?.nativeId === wf.id) {
+      if (st.plainIsolating) {
+        if (st.hy15) {
+          st.hy15.isolating = true;
+          st.hy15.reload = true;
+        }
+        st.plainIsolating = false;
+      }
       syncHy15Form(wf, bridge, wfWaitingModels);
       return;
+    }
+    if (st.h3 && wf.h3_enhancer && st.plainIsolating) {
+      st.h3.isolating = true;
+      st.plainIsolating = false;
     }
     const h3 = st.h3?.sync(wf, bridge, wfWaitingModels);
     const isBridgeReady = h3 ? h3.live : Boolean(bridge?.isReady() && !wfWaitingModels && !st.plainIsolating &&
@@ -5243,10 +5414,12 @@
         st.easyFormWarn = "";
         st.missingReqSlotKey = "";
         setSlotUploadedThumb(`${firstMedia.nodeId}:${firstMedia.widgetName}`, previewUrl);
+        st.h3?.remember(firstMedia, uploadedName);
         const mediaKey = `${wf.id}:${firstMedia.nodeId}:${firstMedia.requestedName || firstMedia.widgetName}`;
         if (!isBridgeReady || !writeWidgetToBridge(bridge, firstMedia, uploadedName)) {
           st.preBridgeEdits[mediaKey] = uploadedName;
         }
+        if (st.h3) st.h3.sync(wf, bridge, wfWaitingModels);
       }
     }
 
@@ -5371,7 +5544,12 @@
     const wid = String(wf?.id || "").toLowerCase();
     const wTitle = String(wf?.title || "");
     const mLbl = String(mw.label || "");
-    if (wf?.h3_enhancer) return mw.kind === "image" && [139, 718].includes(Number(mw.nodeId));
+    if (wf?.h3_enhancer) {
+      const isH3MultiEdit = wid === "h3-edit" && Array.isArray(wf.app_inputs) &&
+        wf.app_inputs.some((it) => Number(it?.[0]) === 115 && it?.[1] === "aspect_ratio");
+      const optIds = isH3MultiEdit ? [139, 718, 63, 64, 65, 66] : [139, 718];
+      return mw.kind === "image" && optIds.includes(Number(mw.nodeId));
+    }
     if (/longcat/i.test(`${pid} ${wid}`) && mw.kind === "image") {
       const stageW = st.widgets.find((x) => x && (x.requestedName === "stage_1" || x.widgetName === "stage_1"));
       return String(stageW?.value || "").toLowerCase() === "at2v";
@@ -5390,13 +5568,29 @@
   function resolveReferenceTagSpec(prof, wf, mediaWidgets) {
     if (!Array.isArray(mediaWidgets) || mediaWidgets.length === 0) return null;
     const pid = String(prof?.id || "").toLowerCase();
-    const fam = String(prof?.family || prof?.title || "").toLowerCase();
+    const fam = `${prof?.family || ""} ${prof?.title || ""}`.trim().toLowerCase();
     const wid = String(wf?.id || "").toLowerCase();
     const sig = `${pid} ${fam}`;
 
     if (/minimax[-_ ]?h3/.test(sig)) {
-      const isImageEdit = pid.includes("image") || (/edit/.test(wid) && !pid.includes("video"));
+      const hasImageSlot = mediaWidgets.some((mw) => mw.kind === "image");
+      const hasVideoSlot = mediaWidgets.some((mw) => mw.kind === "video");
+      const usesH3VideoPrompt = Array.isArray(wf?.app_inputs) &&
+        wf.app_inputs.some((it) => Number(it?.[0]) === 9101);
       const isRefVideo = /r2v|ref2v/.test(wid);
+      const isNonRefH3Video = !isRefVideo && (
+        usesH3VideoPrompt ||
+        hasVideoSlot ||
+        isVideoWorkflowContext(null, wf, mediaWidgets) ||
+        /^h3-(i2v|extend|controlnet|t2v|continue|extender-latent|character-swap)$/.test(wid) ||
+        /(?:^|[-_])(i2v|t2v|v2v|vid2vid|flf2v|fl2v|fl2va|s2v|ti2v|video)(?:$|[-_])/.test(wid)
+      );
+      const isH3ImageFamily = /h3[-_ ]?image/.test(fam);
+      const isH3VideoProfile = !isH3ImageFamily && (/h3[-_ ]?video/.test(sig) || pid.includes("video"));
+      const isH3ImageProfile = isH3ImageFamily || (!isH3VideoProfile && (/h3[-_ ]?image/.test(sig) || pid.includes("image")));
+      const isImageEdit = hasImageSlot && !isNonRefH3Video && (
+        wid === "h3-edit" || /edit/.test(wid) || isH3ImageProfile
+      );
       if (!isImageEdit && !isRefVideo) return null;
       let imgN = 0;
       let vidN = 0;
@@ -5417,7 +5611,7 @@
         scheme: "minimax-h3",
         slotTags,
         slotFriendly: slotEntries.map((e) => e.friendly),
-        activeEntries: wf?.h3_enhancer || activeEntries.length > 0 ? activeEntries : slotEntries.filter((e) => e.tag).slice(0, 1),
+        activeEntries,
         firstTag: slotTags.find(Boolean) || "<Picture 1>",
         hasTagRegex: /<(Picture|Video)\s*\d+>/i,
         autoBindOnEnhancerOff: false,
@@ -6535,10 +6729,17 @@
     // 1. Reference Image / Video / Audio Slots (Hand pointer cursor + one-click ✕ clear + optional slot support)
     if (mediaWidgets.length > 0) {
       const hasMultiKinds = new Set(mediaWidgets.map((m) => m.kind)).size > 1;
-      const sectionLbl = h3?.cont ? (isZh() ? "要续接的视频" : "Video to continue") : isZh()
-        ? (hasMultiKinds || mediaWidgets[0].kind !== "image" ? "参考素材" : "参考图")
+      const h3MultiEdit = Boolean(st.h3?.multiEdit?.());
+      const filledImgCount = h3MultiEdit
+        ? mediaWidgets.filter((m) => m.kind === "image" && String(m.value || "").trim()).length
+        : 0;
+      // Tradeoff note: denominator 5 reflects the fixed KitH3Resolution.MAX_IMAGES = 5 multi-reference contract.
+      const sectionLbl = h3?.cont ? (isZh() ? "要续接的视频" : "Video to continue")
+        : h3MultiEdit ? (isZh() ? `参考图（已选 ${filledImgCount}/5）` : `References (${filledImgCount}/5)`)
+        : isZh() ? (hasMultiKinds || mediaWidgets[0].kind !== "image" ? "参考素材" : "参考图")
         : "Reference";
       const slotsHtml = mediaWidgets.map((mw, idx) => {
+        if (st.h3?.isSlotVisible && !st.h3.isSlotVisible(mw)) return "";
         const key = `${mw.nodeId}:${mw.widgetName}`;
         const curName = String(mw.value || "").trim();
         const hasVal = Boolean(curName);
@@ -6598,20 +6799,30 @@
                 </div>
               </div>
               ${(friendlyTag && hasVal && !h3) ? `<span class="easy-ref-tag-badge" title="${esc(isZh() ? `在提示词中代表该素材 (${rawTag})` : `Prompt tag ${rawTag}`)}">${esc(friendlyTag)}</span>` : ""}
-              ${hasVal ? `<button type="button" class="easy-ref-clear-btn" data-clear-ref="${idx}" title="${esc(isZh() ? "清除已选素材" : "Clear selection")}" aria-label="${esc(isZh() ? "清除已选素材" : "Clear selection")}">✕</button>` : ""}
+              ${(() => {
+                const canCollapse = Boolean(st.h3?.canCollapseSlot?.(mw));
+                if (!hasVal && !canCollapse) return "";
+                const clearLbl = canCollapse
+                  ? (hasVal ? (isZh() ? "移除并收起参考图槽位" : "Remove image and slot") : (isZh() ? "收起参考图槽位" : "Remove slot"))
+                  : (isZh() ? "清除已选素材" : "Clear selection");
+                return `<button type="button" class="easy-ref-clear-btn" data-clear-ref="${idx}" title="${esc(clearLbl)}" aria-label="${esc(clearLbl)}">✕</button>`;
+              })()}
               <input type="file" accept="${fileAcceptFor(mw)}" hidden data-ref-file="${idx}">
             </div>
             ${popoverHtml}
           </div>
         `;
       }).join("");
+      const addSlotBtnHtml = st.h3?.canAddSlot?.()
+        ? `<button type="button" class="easy-ref-add-btn" id="easy-add-ref-btn">${esc(st.h3.addSlotLabel())}</button>`
+        : "";
       htmlParts.push(`
         <div class="easy-field">
           <div class="easy-field-head">
             <span class="easy-lbl">${esc(sectionLbl)}</span>
             <span style="font-size:11px;color:var(--muted)">${isMobileViewport() ? "" : (isZh() ? "点击选择或拖放文件" : "Click or drag file")}</span>
           </div>
-          <div class="easy-ref-list">${slotsHtml}</div>
+          <div class="easy-ref-list">${slotsHtml}${addSlotBtnHtml}</div>
           ${h3?.reference || ""}
         </div>
       `);
@@ -6939,12 +7150,16 @@
       // 3d. Megapixel Widget -> Beginner Clarity Tier Cards (+ Custom MP Box in 更多设置)
       if (isMegapixelWidget(w)) {
         const fallbackMp = isVideoWf ? 0.8 : 1;
-        const curMp = Number(w.value ?? fallbackMp);
-        const minMp = isVideoWf
-          ? (typeof w.options.min === "number" ? Math.min(w.options.min, 0.2) : 0.2)
-          : (typeof w.options.min === "number" ? Math.min(w.options.min, 0.25) : 0.25);
-        const maxMp = typeof w.options.max === "number" ? w.options.max : 16;
-        const tierCards = isVideoWf
+        const rawMpStr = String(w.value ?? "").trim();
+        const curMp = rawMpStr === "" ? NaN : Number(w.value);
+        const minMp = typeof w.options.min === "number" && Number.isFinite(w.options.min) && w.options.min > 0
+          ? w.options.min
+          : (isVideoWf ? 0.2 : 0.25);
+        const maxMp = typeof w.options.max === "number" && Number.isFinite(w.options.max) ? w.options.max : 16;
+        const stepMp = typeof w.options.step === "number" && Number.isFinite(w.options.step) && w.options.step > 0 && w.options.step <= 1
+          ? w.options.step
+          : (st.h3?.multiEdit?.() ? 0.01 : (isVideoWf ? 0.05 : 0.1));
+        const tierCards = (isVideoWf
           ? [
               { val: 0.4, title: isZh() ? "流畅标清" : "480p", sub: isZh() ? "480p · 省显存速度快" : "Fast & light" },
               { val: 0.6, title: isZh() ? "均衡清晰" : "576p", sub: isZh() ? "576p · 速度画质均衡" : "Balanced" },
@@ -6955,7 +7170,8 @@
               { val: 1, title: isZh() ? "标准画质" : "Standard 1K", sub: isZh() ? "1K · 快速出图" : "1 MP" },
               { val: 2, title: isZh() ? "高清画质" : "High 2K", sub: isZh() ? "2K · 细节清晰" : "2 MP" },
               { val: 4, title: isZh() ? "超清精绘" : "Ultra 4K", sub: isZh() ? "4K · 大图高细节" : "4 MP" },
-            ].filter((it) => it.val >= minMp - 1e-6 && it.val <= maxMp + 1e-6);
+            ]
+        ).filter((it) => it.val >= minMp - 1e-6 && it.val <= maxMp + 1e-6);
 
         const cardsHtml = tierCards.map((it) => `
           <button type="button" class="easy-clarity-card ${Math.abs(curMp - it.val) < 0.04 ? "active" : ""}" data-mp-key="${esc(wkey)}" data-mp-val="${it.val}">
@@ -6980,7 +7196,7 @@
               <label class="easy-lbl">${isZh() ? "自定义清晰度（百万像素）" : "Custom Megapixels"}</label>
               <span data-mp-readout="${esc(wkey)}" style="font:600 11.5px var(--mono);color:var(--y)">${Number.isFinite(curMp) ? curMp : fallbackMp} MP</span>
             </div>
-            <input type="number" class="easy-input" data-wkey="${esc(wkey)}" data-rerender-change="1" ${isVideoWf ? 'data-video-mp="1"' : ""} value="${esc(w.value ?? fallbackMp)}" step="${isVideoWf ? 0.05 : 0.1}" min="${minMp}" max="${maxMp}">
+            <input type="number" class="easy-input" data-wkey="${esc(wkey)}" data-rerender-change="1" ${isVideoWf ? 'data-video-mp="1"' : ""} value="${esc(w.value ?? fallbackMp)}" step="${stepMp}" min="${minMp}" max="${maxMp}">
           </div>
         `);
         continue;
@@ -7341,6 +7557,15 @@
       };
     }
 
+    const addRefBtn = $("easy-add-ref-btn");
+    if (addRefBtn) {
+      addRefBtn.onclick = () => {
+        st.openAssetSlotIdx = -1;
+        st.mobilePickerSlotIdx = -1;
+        st.h3?.addSlot?.();
+      };
+    }
+
     formEl.querySelectorAll("[data-clear-ref]").forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
@@ -7349,11 +7574,15 @@
         if (!mw) return;
         const wkey = `${mw.nodeId}:${mw.widgetName}`;
         if (hy) hy.imageRequest = null;
+        const collapses = Boolean(st.h3?.canCollapseSlot?.(mw));
+        if (collapses ? st.openAssetSlotIdx >= 0 : st.openAssetSlotIdx === idx) st.openAssetSlotIdx = -1;
+        if (collapses ? st.mobilePickerSlotIdx >= 0 : st.mobilePickerSlotIdx === idx) st.mobilePickerSlotIdx = -1;
+        if (!st.missingReqSlotKey || st.missingReqSlotKey === wkey) {
+          st.easyFormWarn = "";
+          st.missingReqSlotKey = "";
+        }
+        if (st.h3?.removeSlot?.(mw, clearSlotUploadedThumb)) return;
         clearSlotUploadedThumb(wkey);
-        if (st.openAssetSlotIdx === idx) st.openAssetSlotIdx = -1;
-        if (st.mobilePickerSlotIdx === idx) st.mobilePickerSlotIdx = -1;
-        st.easyFormWarn = "";
-        st.missingReqSlotKey = "";
         if (mw.kind === "audio") stopEasyAudio();
         setWidgetVal(mw, "", true);
         if (hy) renderOnDemandFetchUi();
@@ -7785,6 +8014,18 @@
     renderEasyControls();
   }
 
+  function syncAssetPickerViewport() {
+    const mobile = isMobileViewport();
+    if ((!mobile && st.mobilePickerSlotIdx >= 0) || (mobile && st.openAssetSlotIdx >= 0)) {
+      if (!mobile) st.mobilePickerSlotIdx = -1;
+      else st.openAssetSlotIdx = -1;
+      const s = currentStatus();
+      if (s?.state === "ready" && !s?.private_task_gate?.locked && st.mode === "easy") {
+        renderEasyControls();
+      }
+    }
+  }
+
   function bindSlotFileInputs(container, mediaWidgets) {
     container.querySelectorAll("[data-trigger-upload]").forEach((btn) => {
       btn.onclick = (e) => {
@@ -7901,7 +8142,7 @@
   async function runEasyGeneration() {
     // Downloads have their own progress and disabled buttons. Only the
     // on-demand action needs to work before initial editing is enabled.
-    if (st.submitting || (preparingStudio() && !currentStatus()?.models?.on_demand?.includes(st.activeWorkflowId))) return;
+    if (st.submitting || currentWorkflowError() || isWorkflowLoading() || emptyEditorReady(getBridge())) return;
     const picking = st.widgets.filter(w => w._assetRequest);
     if (picking.length) {
       // Do not submit the old picture while the last selected one is being staged.
@@ -7938,10 +8179,10 @@
     const h3 = st.h3;
     const bridge = getBridge();
     const project = currentActiveProjectId();
-    const isCurrentWorkflow = () => h3 ? h3 === st.h3 && h3.canWrite(bridge, curWfPre.id)
-      : h ? h === st.hy15 && hy15CanWrite(bridge, curWfPre.id) && bridge === getBridge()
+    const isCurrentWorkflow = () => h3 ? h3 === st.h3 && Boolean(curWfPre?.id) && h3.canWrite(bridge, curWfPre.id)
+      : h ? h === st.hy15 && Boolean(curWfPre?.id) && hy15CanWrite(bridge, curWfPre.id) && bridge === getBridge()
       : bridge === getBridge() && bridge?.isReady() && !st.plainLoading && !st.plainError &&
-        project === currentActiveProjectId() && st.activeWorkflowId === curWfPre?.id &&
+        project === currentActiveProjectId() && Boolean(curWfPre?.id) && st.activeWorkflowId === curWfPre.id &&
         bridge.getActiveWorkflowId() === curWfPre.id;
     if (h3 && (!isCurrentWorkflow() || h3.issue())) {
       renderOnDemandFetchUi();
@@ -8094,10 +8335,19 @@
     } finally {
       st.submitting = false;
       // Tradeoff note: intentionally restore default button label without extra state locking;
-      // runEasyGeneration() guards fetching/on_demand on click and renderOnDemandFetchUi() resyncs on next event.
+      // runEasyGeneration() guards fetching/on_demand on click and syncEasyRunButtonStatus() restores error/loading disablement.
       if (runBtn) { runBtn.disabled = false; runBtn.textContent = isZh() ? "运行" : "Run"; }
       if (mobRun) { mobRun.disabled = false; mobRun.textContent = isZh() ? "运行" : "Run"; }
-      if (st.hy15 || st.h3 || currentStatus()?.shutdown?.restricted) renderOnDemandFetchUi();
+      const curModels = currentStatus()?.models;
+      if (
+        typeof renderOnDemandFetchUi === "function" &&
+        (st.hy15 || st.h3 || currentStatus()?.shutdown?.restricted ||
+          curModels?.on_demand?.includes(st.activeWorkflowId) ||
+          curModels?.fetching?.includes(st.activeWorkflowId))
+      ) {
+        renderOnDemandFetchUi();
+      }
+      if (typeof syncEasyRunButtonStatus === "function") syncEasyRunButtonStatus();
     }
   }
 
@@ -8149,7 +8399,7 @@
 
   async function useCurrentOutputAsReference(asset) {
     if (!asset || !asset.id) return;
-    if (preparingStudio()) {
+    if (isWorkflowLoading()) {
       window.showToast?.(isZh() ? "工作流正在加载，请稍后再选择参考素材。" : "Wait for the workflow before choosing a reference.");
       return;
     }
@@ -8161,11 +8411,18 @@
       const imageWorkflows = activeProfileObj().workflows.filter((wf) => wf.app_inputs?.some(([, name]) => name === "image"));
       const target = isVidAsset ? "h3-continue" : st.widgets.some((w) => w.kind === kind)
         ? st.activeWorkflowId : (imageWorkflows.find((wf) => wf.h3_enhancer) || imageWorkflows[0])?.id;
-      if (!target || (isVidAsset && !canContinueVideo())) return;
+      if (isVidAsset && !canContinueVideo()) {
+        window.showToast?.(isZh() ? "当前图片模型不支持视频输入，请切换到视频模型或选择图片素材。" : "This image model does not accept video references.");
+        return;
+      }
+      if (!target) return;
       if (target !== st.activeWorkflowId) await selectEasyWorkflow(target);
       if (target !== st.activeWorkflowId) return;
-      const slots = st.widgets.filter((w) => w.kind === kind && (!isVidAsset || Number(w.nodeId) === 27));
-      const slot = slots.find((w) => !w.value) || slots[0];
+      // User decision: Media Center "Use as reference" must never auto-append/expand hidden optional slots;
+      // only slots currently visible (or manually added via + Add reference image) are eligible targets.
+      const slots = st.widgets.filter((w) => w.kind === kind && (!isVidAsset || Number(w.nodeId) === 27) &&
+        (!st.h3?.isSlotVisible || st.h3.isSlotVisible(w)));
+      const slot = slots.find((w) => !String(w.value || "").trim()) || slots[0];
       if (!slot) return;
       if (isMobileViewport()) {
         st.mobileDrawerOpen = true;
@@ -10821,7 +11078,11 @@
       }
       if (st.openAssetSlotIdx < 0) return;
       const wrap = document.querySelector(`[data-ref-slot-wrap="${st.openAssetSlotIdx}"]`);
-      if (wrap && !wrap.contains(ev.target)) {
+      if (!wrap) {
+        st.openAssetSlotIdx = -1;
+        return;
+      }
+      if (!wrap.contains(ev.target)) {
         st.openAssetSlotIdx = -1;
         renderEasyControls();
       }
@@ -10845,7 +11106,7 @@
           || $("user-popover")?.classList.contains("open")
         );
         if (hostMenuOpen) return;
-        if ((st.hy15 || st.h3) && st.mode === "easy" && st.openAssetSlotIdx >= 0 && !isMobileViewport()) {
+        if (st.mode === "easy" && st.openAssetSlotIdx >= 0 && !isMobileViewport()) {
           ev.stopPropagation?.();
           const idx = st.openAssetSlotIdx;
           st.openAssetSlotIdx = -1;
@@ -10857,19 +11118,31 @@
     });
 
     document.addEventListener("paste", async (ev) => {
-      if (st.mode !== "easy" || currentStatus()?.state !== "ready" || preparingStudio()) return;
+      const s = currentStatus();
+      if (
+        st.mode !== "easy" ||
+        s?.state !== "ready" ||
+        s.private_task_gate?.locked ||
+        preparingStudio() ||
+        isWorkflowLoading() ||
+        currentWorkflowError()
+      ) {
+        return;
+      }
       const activeTag = document.activeElement?.tagName;
       if (activeTag === "TEXTAREA" || activeTag === "INPUT") return;
-      const mediaWidgets = st.widgets.filter((w) => w.kind === "image" || w.kind === "video");
-      if (!mediaWidgets.length) return;
+      const allMedia = st.widgets.filter(isMediaWidget);
+      const isVisibleImg = (w) => Boolean(w && w.kind === "image" && (!st.h3?.isSlotVisible || st.h3.isSlotVisible(w)));
+      const openCandidate = st.openAssetSlotIdx >= 0 ? allMedia[st.openAssetSlotIdx] : null;
+      const targetSlot = isVisibleImg(openCandidate) ? openCandidate : allMedia.find(isVisibleImg);
+      if (!targetSlot) return;
       const items = ev.clipboardData?.items || [];
       for (const it of items) {
         if (it.kind === "file" && /^image\//i.test(it.type)) {
           const f = it.getAsFile();
           if (f) {
             ev.preventDefault();
-            const targetIdx = st.openAssetSlotIdx >= 0 ? st.openAssetSlotIdx : 0;
-            await handleDirectFileUploadForSlot(mediaWidgets[targetIdx] || mediaWidgets[0], f);
+            await handleDirectFileUploadForSlot(targetSlot, f);
             break;
           }
         }
@@ -10898,6 +11171,7 @@
     const onViewportResize = () => {
       syncHeaderAndViewport();
       syncOpenCascadeLayout();
+      syncAssetPickerViewport();
     };
     window.addEventListener("resize", onViewportResize);
     window.visualViewport?.addEventListener("resize", onViewportResize);
@@ -10975,12 +11249,19 @@
   }
 
   function resetProfileStudioState() {
+    (typeof getBridge === "function" ? getBridge() : null)?.clearCanvas?.();
     st._missedJobUpdate = false;
     st.preparedBridge = st.replacedBridge = st.plainLoading = null;
     st.formProject = "";
+    st._canvasProject = "";
+    st.plainProStart = "";
     st.plainIsolating = false;
     st.frameError = false;
     st.plainError = false;
+    if (st.mobileDrawerOpen) {
+      st.mobileDrawerOpen = false;
+      $("easy-studio")?.classList.remove("drawer-open");
+    }
     const loading = $("studio-loading");
     if (loading) loading.hidden = true;
     const hero = $("easy-hero-viewport");
@@ -11155,6 +11436,7 @@
       renderHuntPanel(serverNow);
       syncHeaderAndViewport();
       if (s && s.state === "ready") {
+        if (!st._canvasProject) st._canvasProject = currentActiveProjectId();
         if (s.profile && st.loadedProfileId && s.profile !== st.loadedProfileId) {
           resetProfileStudioState();
           st._prevFetchingCount = 0;
@@ -11295,8 +11577,11 @@
         st.h3Session.dispose();
         st.h3Session = null;
       }
-      const previousProject = (st.hy15 || st.h3)?.project || st.formProject;
-      if (previousProject && previousProject !== currentActiveProjectId()) {
+      const nextProject = currentActiveProjectId();
+      const previousProject = (st.hy15 || st.h3)?.project || st.formProject || st._canvasProject || "";
+      st._canvasProject = nextProject;
+      if (!previousProject || previousProject !== nextProject) {
+        getBridge()?.clearCanvas?.();
         st.preparedBridge = null;
         st.frameError = false;
         st.plainLoading = null;
@@ -11366,19 +11651,23 @@
         $("easy-fs-close")?.click();
         $("easy-fs-img")?.removeAttribute("src");
       }
+      const sNow = currentStatus();
+      const readyUnlocked = Boolean(sNow?.state === "ready" && !sNow.private_task_gate?.locked);
       const pickerOpen = st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0;
-      if (pickerOpen) renderEasyControls();
+      if (pickerOpen && readyUnlocked && st.mode === "easy") renderEasyControls();
       if (change?.event === "deleted" && !change.upload) {
         st.jobs = st.jobs.filter(j => j.id !== change.id);
-        renderStageAndFilmstrip();
+        if (readyUnlocked) renderStageAndFilmstrip();
       }
       if (!change?.upload) st._refreshMovedJobs = true;
       clearTimeout(st._libraryRefreshTimer);
       st._libraryRefreshTimer = setTimeout(() => {
         if (currentStatus()?.private_task_gate?.locked) return;
         if (st.openAssetSlotIdx >= 0 || st.mobilePickerSlotIdx >= 0) refreshAssetLibrary();
-        if (st._refreshMovedJobs && currentStatus()?.state === "ready") refreshEasyJobs(true, true);
-        st._refreshMovedJobs = false;
+        if (st._refreshMovedJobs && currentStatus()?.state === "ready") {
+          st._refreshMovedJobs = false;
+          refreshEasyJobs(true, true);
+        }
       }, 200);
     },
     invalidateJobCache: invalidateJobExecutionCache,

@@ -88,11 +88,22 @@ def up(path="/system_stats"):
         return False
 
 
+class _TopLevelSafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization when Hugging Face redirects onto a third-party CDN host."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        nr = urllib.request.HTTPRedirectHandler.redirect_request(self, req, fp, code, msg, headers, newurl)
+        if nr is not None and urllib.parse.urlparse(newurl).hostname != urllib.parse.urlparse(req.full_url).hostname:
+            nr.headers.pop("Authorization", None)
+            nr.unredirected_hdrs.pop("Authorization", None)
+        return nr
+
+
 def fetch(url, timeout=60):
     req = urllib.request.Request(url, headers={"User-Agent": "comfy-colab-kit"})
     if os.environ.get("HF_TOKEN") and url.startswith("https://huggingface.co/"):
         req.add_header("Authorization", "Bearer " + os.environ["HF_TOKEN"])
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    opener = urllib.request.build_opener(_TopLevelSafeRedirect)
+    with opener.open(req, timeout=timeout) as r:
         return r.read()
 
 
@@ -110,15 +121,20 @@ HF_RE = re.compile(r"^https://huggingface\.co/([^/]+/[^/]+)/resolve/([^/]+)/(.+)
 # (Xet-backed repos report 403/429 stalls on shared Colab IPs), so the Range fan-out is the fast path.
 # Chunks land in <tmp>/<name>.parts/ so a killed file resumes where it stopped instead of restarting.
 DL_SCRIPT = r"""
-import os, sys, time, math, shutil, hashlib, threading, queue
+import os, sys, time, math, shutil, hashlib, threading, queue, subprocess, re
 import urllib.request, urllib.error, urllib.parse
 
 REPO, FNAME, REV, TMP = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 EXPECT_SHA = (sys.argv[5] if len(sys.argv) > 5 else "")
 CONNS = max(1, int(os.environ.get("KIT_DL_CONNS", "8")))
-CHUNK = max(16, int(os.environ.get("KIT_DL_CHUNK_MB", "256"))) * 1024 * 1024
+CHUNK = max(16, int(os.environ.get("KIT_DL_CHUNK_MB", "64"))) * 1024 * 1024
 TOKEN = os.environ.get("HF_TOKEN") or ""
+USE_TOKEN = bool(TOKEN)
 URL = "https://huggingface.co/{}/resolve/{}/{}".format(REPO, REV or "main", FNAME)
+
+
+class Fatal(Exception):
+    pass
 
 
 class _SafeRedirect(urllib.request.HTTPRedirectHandler):
@@ -130,19 +146,70 @@ class _SafeRedirect(urllib.request.HTTPRedirectHandler):
         return new
 
 
-def total_size(url):
-    # One probe request to learn the object size. The signed CDN URL it redirects to is deliberately
-    # NOT reused: sharing one signed URL across parallel ranges is what throttles the CDN to ~65 MB/s.
+def _probe_size_once(url, with_token):
     opener = urllib.request.build_opener(_SafeRedirect)
     hdrs = {"User-Agent": "comfy-colab-kit", "Range": "bytes=0-0", "Accept-Encoding": "identity"}
-    if TOKEN:
+    if with_token and TOKEN:
         hdrs["Authorization"] = "Bearer " + TOKEN
-    with opener.open(urllib.request.Request(url, headers=hdrs), timeout=60) as r:
+    with opener.open(urllib.request.Request(url, headers=hdrs), timeout=45) as r:
         cr = r.headers.get("Content-Range")
         etag = (r.headers.get("ETag") or r.headers.get("x-linked-etag") or "").strip().strip('"')
         if r.status != 206 or not cr:
             raise RuntimeError("server ignored Range (status {})".format(r.status))
         return int(cr.rsplit("/", 1)[1]), etag
+
+
+def _http_code_from_err(err):
+    resp = getattr(err, "response", None)
+    sc = getattr(resp, "status_code", None) or getattr(err, "code", None)
+    if isinstance(sc, int) and sc in (401, 403):
+        return sc
+    if "GatedRepoError" in type(err).__name__:
+        return 403
+    m = re.search(
+        r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?:\s+Error)?|status)\s*[:=]?\s*(401|403)\b"
+        r"|\b(401)\s+Unauthorized\b|\b(403)\s+(?:Client Error|Forbidden)\b",
+        str(err),
+        re.IGNORECASE,
+    )
+    if m:
+        return int(m.group(1) or m.group(2) or m.group(3))
+    return 0
+
+
+def total_size(url):
+    # One probe request to learn the object size.
+    # Tradeoff: If a configured HF_TOKEN is expired/invalid, HF can reject it with 401 or 403 even on
+    # public repos, and shared Colab egress IPs can hit transient CDN/rate-limit 403s. Always try one
+    # anonymous probe on 401/403 for non-gated repos when a token was sent, and only treat 403 as
+    # non-retryable `Fatal` when the model is declared `gated` (public-repo 403 falls through to retry).
+    global USE_TOKEN
+    is_gated = len(sys.argv) > 6 and sys.argv[6] == "1"
+    try:
+        return _probe_size_once(url, USE_TOKEN)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403) and is_gated:
+            why = ("invalid HF_TOKEN or license not accepted" if TOKEN
+                   else "gated repository requires HF_TOKEN_FILE and accepting license")
+            raise Fatal("Fatal: HTTP {} on {}/{}: {} on https://huggingface.co/{}".format(
+                e.code, REPO, FNAME, why, REPO))
+        if e.code in (401, 403) and USE_TOKEN:
+            USE_TOKEN = False
+            try:
+                res = _probe_size_once(url, False)
+                print("  HF_TOKEN rejected with {} on public repo {}; continuing anonymously".format(e.code, REPO), flush=True)
+                return res
+            except urllib.error.HTTPError as anon_err:
+                if anon_err.code == 401:
+                    raise Fatal("Fatal: HTTP 401 on {}/{}: invalid HF_TOKEN or license not accepted on https://huggingface.co/{}".format(
+                        REPO, FNAME, REPO))
+                raise
+        if e.code == 401:
+            why = ("invalid HF_TOKEN or license not accepted" if TOKEN
+                   else "gated repository requires HF_TOKEN_FILE and accepting license")
+            raise Fatal("Fatal: HTTP 401 on {}/{}: {} on https://huggingface.co/{}".format(
+                REPO, FNAME, why, REPO))
+        raise
 
 
 def sha256_of(path):
@@ -156,6 +223,7 @@ def sha256_of(path):
 def fetch_range(url, total, out_path):
     # One disk write pass: chunks are written straight into the final file at their offsets.
     # A sidecar bitmap keeps resume state, so a killed download continues instead of restarting.
+    shutil.rmtree(os.path.join(os.path.dirname(out_path) or ".", ".cache"), ignore_errors=True)
     nchunks = max(1, int(math.ceil(total / float(CHUNK))))
     bounds = [(i * CHUNK, min(total, (i + 1) * CHUNK) - 1) for i in range(nchunks)]
     bitmap = out_path + ".chunks"
@@ -221,10 +289,10 @@ def fetch_range(url, total, out_path):
                     s = start_b + have
                     hdrs = {"User-Agent": "comfy-colab-kit", "Accept-Encoding": "identity",
                             "Range": "bytes={}-{}".format(s, end_b)}
-                    if TOKEN:
+                    if USE_TOKEN and TOKEN:
                         hdrs["Authorization"] = "Bearer " + TOKEN
                     opener = urllib.request.build_opener(_SafeRedirect)
-                    with opener.open(urllib.request.Request(url, headers=hdrs), timeout=120) as r:
+                    with opener.open(urllib.request.Request(url, headers=hdrs), timeout=45) as r:
                         if r.status != 206:
                             raise RuntimeError("no range support (status {})".format(r.status))
                         buf = b""
@@ -233,7 +301,7 @@ def fetch_range(url, total, out_path):
                             if not b:
                                 break
                             buf += b
-                            if len(buf) >= (8 << 20):
+                            if len(buf) >= (2 << 20):
                                 if have + len(buf) > need:
                                     raise RuntimeError("chunk {} overflow ({} > {})".format(i, have + len(buf), need))
                                 _pwrite_all(buf, start_b + have)
@@ -292,11 +360,23 @@ def fetch_range(url, total, out_path):
     print("DL_PROGRESS {} {}".format(total, total), flush=True)
 
 
-class Fatal(Exception):
-    pass
+def _dir_actual_bytes(root_dir):
+    total_b = 0
+    for r_dir, _, f_list in os.walk(root_dir):
+        for fn in f_list:
+            if fn.endswith((".chunks", ".lock", ".metadata")):
+                continue
+            try:
+                st_info = os.lstat(os.path.join(r_dir, fn))
+                blocks = getattr(st_info, "st_blocks", None)
+                total_b += (blocks * 512) if blocks is not None else st_info.st_size
+            except OSError:
+                pass
+    return total_b
 
 
 out = None
+total = 0
 try:
     total, etag = total_size(URL)
     out = os.path.join(TMP, os.path.basename(FNAME))
@@ -306,19 +386,78 @@ try:
             os.remove(out)
             if os.path.exists(out + ".chunks"):
                 os.remove(out + ".chunks")
-            raise Fatal("sha256 mismatch")  # corrupt transfer: retrying the same way will not help
-except Fatal:
-    raise
+            raise Fatal("Fatal: sha256 mismatch")  # corrupt transfer: retrying the same way will not help
+except Fatal as fe:
+    sys.stderr.write(str(fe) + "\n")
+    sys.exit(2)
 except Exception as e:
+    # Remove any pre-allocated sparse Range target and old fallback cache before fallback so
+    # /content/hf never holds double copies (~70 GB ENOSPC on BF16 models).
+    if out:
+        for stale_p in (out, out + ".chunks"):
+            try:
+                if os.path.exists(stale_p):
+                    os.remove(stale_p)
+            except OSError:
+                pass
+    shutil.rmtree(os.path.join(TMP, ".cache"), ignore_errors=True)
     print("  range download failed ({!r}); falling back to huggingface_hub".format(e), flush=True)
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    is_gated = len(sys.argv) > 6 and sys.argv[6] == "1"
+    baseline_b = _dir_actual_bytes(TMP)
+    fb_stop = threading.Event()
+    fb_boot_deadline = time.time() + 180.0
+
+    def _report_fallback():
+        while not fb_stop.wait(1.0):
+            cur_b = _dir_actual_bytes(TMP)
+            if cur_b > baseline_b:
+                print("DL_PROGRESS {} {}".format(cur_b, total or cur_b), flush=True)
+            elif time.time() < fb_boot_deadline:
+                # Keep stall watchdog informed during bounded pip bootstrap / pre-first-byte redirect handshake.
+                print("DL_ALIVE", flush=True)
+
+    fb_mon = threading.Thread(target=_report_fallback, daemon=True)
+    fb_mon.start()
     try:
-        from huggingface_hub import hf_hub_download
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=False)
-        from huggingface_hub import hf_hub_download
-    out = hf_hub_download(REPO, FNAME, revision=REV or "main", local_dir=TMP, token=TOKEN or None)
+        try:
+            from huggingface_hub import hf_hub_download
+        except ImportError:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=False, timeout=180)
+            from huggingface_hub import hf_hub_download
+        eff_tok = TOKEN if (USE_TOKEN and TOKEN) else False
+        try:
+            out = hf_hub_download(REPO, FNAME, revision=REV or "main", local_dir=TMP, token=eff_tok)
+        except Exception as hf_err:
+            code = _http_code_from_err(hf_err)
+            if is_gated and code in (401, 403):
+                why = ("invalid HF_TOKEN or license not accepted" if TOKEN
+                       else "gated repository requires HF_TOKEN_FILE and accepting license")
+                sys.stderr.write("Fatal: HTTP {} on {}/{}: {} on https://huggingface.co/{}\n".format(
+                    code, REPO, FNAME, why, REPO))
+                sys.exit(2)
+            elif eff_tok and not is_gated and code in (401, 403):
+                try:
+                    out = hf_hub_download(REPO, FNAME, revision=REV or "main", local_dir=TMP, token=False)
+                except Exception as anon_hf_err:
+                    anon_code = _http_code_from_err(anon_hf_err)
+                    if anon_code == 401:
+                        sys.stderr.write("Fatal: HTTP 401 on {}/{}: invalid HF_TOKEN or license not accepted on https://huggingface.co/{}\n".format(
+                            REPO, FNAME, REPO))
+                        sys.exit(2)
+                    raise
+            elif code == 401:
+                why = ("invalid HF_TOKEN or license not accepted" if TOKEN
+                       else "gated repository requires HF_TOKEN_FILE and accepting license")
+                sys.stderr.write("Fatal: HTTP 401 on {}/{}: {} on https://huggingface.co/{}\n".format(
+                    REPO, FNAME, why, REPO))
+                sys.exit(2)
+            else:
+                raise
+    finally:
+        fb_stop.set()
+        fb_mon.join(2)
 print(out, flush=True)
 """
 HF_DL_SCRIPT = DL_SCRIPT
@@ -328,8 +467,12 @@ RAM_STORE_DIR = "/mnt/ram"
 STORE_ROOT = None   # set to a RAM tmpfs root when the RAM model store is active
 MIN_RUNTIME_RAM_FLOOR_BYTES = 12 * 1000 ** 3
 RUNTIME_DECODE_HEADROOM_BYTES = 20 * 1000 ** 3
-STALL_S = int(os.environ.get("KIT_STALL_S", "30"))
-RETRYABLE = re.compile(r"429|Too Many|\b5\d\d\b|timed out|Timeout|Connection|reset by peer")
+STALL_S = int(os.environ.get("KIT_STALL_S", "60"))
+RETRYABLE = re.compile(
+    r"429|Too Many|(?:HTTP(?:/\d(?:\.\d)?)?(?:\s+Error)?|status)\s*[:=]?\s*(?:403|5\d\d)|\b403\s+Client Error|\bForbidden for url|\b50[0-5]\b|"
+    r"IncompleteRead|SSLError|EOF occurred|timed out|Timeout|Connection|reset by peer",
+    re.IGNORECASE,
+)
 
 
 def mem_available():
@@ -350,15 +493,16 @@ def runtime_ram_reserve_bytes(total_model_bytes):
     return max(int(total_model_bytes), MIN_RUNTIME_RAM_FLOOR_BYTES) + RUNTIME_DECODE_HEADROOM_BYTES
 
 
-def _purge_hf_staging_dir(hf_dir):
+def _purge_hf_staging_dir(hf_dir, keep_entries=None):
     if not os.path.isdir(hf_dir):
         return
+    keep = set(keep_entries or ())
     try:
         entries = os.listdir(hf_dir)
     except OSError:
         return
     for entry in entries:
-        if entry.startswith("node_"):
+        if entry.startswith("node_") or entry in keep:
             continue
         epath = os.path.join(hf_dir, entry)
         try:
@@ -537,11 +681,28 @@ def du(path):
     total = 0
     for root, _, files in os.walk(path):
         for f in files:
+            if f.endswith((".chunks", ".lock", ".metadata")):
+                continue
             try:
-                total += os.lstat(os.path.join(root, f)).st_size
+                st_info = os.lstat(os.path.join(root, f))
+                blocks = getattr(st_info, "st_blocks", None)
+                total += (blocks * 512) if blocks is not None else st_info.st_size
             except OSError:
                 pass
     return total
+
+
+def _kill_proc_tree(p):
+    if os.name != "nt" and hasattr(os, "killpg"):
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+            return
+        except OSError:
+            pass
+    try:
+        p.kill()
+    except OSError:
+        pass
 
 
 def comfy_busy():
@@ -680,19 +841,35 @@ class Downloads:
         tmp = f"{DISK_HF_TMP if use_disk_tmp else HF_TMP}/{m['id']}"
         pausable = not m.get("core")
         attempt = 0
+        stall_count = 0
         while not self._stopped.is_set():
-            p = subprocess.Popen([sys.executable, "-c", HF_DL_SCRIPT, repo, fname, rev, tmp, m.get("sha256") or ""],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+            with self.lock:
+                # Clear any byte count left over from a previous killed/failed attempt before spawning
+                # so progress reporting and stall detection never inherit a frozen byte watermark.
+                self.child_bytes.pop(m["id"], None)
+            cmd = [sys.executable, "-c", HF_DL_SCRIPT, repo, fname, rev, tmp, m.get("sha256") or ""]
+            if m.get("gated"):
+                cmd.append("1")
+            p = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                start_new_session=(os.name != "nt"),
+            )
             with self.lock:
                 if self._stopped.is_set():
-                    p.kill()
+                    _kill_proc_tree(p)
                     p.wait()
                     return
+                self.child_bytes.pop(m["id"], None)
                 self.live[m["id"]] = tmp
                 self.procs[m["id"]] = (p, pausable)
             if pausable and self.paused:
                 p.send_signal(signal.SIGSTOP)
             out = []
+            alive_box = [0.0]
 
             def _pump():
                 for line in p.stdout:
@@ -703,6 +880,9 @@ class Downloads:
                                 self.child_bytes[m["id"]] = n
                         except (IndexError, ValueError):
                             pass
+                    elif line.startswith("DL_ALIVE"):
+                        with self.lock:
+                            alive_box[0] = time.time()
                     else:
                         out.append(line)
             reader = threading.Thread(target=_pump, daemon=True)
@@ -710,25 +890,25 @@ class Downloads:
             last, last_t, stalled = -1, time.time(), False
             while p.poll() is None:
                 if self._stopped.wait(3):
-                    try:
-                        p.kill()
-                    except OSError:
-                        pass
+                    _kill_proc_tree(p)
                     break
                 if pausable and self.paused:
                     last_t = time.time()  # paused time is not a stall
                     continue
                 with self.lock:
                     reported = self.child_bytes.get(m["id"])
+                    alive_t = alive_box[0]
                 size = reported if reported is not None else du(tmp)
                 target = int(m.get("size_gb", 0) * 1e9)
                 is_verifying = target > 0 and size >= int(target * 0.98)
                 max_stall = (self.stall_s * 3) if is_verifying else self.stall_s
                 if size != last:
                     last, last_t = size, time.time()
+                elif alive_t > last_t:
+                    last_t = alive_t
                 elif time.time() - last_t > max_stall:
                     print(f"  stall: no bytes for {max_stall}s on {m['id']}; restarting that file", flush=True)
-                    p.kill()
+                    _kill_proc_tree(p)
                     stalled = True
                     break
             p.wait()
@@ -744,7 +924,16 @@ class Downloads:
             attempt += 1
             if stalled:
                 self.restarts += 1
-            if attempt >= 8 or (not stalled and not RETRYABLE.search(text)):
+                stall_count += 1
+            is_fatal = "Fatal:" in text or p.returncode == 2
+            if is_fatal or attempt >= 8 or (not stalled and not RETRYABLE.search(text)):
+                if stalled and not is_fatal:
+                    prog_gb = max(0.0, float(last)) / 1e9
+                    tot_gb = float(m.get("size_gb") or 0)
+                    tail_note = f" ({text[-160:]})" if text else ""
+                    raise RuntimeError(
+                        f"download stalled {stall_count} times across {attempt} attempts ({prog_gb:.2f}/{tot_gb:.2f} GB) from {repo}/{fname}{tail_note}"
+                    )
                 raise RuntimeError(text[-300:] or f"exit {p.returncode}")
             wait = 2 if stalled else min(120, 10 * 2 ** (attempt - 1))
             if not stalled:
@@ -1638,6 +1827,7 @@ def _sync_hunyuan_metadata(g, nodes, wf):
 
 H3_VIDEO_WORKFLOWS = {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet", "h3-t2v",
                       "h3-continue", "h3-extender-latent", "h3-character-swap"}
+H3_EDIT_EXTRA_IMAGE_IDS = (63, 64, 65, 66)
 
 
 def _uses_h3_video_adapter(wf):
@@ -1645,6 +1835,13 @@ def _uses_h3_video_adapter(wf):
     # optional enhancer. Old custom copies use the original, unmodified input IDs.
     return wf["id"] in H3_VIDEO_WORKFLOWS and any(
         len(item) >= 2 and str(item[0]) == "9101" and item[1] == "enhance" for item in wf.get("app_inputs", [])
+    )
+
+
+def _uses_h3_edit_adapter(wf):
+    # Keep custom copies that still expose node 56 and a single reference image untouched.
+    return wf["id"] == "h3-edit" and any(
+        len(item) >= 2 and str(item[0]) == "115" and item[1] == "aspect_ratio" for item in wf.get("app_inputs", [])
     )
 
 
@@ -1757,11 +1954,148 @@ def _h3_extender(g, nodes, prompt, continuation):
     _h3_link(g, final, output, "video")
 
 
+def _apply_h3_image_edit(g, wf):
+    """Expand official single-slot h3-edit to 5 reference image slots + KitH3Resolution(115)."""
+    nodes = {n["id"]: n for n in g["nodes"]}
+    required = {32, 34, 45, 48, 56}
+    if not required.issubset(nodes):
+        missing = sorted(required - nodes.keys())
+        raise RuntimeError(f"{wf['id']}: missing required H3 image edit template nodes {missing}")
+    # Tradeoff note: official_minimax_h3_image_edit.json is upstream_sha256-locked (last_node_id == 62)
+    # where node 56 is ResizeImageMaskNode ("scale total pixels", 4 MP) -> node 48 ("scale to multiple", 32);
+    # node IDs 63..74 and 115 are reserved above 62 for slots 2..5 and KitH3Resolution, removing only GetImageSize(50).
+    mp = nodes[56]["widgets_values"][1] if len(nodes[56].get("widgets_values") or []) > 1 else 4
+    removed = {50}
+    removed_links = {link[0] for link in g["links"] if link[1] in removed or link[3] in removed}
+    g["nodes"] = [n for n in g["nodes"] if n["id"] not in removed]
+    g["links"] = [link for link in g["links"] if link[0] not in removed_links]
+    for n in g["nodes"]:
+        for inp in n.get("inputs") or []:
+            if inp.get("link") in removed_links:
+                inp["link"] = None
+        for out in n.get("outputs") or []:
+            if out.get("links"):
+                out["links"] = [lid for lid in out["links"] if lid not in removed_links]
+
+    first = nodes[45]
+    first["widgets_values"][0] = ""
+    base_x, base_y = first.get("pos") or [50, 680]
+    tmpl_up, tmpl_align = nodes[56], nodes[48]
+    up_x, up_y = tmpl_up.get("pos") or [520, 860]
+    al_x, al_y = tmpl_align.get("pos") or [520, 680]
+    raw_refs = [first]
+    conditioned_refs = [tmpl_align]
+    for offset, nid in enumerate(H3_EDIT_EXTRA_IMAGE_IDS, 1):
+        extra = {
+            "id": nid,
+            "type": "LoadImage",
+            "pos": [base_x, base_y + 420 * offset],
+            "size": list(first.get("size") or [420, 390]),
+            "flags": {},
+            "mode": 0,
+            "inputs": [],
+            "outputs": [
+                {"name": "IMAGE", "type": "IMAGE", "links": []},
+                {"name": "MASK", "type": "MASK", "links": None},
+            ],
+            "properties": {"Node name for S&R": "LoadImage"},
+            "widgets_values": ["", "image"],
+            "widgets_values_named": {"image": "", "upload": "image"},
+        }
+        up_id = 65 + 2 * offset
+        al_id = 66 + 2 * offset
+        upscale = {
+            "id": up_id,
+            "type": "ResizeImageMaskNode",
+            "pos": [up_x, up_y + 420 * offset],
+            "size": list(tmpl_up.get("size") or [270, 110]),
+            "flags": {},
+            "mode": 0,
+            "inputs": [{"name": "input", "type": "IMAGE,MASK", "link": None}],
+            "outputs": [{"name": "resized", "type": "IMAGE", "links": []}],
+            "properties": {"Node name for S&R": "ResizeImageMaskNode"},
+            "widgets_values": list(tmpl_up["widgets_values"]),
+            "widgets_values_named": dict(tmpl_up.get("widgets_values_named") or {
+                "resize_type": "scale total pixels",
+                "resize_type.megapixels": 4,
+                "scale_method": "area",
+            }),
+        }
+        align = {
+            "id": al_id,
+            "type": "ResizeImageMaskNode",
+            "pos": [al_x, al_y + 420 * offset],
+            "size": list(tmpl_align.get("size") or [270, 110]),
+            "flags": {},
+            "mode": 0,
+            "inputs": [{"name": "input", "type": "IMAGE,MASK", "link": None}],
+            "outputs": [{"name": "resized", "type": "IMAGE", "links": []}],
+            "properties": {"Node name for S&R": "ResizeImageMaskNode"},
+            "widgets_values": list(tmpl_align["widgets_values"]),
+            "widgets_values_named": dict(tmpl_align.get("widgets_values_named") or {
+                "resize_type": "scale to multiple",
+                "resize_type.multiple": 32,
+                "scale_method": "area",
+            }),
+        }
+        g["nodes"].extend((extra, upscale, align))
+        g["last_node_id"] = max(al_id, g["last_node_id"])
+        _h3_link(g, extra, upscale, "input")
+        _h3_link(g, upscale, align, "input")
+        raw_refs.append(extra)
+        conditioned_refs.append(align)
+
+    textgen = nodes[34]
+    existing_tg = {inp["name"] for inp in textgen["inputs"]}
+    insert_at = next(
+        (i + 1 for i, inp in enumerate(textgen["inputs"]) if inp["name"] == "images.image2"),
+        len(textgen["inputs"]),
+    )
+    added_ports = [
+        {"name": f"images.image{i}", "shape": 7, "type": "IMAGE", "link": None}
+        for i in range(3, 6) if f"images.image{i}" not in existing_tg
+    ]
+    if added_ports:
+        textgen["inputs"][insert_at:insert_at] = added_ports
+        _h3_reindex_inputs(g, textgen)
+
+    sockets = [(f"image_{i}", "IMAGE") for i in range(1, 6)]
+    selector = _h3_adapter(g, 115, "KitH3Resolution", [870, 680], [270, 170], sockets, ["INT", "INT"], ["original", mp])
+    selector["outputs"] = [
+        {"name": "width", "type": "INT", "links": []},
+        {"name": "height", "type": "INT", "links": []},
+    ]
+
+    cond = nodes[32]
+    for i, (raw_ref, cond_ref) in enumerate(zip(raw_refs, conditioned_refs), 1):
+        if i > 1:
+            _h3_link(g, cond_ref, cond, f"images.image_{i}")
+            _h3_link(g, cond_ref, textgen, f"images.image{i}")
+        _h3_link(g, raw_ref, selector, f"image_{i}")
+
+    for out_idx, port_name in enumerate(("width", "height")):
+        slot = next(i for i, inp in enumerate(cond["inputs"]) if inp["name"] == port_name)
+        g["last_link_id"] += 1
+        lid = g["last_link_id"]
+        selector["outputs"][out_idx]["links"].append(lid)
+        cond["inputs"][slot]["link"] = lid
+        g["links"].append([lid, selector["id"], out_idx, cond["id"], slot, "INT"])
+
+    # Tradeoff note: follow the same non-strict zip sync as the video branch below so future upstream
+    # auxiliary virtual widgets never break graph installation.
+    for n in g["nodes"]:
+        named = n.get("widgets_values_named")
+        if named:
+            n["widgets_values_named"] = dict(zip(named, n["widgets_values"]))
+
+
 def _apply_h3(g, wf):
     wid = wf["id"]
     enhancer = wf.get("h3_enhancer") or {}
     g.setdefault("extra", {})["kit_h3"] = {"id": wid, "enhancer": enhancer}
     if wid not in H3_VIDEO_WORKFLOWS:
+        if _uses_h3_edit_adapter(wf):
+            _apply_h3_image_edit(g, wf)
         return  # Image templates already have native prompt enhancement.
     nodes = {n["id"]: n for n in g["nodes"]}
     images = []
@@ -1819,7 +2153,8 @@ def prepare_workflow(wf, data, default_view):
     """Apply workflow overrides and runtime settings, then expose the same graph in App mode."""
     g = png_workflow(data) if wf["format"] == "png" else json.loads(data)
     nodes = {n["id"]: n for n in g.get("nodes", [])}
-    # The preset supplies defaults. Explicit profile and GPU widget overrides take precedence.
+    # The preset supplies defaults. Explicit profile and GPU widget overrides take precedence
+    # (and intentionally run before _apply_h3 so template node 56 overrides propagate into node 115).
     if wf.get("hy15"):
         _apply_hunyuan_video(g, nodes, wf)
     for o in wf.get("overrides", []):
@@ -1846,12 +2181,13 @@ def prepare_workflow(wf, data, default_view):
     _link_turbo_shift_switch(g)
     _promote_trim_audio_start(g)
     h3_video = _uses_h3_video_adapter(wf)
-    if h3_video:
+    h3_edit = _uses_h3_edit_adapter(wf)
+    if h3_video or h3_edit:
         wf = {**wf, "app_inputs": [[_h3_app_id(nid), *rest] for nid, *rest in wf["app_inputs"]],
               "app_outputs": [_h3_app_id(nid) for nid in wf.get("app_outputs") or []]}
     wf = _attach_controlnet_ref_image(g, wf)
     wf = _attach_continuation_color_transfer(g, wf)
-    if h3_video or (wf.get("h3_enhancer") and wf["id"] not in H3_VIDEO_WORKFLOWS):
+    if h3_video or h3_edit or (wf.get("h3_enhancer") and wf["id"] not in H3_VIDEO_WORKFLOWS):
         _apply_h3(g, wf)
     decorate_app_nodes(g, wf)
     extra = g.setdefault("extra", {})
@@ -1931,7 +2267,7 @@ def install_workflows(update_default=True):
     for wf in PLAN["workflows"]:
         data = wf["inline"].encode() if wf.get("inline") else fetch(wf["url"])
         g = prepare_workflow(wf, data, PLAN.get("default_view", "app"))
-        if (PLAN.get("fetch_only") and PLAN.get("h3_video_adapter")
+        if (PLAN.get("fetch_only") and (PLAN.get("h3_video_adapter") or PLAN.get("h3_image_adapter"))
                 and wf.get("custom_nodes") and not _uses_h3_video_adapter(wf)):
             registry = _check_legacy_h3_plugins(wf, g, registry)
         _ensure_input_assets(g)
@@ -1942,7 +2278,10 @@ def install_workflows(update_default=True):
                     f.write(fetch(u, timeout=600))
                 os.replace(dst + ".part", dst)
         name = f"{wf['id']}.json"
-        json.dump(g, open(f"{d}/{name}", "w"), ensure_ascii=False)
+        wf_dst = f"{d}/{name}"
+        with open(wf_dst + ".part", "w", encoding="utf-8") as wf_f:
+            json.dump(g, wf_f, ensure_ascii=False)
+        os.replace(wf_dst + ".part", wf_dst)
         if wf.get("default"):
             default_file = name
         print(f"  workflow {name} ({wf['title']})", flush=True)
@@ -1951,9 +2290,19 @@ def install_workflows(update_default=True):
             {"id": w["id"], "title": w.get("title", w["id"]), "file": f"{w['id']}.json"}
             for w in PLAN.get("workflows", [])
         ]
-        json.dump({"default_workflow": default_file, "default_view": PLAN.get("default_view", "app"),
-                   "workflows": workflows_summary},
-                  open(f"{COMFY}/user/default/kit.json", "w"))
+        kit_dst = f"{COMFY}/user/default/kit.json"
+        with open(kit_dst + ".part", "w", encoding="utf-8") as kit_f:
+            json.dump(
+                {
+                    "profile": PLAN.get("profile"),
+                    "default_workflow": default_file,
+                    "default_view": PLAN.get("default_view", "app"),
+                    "workflows": workflows_summary,
+                },
+                kit_f,
+                ensure_ascii=False,
+            )
+        os.replace(kit_dst + ".part", kit_dst)
         if default_file and os.path.exists(f"{d}/{default_file}"):
             shutil.copy(f"{d}/{default_file}", f"{COMFY}/default_workflow.json")
 
@@ -2279,10 +2628,16 @@ def _h3_videos():
     return {w["id"] for w in PLAN.get("workflows", []) if _uses_h3_video_adapter(w)}
 
 
-def _check_running_h3_nodes(videos):
+def _h3_multi_edits():
+    return {w["id"] for w in PLAN.get("workflows", []) if _uses_h3_edit_adapter(w)}
+
+
+def _check_running_h3_nodes(videos, edits=()):
     """Installed Python files do not add nodes to an already running ComfyUI process."""
-    names = {"KitH3Prompt"}
-    if videos & {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet", "h3-character-swap"}:
+    names = set()
+    if videos:
+        names.add("KitH3Prompt")
+    if edits or (videos & {"h3-r2v", "h3-i2v", "h3-extend", "h3-controlnet", "h3-character-swap"}):
         names.add("KitH3Resolution")
     if videos & {"h3-continue", "h3-extender-latent"}:
         names.update(("MiniMaxH3Extender", "MiniMaxH3MotionContextDiskFinalDecode", "KitH3VideoOutput"))
@@ -2290,10 +2645,20 @@ def _check_running_h3_nodes(videos):
         names.add("KitH3Continue")
     if "h3-extender-latent" in videos:
         names.add("KitH3MotionPrompt")
+    edit_err_msg = "当前实例尚未加载新版多图编辑节点，请重新启动后再试。"
+    err_msg = edit_err_msg if edits and not videos else "当前实例尚未加载新版视频功能，请重新启动后再试。"
     for name in sorted(names):
         info = json.loads(fetch(f"http://127.0.0.1:{PORT}/object_info/{name}", timeout=10))
         if name not in info:
-            raise RuntimeError("当前实例尚未加载新版视频功能，请重新启动后再试。")
+            raise RuntimeError(err_msg)
+        if edits and name == "KitH3Resolution":
+            spec = info.get(name)
+            # Tradeoff note: degrade-allow simplified object_info entries lacking an "input" dict
+            # (e.g. minimal stubs); live ComfyUI always emits dict input.optional for KitH3Resolution.
+            if isinstance(spec, dict) and isinstance(spec.get("input"), dict):
+                optional = (spec.get("input") or {}).get("optional") or {}
+                if "image_5" not in optional:
+                    raise RuntimeError(edit_err_msg)
 
 
 def _install_h3_nodes(base):
@@ -2317,8 +2682,11 @@ def install_custom_nodes():
     open(f"{base}/kit_heartbeat/web/kit.js", "w").write(KIT_JS)
     # A mixed preset may boot with just its legacy graph. Python nodes must be
     # registered before ComfyUI starts, even when their weights and graphs wait.
-    if not PLAN.get("fetch_only") and (PLAN.get("h3_video_adapter") or _h3_videos()):
+    if not PLAN.get("fetch_only") and (
+        PLAN.get("h3_video_adapter") or PLAN.get("h3_image_adapter") or _h3_videos() or _h3_multi_edits()
+    ):
         _install_h3_nodes(base)
+    newly_installed = []
     for n in PLAN.get("custom_nodes", []):
         dst = f"{base}/{n['id']}"
         if os.path.isdir(dst):
@@ -2338,6 +2706,8 @@ def install_custom_nodes():
                 shutil.rmtree(inner)
         if os.path.exists(f"{dst}/requirements.txt"):
             sh(f"uv pip install --system -q -r {dst}/requirements.txt || pip install -q -r {dst}/requirements.txt", check=False)
+        newly_installed.append(n["id"])
+    return newly_installed
 
 
 def start_tunnel(force_activate=False):
@@ -2724,23 +3094,85 @@ def fetch_only():
     if PLAN.get("xet_high_performance", True):
         os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"  # only bites on the huggingface_hub fallback path
     ids = PLAN.get("fetch_ids") or [w["id"] for w in PLAN["workflows"]]
+    dl = None
     try:
         videos = _h3_videos()
-        if videos:
-            _check_running_h3_nodes(videos)
+        edits = _h3_multi_edits()
+        if videos or edits:
+            _check_running_h3_nodes(videos, edits)
         store = setup_model_store(PLAN)
         if store and not os.path.islink(f"{COMFY}/models"):
             point_models_to(store)
+        newly_installed_nodes = []
+        is_h3_fetch = bool(videos or edits or PLAN.get("h3_video_adapter") or PLAN.get("h3_image_adapter"))
         if PLAN["workflows"]:
-            if not videos and not PLAN.get("h3_video_adapter"):
-                install_custom_nodes()
+            # H3 presets pre-install optional custom_nodes on boot and verify live registration via
+            # `_check_legacy_h3_plugins` / `_check_running_h3_nodes` instead of hot-reloading Python.
+            if not is_h3_fetch:
+                newly_installed_nodes = list(install_custom_nodes() or [])
             install_workflows(update_default=False)
         dl = Downloads(PLAN["models"], PLAN.get("download_concurrency", 8))
         dl.start()
         dl.wait([m["id"] for m in PLAN["models"]])
         dl.sync_links()
         _verify_downloaded_models(PLAN["models"])
+        if not is_h3_fetch and (newly_installed_nodes or PLAN.get("custom_nodes")):
+            live_ready = up()
+            proc_alive = False if live_ready else _comfy_proc_alive()
+            if not live_ready and proc_alive:
+                for _ in range(3):
+                    time.sleep(1)
+                    if up():
+                        live_ready = True
+                        break
+            missing_before = (
+                _workflows_missing_live_nodes(PLAN.get("workflows") or [], strict=True)
+                if live_ready
+                else (["<comfy_unresponsive>"] if proc_alive else [])
+            )
+            needs_restart = bool(newly_installed_nodes) or bool(missing_before)
+            if needs_restart and (live_ready or proc_alive):
+                busy_state = None
+                for _ in range(15):
+                    busy_state = _is_comfy_busy()
+                    if busy_state is False:
+                        break
+                    time.sleep(2)
+                if busy_state is True:
+                    raise RuntimeError(
+                        "新节点与模型已下载完成，但当前正在执行生成任务无法自动加载新插件；请待当前任务结束后点击重试以完成节点注册。"
+                    )
+                if busy_state is not False:
+                    raise RuntimeError(
+                        "新节点与模型已下载完成，但当前 ComfyUI 队列状态无响应，暂未强行重启以免中断在途任务；请稍后点击重试。"
+                    )
+                target_nodes = newly_installed_nodes or [n["id"] for n in (PLAN.get("custom_nodes") or [])]
+                print(f"  restarting ComfyUI to register custom nodes: {target_nodes}", flush=True)
+                with open(SWITCH_LOCK_FILE, "w", encoding="utf-8") as lock_f:
+                    lock_f.write(str(time.time()))
+                try:
+                    _stop_comfyui_for_switch()
+                    _launch_comfy_background(append_log=True)
+                    for _ in range(120):
+                        if up():
+                            break
+                        time.sleep(1)
+                    else:
+                        raise RuntimeError("ComfyUI did not come back up after loading new custom nodes")
+                    missing_after = _workflows_missing_live_nodes(PLAN.get("workflows") or [], strict=True)
+                    if missing_after:
+                        raise RuntimeError(
+                            "ComfyUI restarted but required node class(es) failed to register: "
+                            + ", ".join(missing_after[:5])
+                        )
+                finally:
+                    try:
+                        os.unlink(SWITCH_LOCK_FILE)
+                    except OSError:
+                        pass
     except Exception as e:  # noqa: BLE001
+        if dl is not None and hasattr(dl, "stop"):
+            dl.stop()
         print(f"KIT_FETCH_FAILED {json.dumps({'workflows': ids, 'error': repr(e)[:300]})}", flush=True)
         return
     print(f"KIT_FETCHED {json.dumps({'workflows': ids})}", flush=True)
@@ -2760,7 +3192,7 @@ def _stop_comfyui_for_switch():
         time.sleep(0.5)
 
 
-def _prune_unused_models(keep_dests, extra_roots=None):
+def _prune_unused_models(keep_dests, extra_roots=None, preserve_staging_ids=None):
     """Remove cached model weights not needed by the target profile so Colab disk/RAM does not fill up."""
     keep_norm = {d.lstrip("/") for d in keep_dests}
     candidates = []
@@ -2806,7 +3238,7 @@ def _prune_unused_models(keep_dests, extra_roots=None):
         print(f"  pruned {removed_bytes / 1e9:.2f} GB of unused model weights before switch", flush=True)
     if not extra_roots:
         for hf_dir in (f"{RAM_STORE_DIR}/hf", DISK_HF_TMP):
-            _purge_hf_staging_dir(hf_dir)
+            _purge_hf_staging_dir(hf_dir, keep_entries=preserve_staging_ids)
 
 
 def _verify_downloaded_models(models):
@@ -2843,18 +3275,200 @@ def _h3_enhancer_status():
     return {"h3_enhancer_ready": ready}
 
 
+def _workflows_missing_live_nodes(workflows, *, strict=False):
+    """Return active node class names from installed workflow JSONs that are absent from live `/object_info`."""
+    if not workflows:
+        return []
+    registry = None
+    attempts = 3 if strict else 1
+    for i in range(attempts):
+        try:
+            parsed = json.loads(fetch(f"http://127.0.0.1:{PORT}/object_info", timeout=10))
+            if isinstance(parsed, dict) and parsed:
+                registry = parsed
+                break
+        except (OSError, ValueError):
+            pass
+        if i + 1 < attempts:
+            time.sleep(1)
+    if not isinstance(registry, dict) or not registry:
+        return ["<object_info_unavailable>"] if strict else []
+    wf_dir = f"{COMFY}/user/default/workflows"
+    missing = []
+    for wf in workflows:
+        wf_path = os.path.join(wf_dir, f"{wf['id']}.json")
+        try:
+            with open(wf_path, "r", encoding="utf-8") as f:
+                g = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(g, dict):
+            continue
+        subs = {s["id"]: s for s in ((g.get("definitions") or {}).get("subgraphs") or []) if isinstance(s, dict) and s.get("id")}
+        seen = set()
+        pending = [g]
+        while pending:
+            cur = pending.pop()
+            for node in (cur.get("nodes") or []):
+                if not isinstance(node, dict):
+                    continue
+                kind = node.get("type")
+                if not kind or node.get("mode") in (2, 4) or kind in ("Note", "MarkdownNote", "Reroute", "PrimitiveNode"):
+                    continue
+                if kind in subs:
+                    if kind not in seen:
+                        seen.add(kind)
+                        pending.append(subs[kind])
+                elif kind not in registry and kind not in missing:
+                    missing.append(str(kind))
+    return missing
+
+
+def _read_installed_kit_json():
+    try:
+        with open(f"{COMFY}/user/default/kit.json", "r", encoding="utf-8") as f:
+            kit = json.load(f)
+        return kit if isinstance(kit, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_same_profile_retry(plan=None):
+    p = plan if isinstance(plan, dict) else PLAN
+    target_profile = str(p.get("profile") or "").strip()
+    if not target_profile:
+        return False
+    kit = _read_installed_kit_json()
+    if kit is None:
+        return False
+    installed_profile = str(kit.get("profile") or "").strip()
+    if installed_profile:
+        return installed_profile == target_profile
+    # Tradeoff: Pre-upgrade VMs wrote `kit.json` without `"profile"`. Matching `default_workflow` and
+    # workflow subset preserves in-progress `/content/hf/<model_id>` `.chunks` on same-preset retries
+    # (built-in variants that swap weights assign distinct `model.id` suffixes so chunk IDs never collide).
+    planned_wfs = list(p.get("workflows") or [])
+    expected_default = next((f"{w['id']}.json" for w in planned_wfs if w.get("default")), None)
+    installed_ids = {str(w.get("id") or "") for w in (kit.get("workflows") or []) if isinstance(w, dict)}
+    planned_ids = {str(w["id"]) for w in planned_wfs}
+    return bool(planned_ids) and kit.get("default_workflow") == expected_default and planned_ids.issubset(installed_ids)
+
+
+def _running_vm_matches_plan(plan=None, *, check_live=False):
+    """Return True only when the live ComfyUI on this VM already matches the target profile
+    and has all planned workflow JSONs, custom nodes, LoRAs, and required startup model weights on disk."""
+    p = plan if isinstance(plan, dict) else PLAN
+    kit = _read_installed_kit_json()
+    if kit is None:
+        return False
+    target_profile = str(p.get("profile") or "").strip()
+    installed_profile = str(kit.get("profile") or "").strip()
+    planned_wfs = list(p.get("workflows") or [])
+    if target_profile and installed_profile and installed_profile != target_profile:
+        return False
+    expected_default = next((f"{w['id']}.json" for w in planned_wfs if w.get("default")), None)
+    installed_ids = {str(w.get("id") or "") for w in (kit.get("workflows") or []) if isinstance(w, dict)}
+    planned_ids = {str(w["id"]) for w in planned_wfs}
+    if target_profile or planned_wfs:
+        if kit.get("default_workflow") != expected_default or not planned_ids.issubset(installed_ids):
+            return False
+        if not planned_ids and installed_ids:
+            return False
+    for n in (p.get("custom_nodes") or []):
+        nid = str((n or {}).get("id") or "").strip()
+        if nid and not os.path.isdir(f"{COMFY}/custom_nodes/{nid}"):
+            return False
+    if p.get("h3_video_adapter") or p.get("h3_image_adapter"):
+        if not os.path.isfile(f"{COMFY}/custom_nodes/kit_h3/__init__.py"):
+            return False
+        if p.get("h3_image_adapter"):
+            try:
+                with open(f"{COMFY}/custom_nodes/kit_h3/h3_nodes.py", "r", encoding="utf-8") as h3_f:
+                    h3_src = h3_f.read()
+            except OSError:
+                return False
+            if "image_5" not in h3_src:
+                return False
+    wf_dir = f"{COMFY}/user/default/workflows"
+    for w in planned_wfs:
+        wf_file = os.path.join(wf_dir, f"{w['id']}.json")
+        try:
+            if not os.path.isfile(wf_file) or os.path.getsize(wf_file) <= 0:
+                return False
+        except OSError:
+            return False
+        for u in (w.get("loras") or []):
+            lora_dst = f"{COMFY}/models/loras/{u.rsplit('/', 1)[1]}"
+            try:
+                if not os.path.isfile(lora_dst) or os.path.getsize(lora_dst) <= 0:
+                    return False
+            except OSError:
+                return False
+    models = list(p.get("models") or [])
+    required_models = [m for m in models if m.get("core")] if p.get("fast_start", True) else models
+    for m in required_models:
+        dst = f"{COMFY}/models/{m['dest']}"
+        try:
+            if not os.path.isfile(dst) or os.path.getsize(dst) <= 0:
+                return False
+        except OSError:
+            return False
+    if check_live:
+        if p.get("custom_nodes") and _workflows_missing_live_nodes(planned_wfs, strict=True):
+            return False
+        if p.get("h3_video_adapter") or p.get("h3_image_adapter"):
+            vids = {w["id"] for w in planned_wfs if _uses_h3_video_adapter(w)}
+            eds = {w["id"] for w in planned_wfs if _uses_h3_edit_adapter(w)}
+            if vids or eds:
+                try:
+                    _check_running_h3_nodes(vids, eds)
+                except Exception:  # noqa: BLE001
+                    return False
+    return True
+
+
 def main():
+    dl_holder = [None]
+    try:
+        return _main_body(dl_holder)
+    except BaseException:
+        if dl_holder[0] is not None and hasattr(dl_holder[0], "stop"):
+            dl_holder[0].stop()
+        raise
+
+
+def _main_body(dl_holder):
     os.makedirs(LOG, exist_ok=True)
     if PLAN.get("fetch_only"):
         return fetch_only()
     cfg = PLAN["comfyui"]
-    is_switch = bool(PLAN.get("in_place_switch"))
-    if up() and not is_switch:
-        # Do not restart a live editor to install the resume hook. An older
-        # process continues with native events until its next normal setup.
-        print("ComfyUI already running on this VM; skipping setup.", flush=True)
-        print("KIT_READY " + json.dumps({"reused": True}), flush=True)
-        return
+    was_explicit_switch = bool(PLAN.get("in_place_switch"))
+    is_switch = was_explicit_switch
+    same_profile_retry = _is_same_profile_retry(PLAN)
+    if not is_switch:
+        live_up = up()
+        if not live_up and _comfy_proc_alive():
+            for _ in range(3):
+                time.sleep(1)
+                if up():
+                    live_up = True
+                    break
+        if live_up:
+            if _running_vm_matches_plan(PLAN, check_live=True):
+                # Do not restart a live editor to install the resume hook. An older
+                # process continues with native events until its next normal setup.
+                print("ComfyUI already running on this VM; skipping setup.", flush=True)
+                print("KIT_READY " + json.dumps({"reused": True}), flush=True)
+                return
+            print(
+                f"ComfyUI running on this VM does not match target profile '{PLAN.get('profile')}' "
+                "or is missing required workflow/model files; switching in place …",
+                flush=True,
+            )
+            is_switch = True
+        elif _comfy_proc_alive():
+            print("Existing ComfyUI process found unresponsive on :8188; stopping before setup …", flush=True)
+            is_switch = True
     ts("main_start")
 
     # Start model downloads immediately at T0 into RAM tmpfs to saturate the VM's ~7 Gbps network bandwidth.
@@ -2879,7 +3493,12 @@ def main():
             stop_watchdog()
             print(f"In-place profile switch -> {PLAN.get('profile')}: stopping current ComfyUI …", flush=True)
             _stop_comfyui_for_switch()
-            _prune_unused_models(_switch_model_dests())
+            keep_staging = (
+                {m["id"] for m in (PLAN.get("models") or []) if m.get("id")}
+                if (same_profile_retry and not was_explicit_switch)
+                else None
+            )
+            _prune_unused_models(_switch_model_dests(), preserve_staging_ids=keep_staging)
             wf_dir = f"{COMFY}/user/default/workflows"
             if os.path.isdir(wf_dir):
                 for wf_f in os.listdir(wf_dir):
@@ -2899,6 +3518,7 @@ def main():
         if store:
             point_models_to(store)
         dl = Downloads(PLAN["models"], PLAN.get("download_concurrency", 8))
+        dl_holder[0] = dl
         dl.start()  # downloads run in parallel from here with everything below
         ts("downloads_started")
 

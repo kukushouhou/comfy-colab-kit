@@ -11,12 +11,14 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 const elements = {};
 function element() {
   return {
-    classList: { toggle() {}, remove() {}, add() {} }, addEventListener() {},
+    classList: { toggle() {}, remove() {}, add() {} }, addEventListener() {}, prepend() {},
     querySelector: () => null, querySelectorAll: () => [],
   };
 }
 for (const name of ["easy-wf-tabs", "easy-run-btn", "easy-mobile-run", "easy-form-scroll", "easy-fetch-card",
-  "easy-adv-toggle-btn", "hy15-details-toggle", "hy15-plan-state", "comfy-frame"]) elements[name] = element();
+  "easy-adv-toggle-btn", "hy15-details-toggle", "hy15-plan-state", "comfy-frame",
+  "studio-loading", "studio-loading-title", "studio-loading-detail", "studio-retry",
+  "easy-stage-col", "easy-controls-col", "easy-mobile-bar"]) elements[name] = element();
 const form = elements["easy-form-scroll"], tabs = elements["easy-wf-tabs"], run = elements["easy-run-btn"];
 const card = elements["easy-fetch-card"], download = element();
 card.querySelector = () => download;
@@ -237,18 +239,38 @@ const active = (id) => {
   // Reject an old install, then let the user retry. A late load may not replace
   // either the latest selection or edits made before the next graph was ready.
   corrupt = true; await select(fast); await tick();
+  assert.equal(elements["studio-loading"].hidden, true);
+  assert.equal(elements["easy-controls-col"].inert, false);
+  assert.equal(elements["easy-form-scroll"].inert, false);
+  assert.equal(elements["comfy-frame"].inert, false);
   assert.equal(run.disabled, true);
+  assert.equal(run.textContent, "工作流出错");
+  assert.equal(elements["easy-mobile-run"].disabled, true);
+  assert.equal(elements["easy-mobile-run"].textContent, "工作流出错");
   await submit(); assert.equal(submissions.length, 1);
   corrupt = false; await select(fast); await tick();
   active(fast);
+  assert.equal(run.disabled, false);
+  assert.equal(run.textContent, "运行");
+  assert.equal(run.title, "");
   // A valid workflow opened manually after an error becomes the source on return.
   corrupt = true; await select(fine); await tick();
   assert.ok(st.hy15.loadError);
+  assert.equal(elements["studio-loading"].hidden, true);
+  assert.equal(elements["easy-controls-col"].inert, false);
+  assert.equal(elements["easy-form-scroll"].inert, false);
+  assert.equal(elements["comfy-frame"].inert, false);
+  assert.equal(run.disabled, true);
+  assert.equal(run.textContent, "工作流出错");
+  assert.equal(elements["easy-mobile-run"].disabled, true);
+  assert.equal(elements["easy-mobile-run"].textContent, "工作流出错");
   corrupt = false;
   harness.setMode("pro"); await bridge.loadWorkflow(fine);
   write(44, "text", "native recovery");
   harness.setMode("easy"); await tick();
   active(fine);
+  assert.equal(run.disabled, false);
+  assert.equal(run.textContent, "运行");
   assert.equal(widget(44, "text").value, "native recovery");
   await select(fast); await tick();
   pausedLoad = new Promise((r) => { release = r; });
@@ -334,11 +356,15 @@ const active = (id) => {
   S.models.on_demand = [];
   assert.equal(st.hy15.spec.mode, "fast");
 
-  // Project switch removes access to the previous graph before any fetch resolves.
+  // Project switch removes access to the previous graph synchronously without locking Pro.
   harness.setMode("pro");
   project = "gamma";
   window.kitStudio.onProjectChanged();
-  assert.equal(elements["comfy-frame"].inert, true);
+  assert.equal(bridge.getActiveWorkflowId(), "");
+  assert.equal(bridge.getHy15WorkflowId(), "");
+  assert.equal(window.app.graph.nodes.length, 0);
+  assert.equal(window.__kitLoadedWf, "");
+  assert.equal(elements["comfy-frame"].inert, false);
   await tick();
   assert.equal(elements["comfy-frame"].inert, false);
   assert.equal(live(44).widgets[0].value, "example");
@@ -359,6 +385,11 @@ const active = (id) => {
   assert.equal(toasts.length, before);
   assert.equal(run.disabled, true);
   assert.match(card.innerHTML, /立即下载/);
+  // Project switch onto an on-demand workflow clears isolating so the draft form is never inert-locked.
+  project = "delta";
+  window.kitStudio.onProjectChanged(); await tick();
+  assert.equal(st.hy15.isolating, false);
+  assert.equal(elements["easy-form-scroll"].inert, false);
   profiles[0].workflows_by_gpu = { G4: [{ id: "gpu-override" }] };
   assert.equal(harness.activeProfileObj().workflows[0].id, "gpu-override");
   delete profiles[0].workflows_by_gpu;

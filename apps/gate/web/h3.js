@@ -4,6 +4,8 @@
     "1:1 (Square)", "2:3 (Portrait Photo)", "3:2 (Photo)", "3:4 (Portrait Standard)",
     "4:3 (Standard)", "9:16 (Portrait Widescreen)", "16:9 (Widescreen)", "21:9 (Ultrawide)",
   ];
+  const EDIT_EXTRA_IDS = [63, 64, 65, 66];
+  const VIDEO_OPTIONAL_IMAGE_IDS = [139, 718];
   const FPS = 24;
   const fetchId = "@h3-enhancer";
   const key = (w) => `${w.nodeId}:${w.requestedName || w.widgetName}`;
@@ -75,8 +77,12 @@
       return gpu === "L4" ? 0.4 : ["G4", "H100"].includes(gpu) ? 0.9 : 0.8;
     };
     const video = () => wf?.app_inputs?.some(([id, field]) => Number(id) === 9101 && field === "text");
+    const multiEdit = () => wf?.id === "h3-edit" && Boolean(
+      wf?.app_inputs?.some(([id, field]) => Number(id) === 115 && field === "aspect_ratio")
+    );
     const continuing = () => wf?.id === "h3-continue";
-    const isOriginal = (value) => /^original(?:_[12])?$/.test(value);
+    const isOriginal = (value) => /^original(?:_[1-5])?$/.test(value);
+    const isPickedOriginal = (value) => /^original_[1-5]$/.test(value);
     const release = (ref) => {
       if (ref?.url?.startsWith("blob:")) URL.revokeObjectURL(ref.url);
       if (ref?.previous) release(ref.previous);
@@ -87,8 +93,14 @@
     // its marker and the model paired with the allocated GPU must agree.
     function matches(bridge) {
       const marker = bridge?.getH3Workflow?.();
-      return marker?.id === wf.id && marker.enhancer?.filename === wf.h3_enhancer.filename &&
-        bridge.getActiveWorkflowId() === wf.id;
+      if (marker?.id !== wf.id || marker.enhancer?.filename !== wf.h3_enhancer.filename ||
+          bridge.getActiveWorkflowId() !== wf.id) {
+        return false;
+      }
+      if (multiEdit() && bridge?.hasH3MultiEditAdapter && !bridge.hasH3MultiEditAdapter()) {
+        return false;
+      }
+      return true;
     }
 
     function canWrite(bridge, id) {
@@ -104,6 +116,7 @@
       const selected = () => current() && st.activeWorkflowId === id && bridge === getBridge();
       bridge.loadWorkflow(id, {
         requireH3: wf.h3_enhancer.filename,
+        requireH3MultiEdit: multiEdit(),
         isCurrentWorkflow: selected,
       }).then((loaded) => {
         if (!selected()) return;
@@ -116,28 +129,38 @@
         if (api.loadingBridge !== bridge) return;
         api.loading = "";
         api.loadingBridge = null;
+        if (selected()) api.isolating = false;
         if (current()) syncEasyFormFromBridge();
       });
     }
 
     function sync(next, bridge, waiting) {
       wf = next;
-      if (!drafts.has(wf.id)) drafts.set(wf.id, { values: new Map(), refs: new Map(), pending: new Map() });
+      if (!drafts.has(wf.id)) {
+        drafts.set(wf.id, { values: new Map(), refs: new Map(), pending: new Map(), expanded: new Set() });
+      }
       draft = drafts.get(wf.id);
       const connected = (bridge?.canLoadWorkflow?.() ?? bridge?.isReady()) && !waiting && !api.loading;
       const live = connected && !api.reload && !api.loadError && bridge.isReady() && matches(bridge);
       const readBack = live && (api.readyId === wf.id || api.fromPro) && canvas === bridge;
       api.waiting = waiting;
+      if (waiting) api.isolating = false;
       api.readyId = live ? wf.id : "";
+      // Tradeoff note: selectEasyWorkflow clears api.loadError before re-entering sync(), and project
+      // switches recreate the H3 session, so api.isolating is never left active under api.loadError.
       if (connected && !live && !api.loadError) {
         if (bridge.getH3Workflow) load(bridge, wf.id);
-        else api.loadError = true;
+        else {
+          api.loadError = true;
+          api.isolating = false;
+        }
       }
       const inputs = live ? bridge.readPromotedInputs(wf.app_inputs, { explicitOnly: true }) : fallbackInputsFromProfile(wf);
       if (live) {
         canvas = bridge;
         api.isolating = api.fromPro = api.loadError = false;
       }
+      draft.imageKeys = inputs.filter((w) => w.kind === "image").map(key);
       for (const w of inputs) {
         const k = key(w);
         if (!readBack) {
@@ -167,8 +190,8 @@
 
     function leave(nextId) {
       if (!wf || wf.id === nextId) return;
-      // Restore creative inputs on return, but a two-image choice is for this run only.
-      if (/^original_[12]$/.test(draft.values.get("115:aspect_ratio"))) draft.values.set("115:aspect_ratio", "original");
+      // Restore creative inputs on return, but a multi-image ratio choice is for this run only.
+      if (isPickedOriginal(draft.values.get("115:aspect_ratio"))) draft.values.set("115:aspect_ratio", "original");
       api.readyId = "";
       api.waiting = false;
       const summary = $("h3-length");
@@ -177,7 +200,7 @@
 
     function submitted(value) {
       const ratio = byName("aspect_ratio");
-      if (wf.id === "h3-r2v" && /^original_[12]$/.test(value) && value === ratio?.value) {
+      if ((wf.id === "h3-r2v" || multiEdit()) && isPickedOriginal(value) && value === ratio?.value) {
         setWidgetVal(ratio, "original");
         refreshAfterMedia(draft);
       }
@@ -186,9 +209,9 @@
     function remember(w, value) {
       draft.values.set(key(w), value);
       if (video() && isEnhancerWidget(w)) videoEnhance = Boolean(value);
-      if (w.kind === "image" && video()) {
+      if (w.kind === "image" && (video() || multiEdit())) {
         const ratio = byName("aspect_ratio");
-        if (ratio && /^original_[12]$/.test(ratio.value)) setWidgetVal(ratio, "original");
+        if (ratio && isPickedOriginal(ratio.value)) setWidgetVal(ratio, "original");
       }
       if (isMediaWidget(w) && !value) {
         const k = key(w);
@@ -196,6 +219,111 @@
         release(draft.refs.get(k));
         draft.refs.delete(k);
       }
+    }
+
+    function isSlotVisible(w) {
+      if (!multiEdit() || !w || w.kind !== "image") return true;
+      const nid = Number(w.nodeId);
+      if (!EDIT_EXTRA_IDS.includes(nid)) return true;
+      return Boolean(String(w.value || "").trim()) || Boolean(draft?.expanded?.has(nid));
+    }
+
+    function canCollapseSlot(w) {
+      // Tradeoff note: empty manually-expanded optional slots intentionally keep a collapse (✕) button
+      // so users who clicked "+ Add reference image" by mistake are never trapped into uploading a dummy file first.
+      return Boolean(multiEdit() && w?.kind === "image" && EDIT_EXTRA_IDS.includes(Number(w.nodeId)) && isSlotVisible(w));
+    }
+
+    function hiddenExtraImageSlots() {
+      if (!multiEdit()) return [];
+      return st.widgets.filter((w) => w.kind === "image" && EDIT_EXTRA_IDS.includes(Number(w.nodeId)) && !isSlotVisible(w));
+    }
+
+    function canAddSlot() {
+      return hiddenExtraImageSlots().length > 0;
+    }
+
+    function addSlotLabel() {
+      // Tradeoff note: denominator 5 matches the fixed KitH3Resolution.MAX_IMAGES = 5 adapter contract.
+      const shown = st.widgets.filter((w) => w.kind === "image" && isSlotVisible(w)).length;
+      return t(`+ 添加参考图（已展开 ${shown}/5）`, `+ Add reference image (${shown}/5 shown)`);
+    }
+
+    function addSlot() {
+      const next = hiddenExtraImageSlots()[0];
+      if (!next || !draft) return false;
+      draft.expanded.add(Number(next.nodeId));
+      renderEasyControls();
+      return true;
+    }
+
+    function compactExtraSlots(d, removeIdx = -1, clearThumb = null) {
+      if (!multiEdit() || d !== draft) return false;
+      const extras = st.widgets.filter((item) => item.kind === "image" && EDIT_EXTRA_IDS.includes(Number(item.nodeId)));
+      if (!extras.length) return false;
+      const kept = extras
+        .filter((item, idx) => idx !== removeIdx && (removeIdx >= 0 ? isSlotVisible(item) : Boolean(String(item.value || "").trim()) || d.expanded.has(Number(item.nodeId))))
+        .map((item) => ({
+          value: String(item.value || ""),
+          ref: d.refs.get(key(item)),
+          thumb: st.uploadedThumbs?.[`${item.nodeId}:${item.widgetName}`] || "",
+        }));
+      const movedRefs = new Set(kept.map((item) => item.ref).filter(Boolean));
+      const keptThumbs = new Set(kept.map((item) => item.thumb).filter(Boolean));
+      for (const item of extras) {
+        const oldRef = d.refs.get(key(item));
+        if (oldRef && !movedRefs.has(oldRef)) release(oldRef);
+        const oldThumbKey = `${item.nodeId}:${item.widgetName}`;
+        const oldThumb = st.uploadedThumbs?.[oldThumbKey] || "";
+        if (oldThumb && !keptThumbs.has(oldThumb)) {
+          clearThumb?.(oldThumbKey);
+        } else if (st.uploadedThumbs) {
+          delete st.uploadedThumbs[oldThumbKey];
+        }
+      }
+      extras.forEach((target, idx) => {
+        const tKey = key(target);
+        const thumbKey = `${target.nodeId}:${target.widgetName}`;
+        if (idx < kept.length) {
+          const entry = kept[idx];
+          d.expanded.add(Number(target.nodeId));
+          if (entry.ref) d.refs.set(tKey, entry.ref);
+          else d.refs.delete(tKey);
+          if (entry.thumb && st.uploadedThumbs) st.uploadedThumbs[thumbKey] = entry.thumb;
+          setWidgetVal(target, entry.value, false);
+          // Re-bind ref after setWidgetVal("", false) cleared empty slots
+          if (entry.value && entry.ref) d.refs.set(tKey, entry.ref);
+        } else {
+          d.expanded.delete(Number(target.nodeId));
+          d.refs.delete(tKey);
+          setWidgetVal(target, "", false);
+        }
+      });
+      const ratio = byName("aspect_ratio");
+      if (ratio && isPickedOriginal(ratio.value)) setWidgetVal(ratio, "original", false);
+      return true;
+    }
+
+    function removeSlot(w, clearThumb) {
+      const nid = Number(w?.nodeId);
+      if (!multiEdit() || w?.kind !== "image" || !EDIT_EXTRA_IDS.includes(nid) || !draft) return false;
+      const extras = st.widgets.filter((item) => item.kind === "image" && EDIT_EXTRA_IDS.includes(Number(item.nodeId)));
+      const removeIdx = extras.indexOf(w);
+      if (removeIdx < 0) return false;
+      const otherExtraPending = extras.some((item) => item !== w && draft.pending.has(key(item)));
+      if (otherExtraPending) {
+        // Tradeoff note: defer left-compaction until the other extra slot's upload finishes because
+        // selectMedia() binds its completion target by nodeId key; compactExtraSlots() closes any gap in finally.
+        clearThumb?.(`${w.nodeId}:${w.widgetName}`);
+        draft.expanded.delete(nid);
+        draft.needsCompact = true;
+        draft.clearThumb = clearThumb;
+        setWidgetVal(w, "", true);
+        return true;
+      }
+      compactExtraSlots(draft, removeIdx, clearThumb);
+      renderEasyControls();
+      return true;
     }
 
     function refreshAfterMedia(d) {
@@ -248,10 +376,17 @@
     }
 
     function requiresMetadata(w, d) {
-      // Fixed ratios, image editing and motion controls can use VM-decodable
-      // inputs even when the browser and optional preview routes cannot render them.
-      return w.kind === "video" ? d === drafts.get("h3-continue")
-        : isOriginal(d.values.get("115:aspect_ratio") ?? (d === draft && byName("aspect_ratio")?.value));
+      // Fixed ratios, non-selected reference slots and motion controls can use
+      // VM-decodable inputs even when browser and optional preview routes cannot decode them.
+      if (w.kind === "video") return d === drafts.get("h3-continue");
+      const ratioVal = String(d.values.get("115:aspect_ratio") ?? (d === draft ? byName("aspect_ratio")?.value : "") ?? "");
+      if (!isOriginal(ratioVal)) return false;
+      const k = key(w);
+      const keys = d.imageKeys || [k];
+      const order = keys.indexOf(k) + 1;
+      if (isPickedOriginal(ratioVal)) return order > 0 && ratioVal === `original_${order}`;
+      const otherHasInfo = keys.some((ik) => ik !== k && Boolean(d.values.get(ik)) && Boolean(d.refs.get(ik)?.info));
+      return !otherHasInfo;
     }
 
     function syncMedia(w, d) {
@@ -266,23 +401,31 @@
       const name = w.value;
       const fresh = { name, url: inputUrl(name), loading: true, previous: old?.loading ? old.previous : old };
       d.refs.set(k, fresh);
-      inspectMedia(w, fresh.url, () => current() && d.refs.get(k) === fresh && name).then((ref) => {
-        if (d.refs.get(k) !== fresh) return;
+      const findLiveKey = () => {
+        if (d.refs.get(k) === fresh) return k;
+        for (const [rk, rv] of d.refs.entries()) {
+          if (rv === fresh) return rk;
+        }
+        return "";
+      };
+      inspectMedia(w, fresh.url, () => current() && Boolean(findLiveKey()) && name).then((ref) => {
+        const liveKey = findLiveKey();
+        if (!liveKey) return;
         if (!ref.name) {
           fresh.loading = false;
           return;
         }
-        if (!ref.info && fresh.previous?.info && requiresMetadata(w, d)) {
-          d.refs.set(k, fresh.previous);
-          d.values.set(k, fresh.previous.name);
+        const liveSlot = current() && draft === d ? st.widgets.find((item) => key(item) === liveKey) : null;
+        if (!ref.info && fresh.previous?.info && requiresMetadata(liveSlot || w, d)) {
+          d.refs.set(liveKey, fresh.previous);
+          d.values.set(liveKey, fresh.previous.name);
           if (current() && draft === d) {
-            const slot = st.widgets.find((item) => key(item) === k);
-            if (slot) setWidgetVal(slot, fresh.previous.name);
+            if (liveSlot) setWidgetVal(liveSlot, fresh.previous.name);
             window.showToast?.(t("无法读取新素材，已保留之前的选择。", "Could not read this file. Your previous selection was kept."));
           }
         } else {
           release(fresh.previous);
-          d.refs.set(k, ref);
+          d.refs.set(liveKey, ref);
         }
         refreshAfterMedia(d);
       });
@@ -335,7 +478,7 @@
         d.values.set(k, name);
         if (w.kind === "image") {
           for (const [slot, v] of d.values) {
-            if (slot.endsWith(":aspect_ratio") && /^original_[12]$/.test(v)) d.values.set(slot, "original");
+            if (slot.endsWith(":aspect_ratio") && isPickedOriginal(v)) d.values.set(slot, "original");
           }
         }
         if (draft === d) {
@@ -355,6 +498,12 @@
         if (local) URL.revokeObjectURL(local);
         if (d.pending.get(k) === ticket) {
           d.pending.delete(k);
+          if (d.needsCompact && !EDIT_EXTRA_IDS.some((id) => d.pending.has(`${id}:image`))) {
+            d.needsCompact = false;
+            if (current() && draft === d && compactExtraSlots(d, -1, d.clearThumb)) {
+              refreshAfterMedia(d);
+            }
+          }
           if (current() && draft === d) renderOnDemandFetchUi();
         }
       }
@@ -368,25 +517,37 @@
       }
       if (!refs.length) return { reason: t("请先添加参考图", "Choose an image first") };
       if (refs.some((ref) => ref?.loading)) return { reason: t("正在读取图片尺寸", "Reading image size…") };
-      if (refs.some((ref) => !ref?.info)) return { reason: t("无法读取，请更换图片", "Choose another image") };
-      const [a, b] = refs.map((ref) => ref.info);
-      const choose = Boolean(b && a.w * b.h !== a.h * b.w);
-      const index = choose ? Number(w.value.split("_")[1]) - 1 : 0;
-      const selected = refs[index];
+      if (refs.length === 1 && !refs[0]?.info) return { reason: t("无法读取，请更换图片", "Choose another image") };
+      if (refs.every((ref) => !ref?.info)) return { reason: t("无法读取，请更换图片", "Choose another image") };
+      const first = refs[0]?.info;
+      const choose = refs.length > 1 && (
+        refs.some((ref) => !ref?.info) ||
+        refs.some((ref) => first.w * ref.info.h !== first.h * ref.info.w)
+      );
+      const pickedOrder = choose ? Number(w.value.split("_")[1]) : refs[0].order;
+      const selected = choose ? refs.find((ref) => ref.order === pickedOrder) : refs[0];
       if (!selected) return { choose, reason: t("待选择", "Select a reference") };
-      const label = b && !choose ? t("相同比例", "Same ratio") : t(`图 ${selected.order}`, `Image ${selected.order}`);
+      if (!selected.info) return { choose, reason: t("无法读取，请更换图片", "Choose another image") };
+      const label = refs.length > 1 && !choose ? t("相同比例", "Same ratio") : t(`图 ${selected.order}`, `Image ${selected.order}`);
       return { choose, ratio: selected.info.w / selected.info.h, label };
     }
 
     function getParams() {
       const videos = video();
+      const editMulti = multiEdit();
       const cont = continuing();
-      const mp = videos && byName("megapixels");
-      const ratio = videos && byName("aspect_ratio");
+      const mp = (videos || editMulti) && byName("megapixels");
+      const ratio = (videos || editMulti) && byName("aspect_ratio");
       const keep = cont && byName("original_size");
+      const mpMin = cont ? 0.01 : 0.1;
+      const mpVal = mp ? Number(mp.value) : NaN;
+      const mpError = mp && !keep?.value && (!Number.isFinite(mpVal) || mpVal < mpMin || mpVal > 16)
+        ? t(`请填写 ${mpMin} 至 16 之间的画面清晰度。`, `Enter megapixels between ${mpMin} and 16.`)
+        : "";
       const context = cont && byName("context_length");
       const seconds = videos && st.widgets.find((w) =>
         ["132:value", "140:value_1", "105:value_1", "1:seconds"].includes(key(w)));
+      // Tradeoff note: order i + 1 matches the fixed [45, 63, 64, 65, 66] / [137, 139] -> image_1..image_5 adapter wiring.
       const refs = st.widgets.filter((w) => w.kind === "image").map((w, i) =>
         w.value && { ...draft.refs.get(key(w)), order: i + 1 }).filter(Boolean);
       const file = byName("file");
@@ -407,28 +568,33 @@
       }
       const media = st.widgets.filter(isMediaWidget);
       const busy = draft.pending.size > 0 || source?.loading;
-      const missing = media.some((w) => !w.value && ![139, 718].includes(Number(w.nodeId)));
+      const optionalIds = editMulti ? [...VIDEO_OPTIONAL_IMAGE_IDS, ...EDIT_EXTRA_IDS] : VIDEO_OPTIONAL_IMAGE_IDS;
+      const missing = media.some((w) => !w.value && !optionalIds.includes(Number(w.nodeId)));
       const enhancer = st.widgets.find(isEnhancerWidget);
       const models = currentStatus()?.models;
+      const pendingOrFetching = Boolean(
+        models?.on_demand?.includes(wf.id) || models?.fetching?.includes(wf.id)
+      );
       const needsDownload = videos && enhancer?.value && (!Array.isArray(models?.on_demand) ||
         models.on_demand.includes(fetchId) || models.fetching?.includes(fetchId) || api.fetchRequest === fetchId);
       const unavailable = !canWrite(getBridge(), wf.id);
-      const reason = api.loadError === "not_installed"
+      const reason = (!pendingOrFetching && !api.waiting && api.loadError === "not_installed")
         ? t("当前显卡上没有匹配的工作流，请重新启动显卡会话。", "The installed workflow does not match. Restart the GPU session.")
-        : api.loadError ? t("工作流未能打开，请重试。", "The workflow could not open. Please retry.")
+        : (!pendingOrFetching && !api.waiting && (st.frameError || api.loadError))
+          ? t("工作流未能打开，请切换工作流或在高级视图检查。", "The workflow could not open. Switch workflows or inspect in Pro view.")
         : unavailable ? t("正在准备工作流…", "Preparing workflow…")
         : busy ? t("正在读取素材…", "Reading media…")
         : missing ? (cont ? t("请先选择要续接的视频", "Choose a video to continue") : t("请先选择必填素材", "Choose the required media"))
-        : geometry.reason || (cont && !v ? t("无法读取视频，请更换视频。", "Choose another video.")
+        : geometry.reason || mpError || (cont && !v ? t("无法读取视频，请更换视频。", "Choose another video.")
         : !longEnough ? t("当前片尾参考长度超过原片时长", "The selected reference exceeds the video length.")
         : keep?.value && !originalAllowed(v) ? t("原视频尺寸不受支持，请选择其他分辨率。", "Choose another resolution.")
         : needsDownload ? t("请先下载润色模型，或关闭润色。", "Download the prompt model or turn off Auto-Polish.")
         : durationError);
-      return { mp, ratio, keep, context, seconds, duration, frames, durationError, refs, file, source, v,
+      return { mp, mpError, ratio, keep, context, seconds, duration, frames, durationError, refs, file, source, v,
         geometry, longEnough, missing, busy, enhancer, needsDownload, reason, cont, unavailable };
     }
 
-    function aspectHtml({ ratio, geometry, refs, mp }) {
+    function aspectHtml({ ratio, geometry, refs, mp, mpError }) {
       if (!ratio) return "";
       const fixed = (ratio.options?.values || RATIOS).filter((val) => /^\d+:\d+/.test(val));
       const withImage = wf.id !== "h3-t2v";
@@ -447,17 +613,22 @@
         <span class="easy-lbl">${t("选择要跟随的参考图", "Choose an image to match")}</span>
         <div class="easy-clarity-grid">${refs.map(({ order, info, thumb, url }) => {
           const active = ratio.value === `original_${order}`;
-          return `<button type="button" class="easy-clarity-card ${active ? "active" : ""}" data-h3-ratio="original_${order}" aria-pressed="${active}">
-            <img src="${esc(thumb || url)}" alt=""><span>${t("参考图", "Image")} ${order}<br>${t("比例", "Ratio")} ${ratioText(info)}</span></button>`;
+          const ratioLbl = info ? `${t("比例", "Ratio")} ${ratioText(info)}` : t("尺寸未知", "Size unknown");
+          const mediaHtml = (thumb || url) && info
+            ? `<img src="${esc(thumb || url)}" alt="">`
+            : `<span class="easy-ref-thumb" aria-hidden="true">✓</span>`;
+          const disabled = !info;
+          return `<button type="button" class="easy-clarity-card ${active ? "active" : ""}" data-h3-ratio="original_${order}" aria-pressed="${active}" ${disabled ? "disabled" : ""}>
+            ${mediaHtml}<span>${t("参考图", "Image")} ${order}<br>${esc(ratioLbl)}</span></button>`;
         }).join("")}</div></div>`;
-      const dims = geometry.ratio && mp ? pixels(size(mp.value, geometry.ratio, false)) : "";
-      const value = geometry.reason || (dims && (geometry.label ? `${dims} (${geometry.label})` : dims));
+      const dims = geometry.ratio && mp && !mpError ? pixels(size(Number(mp.value), geometry.ratio, false)) : "";
+      const value = geometry.reason || mpError || (dims && (geometry.label ? `${dims} (${geometry.label})` : dims));
       return `<div class="easy-field"><div class="easy-field-head"><span class="easy-lbl">${t("画面比例", "Aspect ratio")}</span>
         <span class="h3-note">${esc(value)}</span></div>
         <div class="easy-ratio-grid ${withImage ? "h3-nine" : ""}">${cards}</div>${sourceCards}</div>`;
     }
 
-    function resolutionHtml({ mp, keep, geometry, v, cont, source }) {
+    function resolutionHtml({ mp, mpError, keep, geometry, v, cont, source }) {
       if (!mp) return "";
       const rec = recommended();
       const choice = keep?.value ? (originalAllowed(v) ? "original" : null) : Number(mp.value);
@@ -482,13 +653,15 @@
           <span>${detail}</span></button>`;
       }).join("");
       let note = tiers.find(([val]) => val === choice)?.[2] || "";
-      if (!geometry.ratio) {
+      if (mpError) {
+        note = mpError;
+      } else if (!geometry.ratio) {
         note = needVideo ? t("选好视频后，这里会显示每个选项的成片尺寸。", "Choose a video to see the output sizes.")
           : geometry.choose ? t("两张图比例不同。请先指定跟随哪张图，再查看成片尺寸。", "The images have different ratios. Pick one to see output sizes.") : "";
       } else if (!note) {
         note = t(`自定义尺寸 ${pixels(dims(choice))}。`, `Custom size ${pixels(dims(choice))}. `);
       }
-      if (cont && v) {
+      if (cont && v && !mpError) {
         const result = dims(choice);
         const label = pixels(result);
         note += result.w === v.w && result.h === v.h ? t(`整段保持 ${label}。`, ` The whole video stays at ${label}.`)
@@ -533,7 +706,9 @@
         const desc = video() ? (refs.length === 2
           ? t("运行时结合两张参考图补充动作、镜头和声音。原文会保留。", "Uses both images to refine motion, camera and sound. Keeps your original prompt.")
           : t("运行时补充动作、镜头和声音。原文会保留。", "Refines motion, camera and sound. Keeps your original prompt."))
-          : t("运行时补充构图和画面细节。原文会保留。", "Refines the composition and details. Keeps your original prompt.");
+          : (refs.length > 1
+            ? t("运行时结合已选参考图补充构图和画面细节。原文会保留。", "Uses the selected images to refine composition and details. Keeps your original prompt.")
+            : t("运行时补充构图和画面细节。原文会保留。", "Refines the composition and details. Keeps your original prompt."));
         return title + desc;
       }
       const s = currentStatus();
@@ -554,7 +729,11 @@
     function update() {
       if (!wf || wf.id !== st.activeWorkflowId) return;
       const p = getParams();
-      const restricted = currentStatus()?.shutdown?.restricted;
+      const s = currentStatus();
+      const restricted = s?.shutdown?.restricted;
+      const pendingOrFetching = Boolean(
+        s?.models?.on_demand?.includes(wf.id) || s?.models?.fetching?.includes(wf.id)
+      );
       const download = $("h3-enhancement");
       if (download) {
         const html = enhancementHtml(p);
@@ -567,11 +746,13 @@
       }
       const fetchButton = $("h3-download");
       if (fetchButton) fetchButton.disabled = Boolean(restricted);
+      const wfErr = Boolean(!pendingOrFetching && !api.waiting && (st.frameError || api.loadError));
       const summary = $("h3-length");
       if (summary) {
-        const ready = p.cont && p.v && p.longEnough && !p.busy && !p.durationError;
-        const showReason = p.unavailable && !api.waiting || p.busy || (p.cont && !ready);
+        const ready = !wfErr && p.cont && p.v && p.longEnough && !p.busy && !p.durationError;
+        const showReason = wfErr || (!wfErr && p.unavailable && !api.waiting && !pendingOrFetching) || p.busy || (p.cont && !ready && !wfErr);
         summary.hidden = !ready && !showReason;
+        summary.classList?.toggle?.("h3-error", wfErr);
         if (showReason) summary.textContent = p.reason;
         else if (ready) {
           const original = fmt(p.v.duration), added = fmt(p.frames / FPS), total = fmt(p.v.duration + p.frames / FPS);
@@ -583,15 +764,23 @@
       for (const id of ["easy-run-btn", "easy-mobile-run"]) {
         const btn = $(id);
         if (!btn) continue;
-        if (api.waiting) continue;
-        btn.disabled = Boolean(restricted || p.reason);
+        if (api.waiting || pendingOrFetching) continue;
+        btn.disabled = Boolean(restricted || wfErr || p.reason);
         btn.title = p.reason || "";
+        btn.textContent = wfErr ? t("工作流出错", "Workflow error") : t("运行", "Run");
       }
     }
 
     function mediaLabel(w) {
-      if (Number(w.nodeId) === 137) return t("参考图 1（必填）", "Image 1 (required)");
+      if (Number(w.nodeId) === 137 || (Number(w.nodeId) === 45 && multiEdit())) {
+        return t("参考图 1（必填）", "Image 1 (required)");
+      }
       if (Number(w.nodeId) === 139) return t("参考图 2（可选）", "Image 2 (optional)");
+      // Tradeoff: EDIT_EXTRA_IDS (63..66) are reserved adapter slots emitted only on multiEdit() graphs.
+      if (multiEdit() && EDIT_EXTRA_IDS.includes(Number(w.nodeId))) {
+        const n = EDIT_EXTRA_IDS.indexOf(Number(w.nodeId)) + 2;
+        return t(`参考图 ${n}（可选）`, `Image ${n} (optional)`);
+      }
       if (Number(w.nodeId) === 718) return t("参考图（可选）", "Image (optional)");
       if (Number(w.nodeId) === 114) return wf.id === "h3-extend" ? t("末帧图", "Last frame") : t("首帧图", "First frame");
       if (w.kind === "video") return continuing() ? t("要续接的视频", "Video to continue") : t("动作参考视频", "Motion reference");
@@ -619,8 +808,9 @@
       syncOriginalSize();
       const p = getParams();
       const { cont, v, context, longEnough, mp, ratio, seconds, keep } = p;
+      const isVid = video();
       const duration = durationHtml(p);
-      const dimensions = aspectHtml(p) + resolutionHtml(p);
+      const dimensions = aspectHtml(p) + (isVid ? resolutionHtml(p) : "");
       let reference = "";
       if (cont && v && context) {
         const length = Number(context.value);
@@ -633,7 +823,7 @@
             `Uses the last ${length} frames (~${sec}s) of ${v.sound ? "video and audio" : "video"}.`);
         reference = `<div class="h3-note ${longEnough ? "" : "h3-error"}">${text}</div>`;
       }
-      return { cont, reference, skip: new Set([mp, ratio, seconds, context, keep]),
+      return { cont, reference, skip: new Set([isVid && mp, ratio, seconds, context, keep]),
         controls: cont ? duration + dimensions : dimensions + duration, more: advancedHtml(p) };
     }
 
@@ -675,7 +865,8 @@
     }
 
     const api = {
-      project, sync, leave, submitted, canWrite, remember, selectMedia, inputUrl, video, continuing, recommended,
+      project, sync, leave, submitted, canWrite, remember, selectMedia, inputUrl, video, multiEdit, continuing,
+      isSlotVisible, canCollapseSlot, canAddSlot, addSlotLabel, addSlot, removeSlot, recommended,
       layout, bind, update, mediaInfo, issue: () => getParams().reason,
       setSeedMode(mode) { draft.seedMode = api.seedMode = mode; },
       dispose() {

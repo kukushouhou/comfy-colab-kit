@@ -8,7 +8,7 @@ from .profiles import Model, Profile, hf_to_https
 
 def _model_entry(model: Model, core: bool) -> dict:
     return {"id": model.id, "dest": model.dest, "url": hf_to_https(model.url), "sha256": model.sha256,
-            "size_gb": model.size_gb, "core": core}
+            "size_gb": model.size_gb, "core": core, **({"gated": True} if model.gated else {})}
 
 
 def _download_options(settings: Settings) -> dict:
@@ -39,11 +39,14 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
         models.setdefault(m.id, m)
     enhancers = h3.catalog(profile, actual_accelerator)
     h3_video_adapter = profile.family == h3.VIDEO_FAMILY and bool(enhancers)
+    h3_image_adapter = profile.family == h3.IMAGE_FAMILY and any(
+        h3.uses_multi_ref_edit(w.id, w.app_inputs) for w in profile.workflows.values()
+    )
     node_ids: list[str] = []
-    # A running ComfyUI cannot register Python nodes during a fetch. A mixed H3
-    # preset needs the nodes referenced by its workflows at boot, even if only
-    # a legacy graph was selected. Unreferenced plugins and extra weights stay out.
-    for wid in (profile.workflows if h3_video_adapter else wf_ids):
+    # A running ComfyUI cannot register Python nodes during a fetch. A normal boot
+    # (`not workflow_ids`) or mixed H3 preset must install custom_nodes declared
+    # by optional on-demand workflows upfront, while keeping their weights deferred.
+    for wid in (profile.workflows if (not workflow_ids or h3_video_adapter or h3_image_adapter) else wf_ids):
         for n in profile.workflows[wid].custom_nodes:
             if n not in node_ids:
                 node_ids.append(n)
@@ -75,6 +78,7 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
     return {
         "profile": profile.id,
         **({"h3_video_adapter": True} if h3_video_adapter else {}),
+        **({"h3_image_adapter": True} if h3_image_adapter else {}),
         **({"h3_enhancer": enhancer} if enhancer else {}),
         "comfyui": {
             "repo": (profile.raw.get("comfyui") or {}).get("repo", "https://github.com/comfyanonymous/ComfyUI"),
@@ -95,7 +99,7 @@ def build_plan(profile: Profile, settings: Settings, workflow_ids: list[str] | N
             {"id": w.id, "title": w.title, "url": hf_to_https(w.url) if w.url else None,
              "inline": (profile.path / w.file).read_text() if w.file else None, "format": w.format,
              "loras": [hf_to_https(u) for u in w.loras],
-             **({"custom_nodes": list(w.custom_nodes)} if h3_video_adapter else {}),
+             **({"custom_nodes": list(w.custom_nodes)} if (h3_video_adapter or h3_image_adapter) else {}),
              **w.app_fields(hy15.get(w.id), enhancer=enhancers.get(w.id)),
              **({"model_aliases": {}} if w.fixed_models else {}),
              "overrides": w.effective_overrides(actual_accelerator), "default": w.id == profile.app_default}
@@ -138,7 +142,7 @@ def build_fetch_plan(profile: Profile, settings: Settings, workflow_ids: list[st
     if graph_ids:
         full = build_plan(profile, settings, graph_ids, actual_accelerator=actual_accelerator)
         full["workflows"] = [w for w in full["workflows"] if w["id"] in graph_ids]
-        if profile.family == h3.VIDEO_FAMILY:
+        if profile.family in (h3.VIDEO_FAMILY, h3.IMAGE_FAMILY):
             # Check exactly the requested graphs' dependencies on the live VM.
             nodes = {node for wid in graph_ids for node in profile.workflows[wid].custom_nodes}
             full["custom_nodes"] = [node for node in full["custom_nodes"] if node["id"] in nodes]

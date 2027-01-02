@@ -28,12 +28,16 @@ from .budget import Ledger
 from .colab import (
     ColabError,
     ColabRunner,
+    clip_redacted,
     is_ambiguous_timeout_error,
+    is_fatal_alloc_error,
     is_rate_limit_alloc_error,
     is_retryable_alloc_error,
+    is_retryable_upload_error,
     is_session_limit_alloc_error,
     is_transient_network_error,
     parse_nvidia_smi_vram,
+    redact_secrets,
 )
 from .config import DEFAULT_GPU_VRAM, Settings, read_secret_file
 from .plan import build_fetch_plan, build_plan
@@ -41,21 +45,6 @@ from .profiles import VALID_ACCELERATORS, Profile, is_valid_gpu_tier
 from .state import BOOT_STATES, Event, Machine, State
 
 log = logging.getLogger("gate.session")
-
-_SECRET_PATTERNS = [
-    re.compile(r"Bearer\s+[A-Za-z0-9_\-\.]{20,}", re.IGNORECASE),
-    re.compile(r"hf_[A-Za-z0-9]{20,}"),
-    re.compile(r"ya29\.[A-Za-z0-9_\-\.]+"),
-    re.compile(r"1//[A-Za-z0-9_\-\.]+"),
-    re.compile(r"ey[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,}"),
-    re.compile(r"(?:CF_TUNNEL_TOKEN|HF_TOKEN)['\":= ]+([A-Za-z0-9_\-\.]{20,})"),
-]
-
-
-def redact_secrets(text: str) -> str:
-    for pat in _SECRET_PATTERNS:
-        text = pat.sub("[REDACTED_SECRET]", text)
-    return text
 
 
 def _find_repo_root() -> Path:
@@ -127,7 +116,8 @@ class Broadcaster:
 
     def publish(self, kind: str, data: Any) -> None:
         if kind == "log":
-            s = str(data)
+            s = redact_secrets(str(data))
+            data = s
             self.logs.append(s)
             self.total_logs += 1
             if self.on_log:
@@ -568,6 +558,16 @@ class Session:
                                    "upgrade": self.upgrade}))
         tmp.replace(self.state_file)
 
+    @staticmethod
+    def _redact_nested(value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_secrets(value)
+        if isinstance(value, dict):
+            return {k: Session._redact_nested(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [Session._redact_nested(v) for v in value]
+        return value
+
     def restore(self) -> None:
         if self.state_file.is_file():
             try:
@@ -580,7 +580,7 @@ class Session:
             except ValueError:
                 st = State.SLEEPING
             m = self.machine
-            m.state, m.profile, m.reason = st, d.get("profile"), d.get("reason", "")
+            m.state, m.profile, m.reason = st, d.get("profile"), redact_secrets(str(d.get("reason", "") or ""))
             m.since, m.session_started = d.get("since", self.clock()), d.get("session_started")
             m.extends_used = int(d.get("extends_used", 0))
             m.extra_session_s = max(0.0, float(d.get("extra_session_s", 0.0) or 0.0))
@@ -597,14 +597,16 @@ class Session:
             self.woken_by = str(d.get("woken_by") or "")
             self.woken_by_ip = str(d.get("woken_by_ip") or "")
             self.last_activity = d.get("last_activity", self.clock())
+            self._vm_booted_in_process = False
+            self._vm_installed_profile = str(m.profile or "") if st == State.READY else ""
             if st == State.READY:
                 # Reattach first. An expired pre-restart deadline must not skip the warning.
                 self.queue_unknown = True
                 if m.reason.startswith("auto:"):
                     self._restricted = m.reason.removeprefix("auto:")
-            self.progress = d.get("progress") or {}
+            self.progress = self._redact_nested(d.get("progress") or {})
             self.stage_durations = d.get("stage_durations") or {}
-            saved_upg = d.get("upgrade")
+            saved_upg = self._redact_nested(d.get("upgrade"))
             self._upgrade_pending_models = {}
             if isinstance(saved_upg, dict) and saved_upg.get("state") == "ready" and saved_upg.get("allocated_gpu"):
                 self.upgrade = {**self._empty_upgrade(), **saved_upg}
@@ -625,7 +627,8 @@ class Session:
                 self.bus.clear_logs()
                 self.bus.total_logs = len(lines)
                 maxlen = self.bus.logs.maxlen or 1000
-                for line in lines[-maxlen:]:
+                tail_lines = lines[-maxlen:]
+                for line in redact_secrets("\n".join(tail_lines)).splitlines():
                     self.bus.logs.append(line)
             except Exception as e:
                 log.warning("failed to restore logs from %s: %s", self.log_file, e)
@@ -711,10 +714,11 @@ class Session:
     def _force(self, st: State, reason: str) -> None:
         m = self.machine
         prev = m.state
+        clean_reason = redact_secrets(reason)
         if st != State.READY or st == State.SLEEPING:
             if self._accrue():
                 self.ledger.save()
-        m.state, m.reason, m.since = st, reason, self.clock()
+        m.state, m.reason, m.since = st, clean_reason, self.clock()
         if st != State.READY:
             self._reset_stop_timer()
         if st != State.READY and (
@@ -745,6 +749,8 @@ class Session:
             self.boot_started = None
             self.active_accelerator = ""
             self.active_high_mem = False
+            self._vm_installed_profile = ""
+            self._vm_booted_in_process = False
             self.session_cu = 0.0
             self.standby_cu = 0.0
             self.woken_by = ""
@@ -753,7 +759,7 @@ class Session:
         self.persist()
         self.bus.publish("state", self.status())
         if prev != st:
-            ev = Event(m.since, st, reason)
+            ev = Event(m.since, st, clean_reason)
             for fn in list(m.listeners):
                 if fn != self._on_state_event:
                     fn(ev)
@@ -972,12 +978,15 @@ class Session:
                                          self.ledger.month(), self.ledger.balance)
             if not ok:
                 return WakeResult(False, m.state.value, m.profile, refused=why)
+            kept_vm_prev_profile = ""
             if m.state == State.FAILED and pre_adopted_vm is None:
                 fail_reason = (m.reason or "").lower()
                 stop_interrupted = "stop interrupted" in fail_reason or fail_reason.startswith("stop failed:")
                 if self.active_accelerator and not stop_interrupted:
                     # Keep the already-allocated GPU VM alive and retry setup in place instead of releasing it.
+                    # Use the profile actually installed on the VM (not a failed in-place switch target).
                     pre_adopted_vm = (self.active_accelerator, self.active_high_mem, "")
+                    kept_vm_prev_profile = getattr(self, "_vm_installed_profile", "") or m.profile or ""
                 else:
                     await self._stop_locked("restart after failure")
             await self._retire_setup_task()
@@ -990,6 +999,8 @@ class Session:
             self.woken_by_ip = ip or ""
             self.active_accelerator = ""
             self.active_high_mem = False
+            self._vm_installed_profile = ""
+            self._vm_booted_in_process = False
             self.session_cu = 0.0
             self.standby_cu = 0.0
             self._had_ambiguous_alloc = False
@@ -1019,7 +1030,12 @@ class Session:
             self.last_activity = self.clock()
             self.persist()
             self._task = asyncio.create_task(
-                self._boot(pid, requested_accelerator=req_accel, requested_accelerators=req_list)
+                self._boot(
+                    pid,
+                    requested_accelerator=req_accel,
+                    requested_accelerators=req_list,
+                    kept_vm_prev_profile=kept_vm_prev_profile,
+                )
             )
             return WakeResult(False, m.state.value, pid)
 
@@ -1469,6 +1485,11 @@ class Session:
         # marker. Older graphs can have all their weights but lack this marker.
         enhancers = h3.catalog(profile, accelerator)
         unknown.update(enhancers)
+        if profile.family == h3.IMAGE_FAMILY:
+            unknown.update(
+                w.id for w in profile.workflows.values()
+                if h3.uses_multi_ref_edit(w.id, w.app_inputs)
+            )
         if profile.family == h3.VIDEO_FAMILY:
             if enhancers:
                 # Mixed presets can omit any legacy graph except the default at
@@ -1506,6 +1527,25 @@ class Session:
                     ready.add(wid)
         self.on_demand = [wid for wid in self.on_demand if wid not in ready]
 
+    _upload_retry_base_s: float = 2.0
+
+    async def _upload_reliably(self, name: str, src: str, dst: str, *, label: str = "upload") -> None:
+        for attempt in range(1, 4):
+            try:
+                await self.colab.upload(name, src, dst)
+                return
+            except Exception as exc:  # noqa: BLE001
+                retryable = is_retryable_upload_error(exc)
+                if attempt >= 3 or not retryable:
+                    raise
+                delay = float(attempt * self._upload_retry_base_s)
+                self.bus.publish(
+                    "log",
+                    f"Colab {label} transient network timeout/reset ({clip_redacted(redact_secrets(str(exc)), 180)}); "
+                    f"retrying ({attempt}/3) in {delay:.0f}s …",
+                )
+                await asyncio.sleep(delay)
+
     async def _switch_in_place(self, profile_id: str) -> None:
         name = self.active_session_name or self.settings.colab_session_name
         gpu = self.active_accelerator or self.profiles[profile_id].accelerator
@@ -1521,7 +1561,7 @@ class Session:
             self._begin_workflow_downloads(profile, plan)
             tgz = self._kit_tarball(plan)
             try:
-                await self.colab.upload(name, tgz, "/content/kit.tgz")
+                await self._upload_reliably(name, tgz, "/content/kit.tgz", label="switch upload")
             finally:
                 Path(tgz).unlink(missing_ok=True)
             if not await self.colab.wait_for_kernel(name):
@@ -1543,10 +1583,11 @@ class Session:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            log.exception("in-place switch failed")
-            self.bus.publish("log", f"switch error: {e}")
+            clean_err = redact_secrets(str(e))
+            log.warning("in-place switch failed: %s", clean_err)
+            self.bus.publish("log", f"switch error: {clean_err}")
             if self.machine.state not in (State.FAILED, State.STOPPING, State.SLEEPING):
-                self.machine.to(State.FAILED, str(e)[:300])
+                self.machine.to(State.FAILED, clip_redacted(clean_err, 300))
         finally:
             self.persist()
             self.bus.publish("state", self.status())
@@ -1589,17 +1630,32 @@ class Session:
         fd = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
         saw_fetched = False
         try:
-            json.dump(plan, fd)
-            fd.close()
-            await self.colab.upload(name, fd.name, "/content/kit/fetch-plan.json")
-            h3_fetch = plan.get("h3_video_adapter") or plan.get("h3_enhancer")
-            if h3_fetch or any(w.get("hy15") for w in plan["workflows"]):
+            try:
+                json.dump(plan, fd)
+            finally:
+                fd.close()
+            await self._upload_reliably(name, fd.name, "/content/kit/fetch-plan.json", label="fetch plan upload")
+            hf_tok = read_secret_file(self.settings.hf_token_file)
+            hf_inject = (
+                f"os.environ.update(json.loads({json.dumps(json.dumps({'HF_TOKEN': hf_tok}))}))\n"
+                if hf_tok
+                else "os.environ.pop('HF_TOKEN', None)\n"
+            )
+            h3_fetch = plan.get("h3_video_adapter") or plan.get("h3_image_adapter") or plan.get("h3_enhancer")
+            hy15_fetch = any(w.get("hy15") for w in plan["workflows"])
+            needs_fresh_setup = bool(
+                not getattr(self, "_vm_booted_in_process", True)
+                or plan.get("custom_nodes")
+                or any(m.get("gated") for m in (plan.get("models") or []))
+            )
+            if h3_fetch or hy15_fetch:
                 # An older live VM can report KIT_FETCHED without applying the new
                 # settings. Run just this fetch with the matching installer.
                 runner = "/content/kit/colab/fetch-h3.py" if h3_fetch else "/content/kit/colab/fetch-hy15.py"
-                await self.colab.upload(name, str(COLAB_DIR / "setup.py"), runner)
+                await self._upload_reliably(name, str(COLAB_DIR / "setup.py"), runner, label="fetch installer upload")
                 code = (
-                    "import os, runpy\n"
+                    "import os, json, runpy\n"
+                    f"{hf_inject}"
                     "_kit_prev_plan = os.environ.get('KIT_PLAN')\n"
                     "try:\n"
                     "    os.environ['KIT_PLAN'] = '/content/kit/fetch-plan.json'\n"
@@ -1610,8 +1666,23 @@ class Session:
                     "    del _kit_prev_plan\n"
                 )
             else:
-                code = ("import os, runpy\nos.environ['KIT_PLAN']='/content/kit/fetch-plan.json'\n"
-                        "_kit = runpy.run_path('/content/kit/colab/setup.py', run_name='__main__'); del _kit\n")
+                if needs_fresh_setup:
+                    await self._upload_reliably(
+                        name, str(COLAB_DIR / "setup.py"), "/content/kit/colab/setup.py", label="fetch installer upload"
+                    )
+                    self._vm_booted_in_process = True
+                code = (
+                    "import os, json, runpy\n"
+                    f"{hf_inject}"
+                    "_kit_prev_plan = os.environ.get('KIT_PLAN')\n"
+                    "try:\n"
+                    "    os.environ['KIT_PLAN'] = '/content/kit/fetch-plan.json'\n"
+                    "    _kit = runpy.run_path('/content/kit/colab/setup.py', run_name='__main__'); del _kit\n"
+                    "finally:\n"
+                    "    if _kit_prev_plan is None: os.environ.pop('KIT_PLAN', None)\n"
+                    "    else: os.environ['KIT_PLAN'] = _kit_prev_plan\n"
+                    "    del _kit_prev_plan\n"
+                )
             async for line in self.colab.exec_stream(name, code, self.settings.auto_stop.boot_timeout_min * 60):
                 clean = redact_secrets(line)
                 if clean.startswith("KIT_FETCHED"):
@@ -1624,7 +1695,7 @@ class Session:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            self.fetch_error = str(e)[:300]
+            self.fetch_error = clip_redacted(redact_secrets(str(e)), 300)
         finally:
             Path(fd.name).unlink(missing_ok=True)
             self.fetching = []
@@ -1968,6 +2039,8 @@ class Session:
                     self._mark_fetched([h3.FETCH_ID])
                 self.clients_zero_since = self.clock() if self.open_clients == 0 else None
                 self.boot_started = None
+                self._vm_installed_profile = self.machine.profile or ""
+                self._vm_booted_in_process = True
                 self.touch()
                 self.machine.to(State.READY, "ComfyUI ready")
                 prof_obj = self.profiles.get(self.machine.profile or "")
@@ -1977,8 +2050,21 @@ class Session:
                     "accelerator": self.active_accelerator,
                 })
         elif clean.startswith("KIT_FAILED"):
+            raw_detail = clean[len("KIT_FAILED"):].strip()
+            capped = clip_redacted(redact_secrets(raw_detail), 300) if raw_detail else ""
             if self.machine.state not in (State.FAILED, State.STOPPING, State.SLEEPING):
-                self.machine.to(State.FAILED, clean[len("KIT_FAILED"):].strip() or "setup failed")
+                self.machine.to(State.FAILED, capped or "setup failed")
+                return
+            if (
+                capped
+                and self.machine.state == State.FAILED
+                and re.fullmatch(r"stage \S+ failed", self.machine.reason or "")
+                and capped != self.machine.reason
+            ):
+                # `KIT_STAGE <stage> fail` immediately precedes `KIT_FAILED stage=<stage> error=...`
+                # in the same setup stream; replace the generic placeholder and sync history/listeners.
+                self.machine.refine_reason(capped)
+                return
         self.persist()
 
     async def _detect_session_specs(self, name: str) -> tuple[str, bool]:
@@ -2521,7 +2607,8 @@ class Session:
             step_in_round = 0
 
     async def _boot(self, pid: str, requested_accelerator: str | None = None,
-                    requested_accelerators: list[str] | None = None) -> None:
+                    requested_accelerators: list[str] | None = None,
+                    kept_vm_prev_profile: str = "") -> None:
         name = self.active_session_name or self.settings.colab_session_name
         try:
             profile = self.profiles[pid]
@@ -2555,12 +2642,18 @@ class Session:
                 "high_mem": allocated_high_mem,
             })
             asyncio.create_task(self.refresh_usage())
-            plan = build_plan(profile, self.settings, self.workflows, actual_accelerator=allocated_gpu)
+            plan = build_plan(
+                profile,
+                self.settings,
+                self.workflows,
+                actual_accelerator=allocated_gpu,
+                in_place_switch=bool(kept_vm_prev_profile and kept_vm_prev_profile != pid),
+            )
             self._begin_workflow_downloads(profile, plan)
             self._reset_runtime_log_state()
             tgz = self._kit_tarball(plan)
             try:
-                await self.colab.upload(name, tgz, "/content/kit.tgz")
+                await self._upload_reliably(name, tgz, "/content/kit.tgz", label="boot upload")
             finally:
                 Path(tgz).unlink(missing_ok=True)
             if not await self.colab.wait_for_kernel(name):
@@ -2584,10 +2677,11 @@ class Session:
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            log.exception("boot failed")
-            self.bus.publish("log", f"boot error: {e}")
+            clean_err = redact_secrets(str(e))
+            log.warning("boot failed: %s", clean_err)
+            self.bus.publish("log", f"boot error: {clean_err}")
             if self.machine.state not in (State.FAILED, State.STOPPING, State.SLEEPING):
-                self.machine.to(State.FAILED, str(e)[:300])
+                self.machine.to(State.FAILED, clip_redacted(clean_err, 300))
         finally:
             self.persist()
 
@@ -2898,9 +2992,11 @@ class Session:
             # Step 0 (Verify-before-destroy): ensure standby VM is still live & responsive before touching active VM
             try:
                 live_sessions = await self.colab.sessions()
+                standby_alive = new_name in live_sessions and await self.colab.touch_heartbeat(new_name)
             except Exception as exc:  # noqa: BLE001
-                raise ColabError(f"failed checking Colab sessions before switch: {exc}") from exc
-            standby_alive = new_name in live_sessions and await self.colab.touch_heartbeat(new_name)
+                raise ColabError(
+                    f"failed checking Colab sessions before switch: {redact_secrets(str(exc))}"
+                ) from exc
             if not standby_alive:
                 await self._cancel_upgrade_internal("standby VM lost before manual switch")
                 raise RuntimeError("standby_unreachable")
@@ -2921,13 +3017,14 @@ class Session:
             try:
                 await self._stop_session_reliably(old_name)
             except Exception as exc:  # noqa: BLE001
-                log.warning("stopping old VM %s (%s) failed; aborting switch to prevent dual tunnel: %s", old_name, old_gpu, exc)
+                clean_exc = redact_secrets(str(exc))
+                log.warning("stopping old VM %s (%s) failed; aborting switch to prevent dual tunnel: %s", old_name, old_gpu, clean_exc)
                 self.upgrade["state"] = "ready"
                 self.upgrade["phase"] = "ready"
                 self._schedule_upgrade_hold_timer()
                 self.persist()
                 self.bus.publish("state", self.status())
-                raise ColabError(f"关闭旧实例 {old_gpu} 失败，已中止切换以防止隧道冲突: {exc}") from exc
+                raise ColabError(f"关闭旧实例 {old_gpu} 失败，已中止切换以防止隧道冲突: {clean_exc}") from exc
 
             # Cancel any in-flight on-demand fetch running against the old VM
             if self._fetch_task and not self._fetch_task.done():
@@ -2950,7 +3047,7 @@ class Session:
                 if fail_detail or not activated:
                     raise ColabError(fail_detail or "standby tunnel did not report KIT_TUNNEL_ACTIVE")
             except Exception as exc:  # noqa: BLE001
-                detail = fail_detail or str(exc)
+                detail = redact_secrets(fail_detail or str(exc))
                 await self._stop_session_quietly(new_name)
                 self.upgrade = self._empty_upgrade()
                 self._upgrade_gpu_profiles = {}
@@ -2967,6 +3064,8 @@ class Session:
             self.active_session_name = new_name
             self.active_accelerator = new_gpu
             self.active_high_mem = new_hm
+            self._vm_installed_profile = target_pid
+            self._vm_booted_in_process = True
             if target_pid != old_pid:
                 self.machine.profile = target_pid
                 self.workflows = None
@@ -3297,7 +3396,7 @@ class Session:
             self._upgrade_pending_models = self._pending_hy15_models(plan)
             tgz = self._kit_tarball(plan)
             try:
-                await self.colab.upload(standby_name, tgz, "/content/kit.tgz")
+                await self._upload_reliably(standby_name, tgz, "/content/kit.tgz", label="standby upload")
             finally:
                 Path(tgz).unlink(missing_ok=True)
             if not await self.colab.wait_for_kernel(standby_name):
@@ -3341,8 +3440,9 @@ class Session:
                 self.bus.publish("state", self.status())
             raise
         except Exception as exc:  # noqa: BLE001
-            log.warning("background upgrade flow failed: %s", exc)
-            self.bus.publish("log", f"[upgrade] error: {exc}")
+            clean_exc = redact_secrets(str(exc))
+            log.warning("background upgrade flow failed: %s", clean_exc)
+            self.bus.publish("log", f"[upgrade] error: {clean_exc}")
             # Accrue any CU consumed by the standby VM before wiping upgrade state
             if self._accrue():
                 self.ledger.save()
@@ -3355,7 +3455,7 @@ class Session:
                     asyncio.create_task(self.refresh_usage())
             self.upgrade.update({
                 **self._empty_upgrade(),
-                "error": str(exc)[:240],
+                "error": clip_redacted(clean_exc, 240),
             })
             self._upgrade_gpu_profiles = {}
             self._upgrade_ambiguous_alloc = False

@@ -400,6 +400,292 @@ async def test_on_demand_fetch_resets_download_progress_and_recovers_from_error(
     assert s.progress["download"]["bytes_per_s"] == 250
 
 
+async def test_upload_transient_retry_and_proxy_token_redaction(tmp_path, monkeypatch):
+    import sys as _sys
+    from gate.colab import (
+        ColabCLI,
+        ColabError,
+        clip_redacted,
+        is_fatal_alloc_error,
+        is_retryable_upload_error,
+        is_transient_network_error,
+        redact_secrets,
+    )
+
+    fake_jwt = "ey" + ("J" * 38) + "." + ("a" * 82) + "." + ("b" * 86)
+    raw_cli_output = (
+        "HTTPSConnectionPool(host='8080-gpu-g4-s-euw4a0-test.prod.colab.dev', port=443): "
+        "Max retries exceeded with url: /api/contents/content/kit.tgz?colab-runtime-proxy-token="
+        + fake_jwt
+        + " (Caused by ConnectTimeoutError(<HTTPSConnection>, 'Connection timed out. (connect timeout=60)'))"
+    )
+    redacted = redact_secrets(raw_cli_output)
+    assert fake_jwt not in redacted
+    assert "eyJJJJ" not in redacted
+    assert "colab-runtime-proxy-token=[REDACTED_SECRET]" in redacted
+    assert "ConnectTimeoutError" in redacted
+    # Idempotence across repeated redaction passes (ColabCLI -> Broadcaster -> Machine.to -> restore)
+    assert redact_secrets(redact_secrets(redacted)) == redacted
+    assert "[REDACTED_SECRET]]" not in redact_secrets(redacted)
+
+    # Rich box-wrapped JWT, opaque Bearer split at word boundary, and Base64 `+`/`/` split at border
+    wrapped_jwt = (
+        "│ /api/contents/kit.tgz?colab-runtime-proxy-token=" + fake_jwt[:60] + " │\n"
+        "│ " + fake_jwt[60:140] + " │\n"
+        "│ " + fake_jwt[140:] + " (Caused by ConnectTimeoutError) │"
+    )
+    redacted_wrapped = redact_secrets(wrapped_jwt)
+    assert fake_jwt[:20] not in redacted_wrapped
+    assert fake_jwt[70:90] not in redacted_wrapped
+    assert fake_jwt[150:170] not in redacted_wrapped
+
+    opaque_tok = "opAqUe_ToKeN+" + ("z" * 16) + "/" + ("q" * 16)
+    wrapped_bearer = (
+        "│ Authorization: Bearer │\n"
+        "│ " + opaque_tok[:14] + " │\n"
+        "│ " + opaque_tok[14:] + " │"
+    )
+    redacted_bearer = redact_secrets(wrapped_bearer)
+    assert "opAqUe" not in redacted_bearer
+    assert "zzzzzz" not in redacted_bearer
+    assert "qqqqqq" not in redacted_bearer
+
+    # Named secret inside JSON payload must preserve valid JSON delimiters
+    json_line = 'KIT_FETCH_FAILED {"error": "bad token", "HF_TOKEN": "' + ("t" * 28) + '"}'
+    clean_json_line = redact_secrets(json_line)
+    assert ("t" * 10) not in clean_json_line
+    parsed_payload = json.loads(clean_json_line.split(" ", 1)[1])
+    assert parsed_payload["HF_TOKEN"] == "[REDACTED_SECRET]"
+
+    # Deterministic local OSErrors must never be misclassified as transient network errors
+    assert is_transient_network_error(FileNotFoundError("no colab binary")) is False
+    assert is_transient_network_error(PermissionError("permission denied")) is False
+    assert is_transient_network_error(OSError(22, "Invalid argument")) is False  # EINVAL
+    assert is_retryable_upload_error(FileNotFoundError("missing kit.tgz")) is False
+    assert is_retryable_upload_error(ColabError("colab upload failed: HTTP 503 Service Unavailable")) is True
+    assert is_retryable_upload_error(ColabError("colab upload failed: 429 Too Many Requests")) is True
+
+    # Normal words wrapped across Rich borders must NOT be glued without spaces (preserving error classification)
+    wrapped_words = "│ connection │\n│ timed out │\n│ status │\n│ 401 │\n│ token │\n│ expired │"
+    clean_words = redact_secrets(wrapped_words)
+    assert "connectiontimed" not in clean_words and "status401" not in clean_words and "tokenexpired" not in clean_words
+    assert is_fatal_alloc_error(clean_words) is True
+    assert is_retryable_upload_error("│ connection │\n│ timed out │") is True
+
+    # URL-encoded `%3D`, closing brace `}`, and `clip_redacted` placeholder boundary integrity
+    brace_tok = redact_secrets("{access_token%3D" + ("s" * 28) + "}")
+    assert brace_tok == "{access_token%3D[REDACTED_SECRET]}"
+    clipped = clip_redacted("x" * 170 + "[REDACTED_SECRET] trailing", 180)
+    assert clipped.endswith("[REDACTED_SECRET]")
+
+    # Direct ColabCLI._run non-zero exit redaction & ColabCLI.upload timeout=150 contract
+    cli = ColabCLI(binary=_sys.executable)
+    with pytest.raises(ColabError) as cli_exc:
+        await cli._run("-c", f"import sys; sys.stderr.write('oxy-token={fake_jwt}\\n'); sys.exit(1)")
+    assert fake_jwt not in str(cli_exc.value) and "[REDACTED_SECRET]" in str(cli_exc.value)
+    recorded_timeouts = []
+
+    async def _spy_run(*args, **kwargs):
+        recorded_timeouts.append((args, kwargs.get("timeout")))
+        return ""
+
+    monkeypatch.setattr(cli, "_run", _spy_run)
+    await cli.upload("sess", "a.tgz", "/content/kit.tgz")
+    assert recorded_timeouts == [(("upload", "-s", "sess", "a.tgz", "/content/kit.tgz"), 150)]
+
+    # 1) Transient ConnectTimeoutError on switch upload retries and recovers without dropping into FAILED
+    s = make(tmp_path)
+    s._upload_retry_base_s = 0.0
+    # Machine.to idempotent note redaction & _force listener Event redaction
+    idem_ev = s.machine.to(State.SLEEPING, f"oxy-token={fake_jwt}")
+    assert fake_jwt not in idem_ev.note and "[REDACTED_SECRET]" in idem_ev.note
+
+    pids = list(s.profiles.keys())
+    first_pid, second_pid = pids[0], pids[-1]
+    await s.wake(first_pid, accelerator="G4")
+    await s._task
+    assert s.machine.state == State.READY
+    assert s.active_accelerator == "G4"
+
+    upload_attempts = 0
+
+    async def _flaky_upload(name, src, dst):
+        nonlocal upload_attempts
+        upload_attempts += 1
+        if upload_attempts < 3:
+            clean_tail = redact_secrets(raw_cli_output)[-500:]
+            raise ColabError(f"colab upload failed (1): {clean_tail}")
+
+    s.colab.upload = _flaky_upload
+    res = await s.switch(second_pid, by="boss@x.com")
+    assert res.mode == "in_place"
+    await s._task
+    assert upload_attempts == 3
+    assert s.machine.state == State.READY
+    assert s.machine.profile == second_pid
+
+    # 2) Persistent upload failure transitions to FAILED with fully redacted reason & preserved ConnectTimeoutError
+    async def _always_fail_upload(name, src, dst):
+        raise ColabError(f"colab upload failed (1): oxy-token={fake_jwt} (Caused by ConnectTimeoutError(<HTTPSConnection>))")
+
+    s.colab.upload = _always_fail_upload
+    await s.switch(first_pid, by="boss@x.com")
+    await s._task
+    assert s.machine.state == State.FAILED
+    assert s.active_accelerator == "G4"
+    assert fake_jwt not in s.machine.reason
+    assert "[REDACTED_SECRET]]" not in s.machine.reason
+    assert "eyJJJJ" not in s.machine.reason
+    assert "ConnectTimeoutError" in s.machine.reason
+    assert all(fake_jwt not in ln and "eyJJJJ" not in ln for ln in s.bus.logs)
+    persisted_text = s.state_file.read_text(encoding="utf-8")
+    assert fake_jwt not in persisted_text
+
+    # _force listener Event & restore() historical log/progress redaction
+    observed_events = []
+    s.machine.listeners.append(observed_events.append)
+    s._force(State.SLEEPING, f"forced stop proxy-token={fake_jwt}")
+    assert observed_events and fake_jwt not in observed_events[-1].note
+    s.log_file.write_text(f"legacy unredacted line oxy-token={fake_jwt}\n{wrapped_jwt}\n", encoding="utf-8")
+    s.state_file.write_text(
+        json.dumps({"state": "failed", "reason": f"oxy-token={fake_jwt}", "progress": {"err": f"proxy-token={fake_jwt}"}}),
+        encoding="utf-8",
+    )
+    s2 = make(tmp_path)
+    s2.restore()
+    assert fake_jwt not in s2.machine.reason and "[REDACTED_SECRET]]" not in s2.machine.reason
+    assert fake_jwt not in json.dumps(s2.progress)
+    assert all(fake_jwt not in ln and fake_jwt[70:90] not in ln for ln in s2.bus.logs)
+
+    # 3) Fatal 401 auth failure & deterministic FileNotFoundError must NOT retry upload
+    auth_attempts = 0
+
+    async def _auth_fail_upload(name, src, dst):
+        nonlocal auth_attempts
+        auth_attempts += 1
+        raise ColabError("colab upload failed (1): HTTP 401 Unauthorized - please re-authenticate")
+
+    s.colab.upload = _auth_fail_upload
+    await s.wake(second_pid)
+    await s._task
+    assert auth_attempts == 1
+    assert s.machine.state == State.FAILED
+
+    fnf_attempts = 0
+
+    async def _fnf_upload(name, src, dst):
+        nonlocal fnf_attempts
+        fnf_attempts += 1
+        raise FileNotFoundError("colab binary missing")
+
+    s.colab.upload = _fnf_upload
+    await s.wake(second_pid)
+    await s._task
+    assert fnf_attempts == 1
+    assert s.machine.state == State.FAILED
+
+    # 4) Failed switch("B") from running "A" preserves `_vm_installed_profile == "A"`:
+    # retrying "B" sets `in_place_switch=True`, whereas waking "A" back sets `in_place_switch=False`.
+    await s.stop("reset-for-switch-test")
+    s.colab = FakeColab(new_delay=0)
+    await s.wake(first_pid, accelerator="G4")
+    await s._task
+    assert s.machine.state == State.READY
+    s.colab.upload = _always_fail_upload
+    await s.switch(second_pid, by="boss@x.com")
+    await s._task
+    assert s.machine.state == State.FAILED
+    captured_plans = []
+
+    async def _capture_tgz_upload(name, src, dst):
+        import tarfile as _tarfile
+        if dst == "/content/kit.tgz":
+            with _tarfile.open(src, "r:gz") as tf:
+                captured_plans.append(json.loads(tf.extractfile("plan.json").read().decode("utf-8")))
+
+    s.colab.upload = _capture_tgz_upload
+    await s.wake(second_pid)
+    await s._task
+    assert captured_plans[-1]["profile"] == second_pid
+    assert captured_plans[-1]["in_place_switch"] is True
+
+
+async def test_kit_failed_replaces_generic_stage_fail_reason_and_fetch_injects_hf_token(tmp_path):
+    hf_file = tmp_path / "hf_tok"
+    fake_hf = "hf_" + ("x" * 28)
+    hf_file.write_text(fake_hf, encoding="utf-8")
+    colab = FakeColab(
+        lines=[
+            "KIT_STAGE download start",
+            "KIT_STAGE download fail 231.4",
+            f"KIT_FAILED stage=download error=RuntimeError('403 on flux-2-klein token={fake_hf}')",
+        ],
+        new_delay=0,
+    )
+    s = make(tmp_path, colab, HF_TOKEN_FILE=str(hf_file))
+    refined_events = []
+    s.machine.listeners.append(refined_events.append)
+    await s.wake(None)
+    await s._task
+    assert s.machine.state == State.FAILED
+    assert s.machine.reason != "stage download failed"
+    assert "403 on flux-2-klein" in s.machine.reason
+    assert fake_hf not in s.machine.reason
+    assert "[REDACTED_SECRET]" in s.machine.reason
+    assert s.machine.history[-1].note == s.machine.reason
+    assert any("403 on flux-2-klein" in ev.note and fake_hf not in ev.note for ev in refined_events)
+
+    # Verify on-demand fetch also injects HF_TOKEN into the kernel exec environment
+    await s.stop("reset")
+    colab.lines = ["KIT_READY {}"]
+    await s.wake("moss-image")
+    await s._task
+    assert s.machine.state == State.READY
+    assert "chinoll-edit-single" in s.on_demand
+
+    captured_fetch_code = []
+
+    async def _capture_exec_stream(name, code, timeout_s=600):
+        captured_fetch_code.append(code)
+        yield 'KIT_FETCHED {"workflows": ["chinoll-edit-single"]}'
+
+    s.colab.exec_stream = _capture_exec_stream
+    assert await s.fetch(["chinoll-edit-single"]) == ""
+    if s._fetch_task:
+        await s._fetch_task
+    assert len(captured_fetch_code) == 1
+    assert "HF_TOKEN" in captured_fetch_code[0]
+    assert fake_hf in captured_fetch_code[0]
+    assert "_kit_prev_plan" in captured_fetch_code[0]
+    assert "chinoll-edit-single" not in s.on_demand
+
+    # Empty KIT_FAILED must NOT overwrite specific "stage download failed" with generic "setup failed"
+    s.colab = FakeColab(
+        lines=["KIT_STAGE download start", "KIT_STAGE download fail 12.0", "KIT_FAILED   "],
+        new_delay=0,
+    )
+    await s.stop("reset-empty-kit-failed")
+    await s.wake(None)
+    await s._task
+    assert s.machine.state == State.FAILED
+    assert s.machine.reason == "stage download failed"
+
+    # Emptying HF_TOKEN_FILE makes subsequent `_fetch()` pop stale `HF_TOKEN` from kernel env
+    hf_file.write_text("", encoding="utf-8")
+    await s.stop("reset-pop-hf")
+    s.colab.lines = ["KIT_READY {}"]
+    await s.wake("moss-image")
+    await s._task
+    captured_fetch_code.clear()
+    s.colab.exec_stream = _capture_exec_stream
+    assert await s.fetch(["chinoll-edit-single"]) == ""
+    if s._fetch_task:
+        await s._fetch_task
+    assert "os.environ.pop('HF_TOKEN', None)" in captured_fetch_code[0]
+
+
+
+
 
 
 

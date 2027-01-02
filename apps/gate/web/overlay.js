@@ -359,7 +359,13 @@
         values: Array.isArray(comboValues) ? comboValues.slice(0, 200) : undefined,
         min: typeof opts.min === "number" ? opts.min : undefined,
         max: typeof opts.max === "number" ? opts.max : undefined,
-        step: typeof opts.step === "number" ? opts.step : undefined,
+        step: typeof opts.step2 === "number" && Number.isFinite(opts.step2) && opts.step2 > 0
+          ? opts.step2
+          : (typeof opts.step === "number" && Number.isFinite(opts.step) && opts.step > 0
+              ? opts.step
+              : (Number.isInteger(opts.precision) && opts.precision > 0 && opts.precision <= 12
+                  ? Number((10 ** -opts.precision).toFixed(opts.precision))
+                  : undefined)),
         precision: typeof opts.precision === "number" ? opts.precision : undefined,
       },
     };
@@ -433,36 +439,70 @@
         removed += 1;
       }
     }
-    if (removed > 0) stripOrphanedNullClassNodes(compiledOut);
+    if (removed > 0) removed += stripOrphanedNullClassNodes(compiledOut);
     return removed;
   }
 
-  function pruneBypassedSourceNodes(compiledOut, bypassNodeIds) {
+  function pruneBypassedSourceNodes(compiledOut, bypassNodeIds, graph = null) {
     if (!compiledOut || typeof compiledOut !== "object" || !Array.isArray(bypassNodeIds) || bypassNodeIds.length === 0) {
       return 0;
     }
     const bypassSet = new Set(bypassNodeIds.map((x) => String(x)));
-    let pruned = 0;
-    for (const nid of bypassSet) {
-      if (Object.prototype.hasOwnProperty.call(compiledOut, nid)) {
-        delete compiledOut[nid];
-        pruned += 1;
+    const severedResizeIds = new Set();
+    const isAdaptedEdit =
+      compiledOut["115"]?.class_type === "KitH3Resolution" &&
+      compiledOut["32"]?.class_type === "MiniMaxH3ImageConditioning" &&
+      (typeof findNode !== "function" || !graph || findNode(graph, 115)?.type === "KitH3Resolution");
+    if (isAdaptedEdit) {
+      for (const [srcId, upId] of [[63, 67], [64, 69], [65, 71], [66, 73]]) {
+        if (bypassSet.has(String(srcId))) severedResizeIds.add(String(upId));
       }
     }
-    const scrubLinks = (obj) => {
+    if (graph) {
+      const gLinks = graph.links || graph._links;
+      for (const [nid, entry] of Object.entries(compiledOut)) {
+        if (entry?.class_type !== "ResizeImageMaskNode") continue;
+        const gNode = findNode(graph, nid);
+        const inpSlot = Array.isArray(gNode?.inputs) ? gNode.inputs.find((s) => s?.name === "input") : null;
+        const lk = inpSlot?.link != null ? lookupSubgraphLink(gLinks, inpSlot.link) : null;
+        if (lk && bypassSet.has(String(lk.origin_id))) severedResizeIds.add(String(nid));
+      }
+    }
+    let pruned = 0;
+    const scrubLinks = (obj, ownerId) => {
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
       for (const [k, val] of Object.entries(obj)) {
         if (Array.isArray(val) && val.length === 2 && typeof val[1] === "number" && bypassSet.has(String(val[0]))) {
           delete obj[k];
+          if (k === "input" && compiledOut[ownerId]?.class_type === "ResizeImageMaskNode") {
+            severedResizeIds.add(String(ownerId));
+          }
         } else if (val && typeof val === "object" && !Array.isArray(val)) {
-          scrubLinks(val);
+          scrubLinks(val, ownerId);
         }
       }
     };
-    for (const entry of Object.values(compiledOut)) {
-      if (entry && typeof entry === "object" && entry.inputs && typeof entry.inputs === "object") {
-        scrubLinks(entry.inputs);
+    while (true) {
+      for (const nid of bypassSet) {
+        if (Object.prototype.hasOwnProperty.call(compiledOut, nid)) {
+          delete compiledOut[nid];
+          pruned += 1;
+        }
       }
+      for (const [ownerId, entry] of Object.entries(compiledOut)) {
+        if (entry && typeof entry === "object" && entry.inputs && typeof entry.inputs === "object") {
+          scrubLinks(entry.inputs, ownerId);
+        }
+      }
+      const orphanedTransforms = [];
+      for (const nid of severedResizeIds) {
+        const entry = compiledOut[nid];
+        if (entry?.class_type === "ResizeImageMaskNode" && entry?.inputs?.input == null && !bypassSet.has(nid)) {
+          orphanedTransforms.push(nid);
+        }
+      }
+      if (!orphanedTransforms.length) break;
+      for (const nid of orphanedTransforms) bypassSet.add(nid);
     }
     return pruned;
   }
@@ -615,6 +655,7 @@
     if (!setViaMethod && typeof w.callback === "function") {
       try { w.callback(val, a?.canvas, node); } catch (_) { /* ignore */ }
     }
+    if ("__kitPrevVal" in w) w.__kitPrevVal = val;
     if (node.widgets_values_named && typeof node.widgets_values_named === "object") {
       if (w.name) node.widgets_values_named[w.name] = val;
     }
@@ -768,19 +809,28 @@
     if (!a.__kitH3Compile && typeof a.graphToPrompt === "function") {
       const compile = a.graphToPrompt.bind(a);
       a.graphToPrompt = async (...args) => {
-        const optional = { "h3-r2v": 139, "h3-controlnet": 718 }[activeH3?.id];
+        const adaptedEdit = activeH3?.id === "h3-edit" && findNode(a.graph, 115)?.type === "KitH3Resolution";
+        const optional = {
+          "h3-r2v": [139],
+          "h3-controlnet": [718],
+          "h3-edit": adaptedEdit ? [63, 64, 65, 66] : [],
+        }[activeH3?.id] || [];
         const result = await compile(...args);
-        const source = optional && result?.output?.[optional];
-        if (source?.class_type === "LoadImage" && !String(source.inputs?.image || "").trim()) {
-          pruneBypassedSourceNodes(result.output, [optional]);
+        const empty = optional.filter((id) => {
+          const source = result?.output?.[id];
+          return source?.class_type === "LoadImage" && !String(source.inputs?.image || "").trim();
+        });
+        if (empty.length) {
+          pruneBypassedSourceNodes(result.output, empty, a.graph);
         }
         return result;
       };
       a.__kitH3Compile = true;
     }
-    if (activeH3.id !== "h3-r2v") return;
+    if (!["h3-r2v", "h3-edit"].includes(activeH3.id)) return;
     const selector = findNode(a.graph, 115);
-    const ratio = selector && findWidget(selector, "aspect_ratio");
+    if (!selector || (activeH3.id === "h3-edit" && selector.type !== "KitH3Resolution")) return;
+    const ratio = findWidget(selector, "aspect_ratio");
     if (!ratio) return;
     if (!ratio.__kitRatio) {
       // Native Run owns this hook. Compiling or failing to enqueue must keep
@@ -788,22 +838,23 @@
       const afterQueued = ratio.afterQueued;
       ratio.afterQueued = function (...args) {
         const result = afterQueued?.apply(this, args);
-        if (/^original_[12]$/.test(ratio.value)) applyDirectWidgetMutation(a, selector, ratio, "original");
+        if (/^original_[1-5]$/.test(ratio.value)) applyDirectWidgetMutation(a, selector, ratio, "original");
         return result;
       };
       ratio.__kitRatio = true;
     }
-    for (const id of [137, 139]) {
+    const imageIds = activeH3.id === "h3-edit" ? [45, 63, 64, 65, 66] : [137, 139];
+    for (const id of imageIds) {
       const source = findNode(a.graph, id);
       const image = source && findWidget(source, "image");
       if (!image || image.__kitRatio) continue;
-      let previous = image.value;
+      image.__kitPrevVal = image.value;
       const update = image.callback;
       image.callback = function (value, ...args) {
-        if (previous !== value && /^original_[12]$/.test(ratio.value)) {
+        if (image.__kitPrevVal !== value && /^original_[1-5]$/.test(ratio.value)) {
           applyDirectWidgetMutation(a, selector, ratio, "original");
         }
-        previous = value;
+        image.__kitPrevVal = value;
         return update?.call(this, value, ...args);
       };
       image.__kitRatio = true;
@@ -853,6 +904,11 @@
       }
       return activeH3;
     },
+    hasH3MultiEditAdapter() {
+      const g = comfy()?.graph;
+      if (!g || findNode(g, 115)?.type !== "KitH3Resolution") return false;
+      return [45, 63, 64, 65, 66].every((id) => findNode(g, id)?.type === "LoadImage");
+    },
     // Read a named pass, not every node of the same type (a graph can contain
     // duplicates, bypassed branches and disconnected copies). A wired socket
     // is controlled upstream. Its old widget value no longer describes the run.
@@ -893,6 +949,17 @@
     async setProGraphMode() {
       await setLinearMode(false);
     },
+    clearCanvas() {
+      canvasEpoch += 1;
+      wipeGraphOnly(comfy());
+      activeWorkflowId = "";
+      activeHy15Id = "";
+      activeH3 = null;
+      window.__kitLoadedWf = "";
+      try {
+        sessionStorage.removeItem?.("kit.loaded_wf");
+      } catch (_) { /* ignore */ }
+    },
     async refreshNodeDefs() {
       const a = comfy();
       if (!a) return false;
@@ -914,6 +981,8 @@
       return false;
     },
     async loadWorkflow(wfId, options = {}) {
+      const reqEpoch = canvasEpoch;
+      const isCurrent = () => reqEpoch === canvasEpoch && (!options.isCurrentWorkflow || options.isCurrentWorkflow());
       const a = comfy();
       if (!a || !a.loadGraphData) throw new Error("ComfyUI 引擎尚未初始化完成");
       bindApiEvents();
@@ -921,31 +990,50 @@
       if (!wf) throw new Error(`未找到工作流文件: ${wfId}`);
       // Older VM installers can save the unconfigured upstream file under the
       // new name. Check the installer marker, not user-editable sampling values.
+      const missingMultiEdit = Boolean(
+        options.requireH3MultiEdit && (
+          !Array.isArray(wf.nodes) ||
+          !wf.nodes.some((n) => Number(n?.id) === 115 && n?.type === "KitH3Resolution") ||
+          ![45, 63, 64, 65, 66].every((id) => wf.nodes.some((n) => Number(n?.id) === id && n?.type === "LoadImage"))
+        )
+      );
       if ((options.requireHy15 && wf.extra?.kit_hy15 !== wfId) ||
-          (options.requireH3 && (wf.extra?.kit_h3?.id !== wfId || wf.extra.kit_h3.enhancer?.filename !== options.requireH3))) {
+          (options.requireH3 && (wf.extra?.kit_h3?.id !== wfId || wf.extra.kit_h3.enhancer?.filename !== options.requireH3)) ||
+          missingMultiEdit) {
         const error = new Error("当前显卡会话尚未安装此模式，请重新启动显卡会话。");
         error.code = "not_installed";
         throw error;
       }
       await waitForFrontendNodesReady(a, wf);
-      if (options.isCurrentWorkflow && !options.isCurrentWorkflow()) return false;
+      if (!isCurrent()) return false;
       wf = sanitizeWorkflowJson(wf);
       const fname = wfId.endsWith(".json") ? wfId : `${wfId}.json`;
-      // Loads can overlap across a project change. Only serialize installation
-      // on the shared canvas, and recheck the selection after every await.
+      // Loads can overlap across a project/profile change. Serialize installation
+      // on the shared canvas, and discard any stale load whose epoch or selection changed.
       const install = graphInstall.then(async () => {
-        if (options.isCurrentWorkflow && !options.isCurrentWorkflow()) return false;
-        await a.loadGraphData(wf, true, true, fname);
-        return !options.isCurrentWorkflow || options.isCurrentWorkflow();
+        if (!isCurrent()) return false;
+        nextLoadContext = { epoch: reqEpoch, isCurrent };
+        try {
+          await a.loadGraphData(wf, true, true, fname);
+        } finally {
+          nextLoadContext = null;
+        }
+        if (!isCurrent()) {
+          if (reqEpoch !== canvasEpoch && !activeWorkflowId) wipeGraphOnly(comfy());
+          return false;
+        }
+        activeWorkflowId = wfId.replace(/\.json$/i, "");
+        activeHy15Id = wf.extra?.kit_hy15 || "";
+        trackH3Graph(a, wf);
+        workflowReady = true;
+        window.__kitLoadedWf = fname;
+        try {
+          sessionStorage.setItem("kit.loaded_wf", fname);
+        } catch (_) { /* ignore */ }
+        return true;
       });
       graphInstall = install.catch(() => {}); // A failed load must not prevent retry.
       if (!await install) return false;
-      activeWorkflowId = wfId.replace(/\.json$/i, "");
-      activeHy15Id = wf.extra?.kit_hy15 || "";
-      trackH3Graph(a, wf);
-      workflowReady = true;
-      window.__kitLoadedWf = fname;
-      sessionStorage.setItem("kit.loaded_wf", fname);
       notifyParent("workflow_loaded", { workflowId: activeWorkflowId });
       return true;
     },
@@ -1215,15 +1303,17 @@
         for (const m of mutedRestores) {
           m.node.mode = m.prevMode;
         }
-        for (const r of postCompileRestores) {
-          bridge.writeWidgetValue(r.nodeId, r.widgetName, r.value);
+        if (!options.isCurrentWorkflow || options.isCurrentWorkflow()) {
+          for (const r of postCompileRestores) {
+            bridge.writeWidgetValue(r.nodeId, r.widgetName, r.value);
+          }
         }
       }
       if (options.isCurrentWorkflow && !options.isCurrentWorkflow()) {
         throw new Error("已切换工作流，未提交本次生成。");
       }
       enforceOverridesOnCompiledOutput(a.graph, compiled?.output, effectiveOverrides);
-      pruneBypassedSourceNodes(compiled?.output, bypassNodeIds);
+      pruneBypassedSourceNodes(compiled?.output, bypassNodeIds, a.graph);
       stripOrphanedNullClassNodes(compiled?.output);
       const motion = compiled?.output?.["9102"];
       if (motion?.class_type === "KitH3MotionPrompt") {
@@ -1299,60 +1389,39 @@
   window.addEventListener?.("online", resumeConnection);
   window.addEventListener?.("pageshow", e => { if (e.persisted) resumeConnection(); });
 
-  async function openDefault() {
-    if (defaultOpened) return;
-    const a = comfy();
-    if (!a?.loadGraphData || !a?.graph || !a?.canvas) {
-      setTimeout(openDefault, 400);
-      return;
-    }
-    bindApiEvents();
-    defaultOpened = true;
-    try {
-      // A reload may have missed the native socket's first progress_state.
-      const sid = comfyApi()?.clientId || window.name;
-      const headers = /^kit-ws-[a-f0-9]{32}$/.test(sid) ? { "X-Kit-Progress": sid } : {};
-      const info = await (await fetch("/kit/info", { cache: "no-store", headers })).json();
-      if (info?.default_workflow) {
-        const wfId = String(info.default_workflow).replace(/\.json$/i, "");
-        let wf = await fetchWorkflowJson(info.default_workflow);
-        if (!wf) {
-          for (const fallbackUrl of ["/kit/workflow", "/default_workflow"]) {
-            try {
-              const r = await fetch(fallbackUrl, { cache: "no-store" });
-              if (r.ok) {
-                wf = await r.json();
-                break;
-              }
-            } catch (_) { /* ignore */ }
-          }
-        }
-        if (wf) {
-          await waitForFrontendNodesReady(a, wf);
-          wf = sanitizeWorkflowJson(wf);
-        }
-        const alreadyLoadedByKitJs =
-          window.__kitLoadedWf === info.default_workflow &&
-          hasCleanLoadedGraph(a.graph, wf);
-        if (wf && !alreadyLoadedByKitJs) {
-          await a.loadGraphData(wf, true, true, info.default_workflow);
-          window.__kitLoadedWf = info.default_workflow;
-          sessionStorage.setItem("kit.loaded_wf", info.default_workflow);
-        } else if (wf) {
-          window.__kitLoadedWf = info.default_workflow;
-        }
-        activeWorkflowId = wf ? wfId : "";
-        activeHy15Id = wf?.extra?.kit_hy15 || "";
-        trackH3Graph(a, wf);
+  let canvasEpoch = 0;
+  let nextLoadContext = null;
+
+  function wipeGraphOnly(a) {
+    if (typeof a?.graph?.clear === "function") {
+      a.graph.clear();
+    } else if (a?.graph) {
+      if (Array.isArray(a.graph._nodes)) a.graph._nodes.length = 0;
+      if (Array.isArray(a.graph.nodes)) a.graph.nodes.length = 0;
+      if (a.graph._nodes_by_id && typeof a.graph._nodes_by_id === "object") {
+        for (const k of Object.keys(a.graph._nodes_by_id)) delete a.graph._nodes_by_id[k];
       }
-    } catch (e) {
-      console.warn("[kit] default workflow", e);
+      if (Array.isArray(a.graph.links)) a.graph.links.length = 0;
+      else if (a.graph.links && typeof a.graph.links === "object") {
+        if (typeof a.graph.links.clear === "function") a.graph.links.clear();
+        else for (const k of Object.keys(a.graph.links)) delete a.graph.links[k];
+      }
+      if (a.graph._links && typeof a.graph._links.clear === "function") a.graph._links.clear();
+      if (a.graph.extra && typeof a.graph.extra === "object") a.graph.extra = {};
     }
-    workflowReady = true;
+    a?.graph?.setDirtyCanvas?.(true, true);
+  }
+
+  function ensureWrappedLoadGraph(a) {
     if (a && typeof a.loadGraphData === "function" && !a.__kitWrappedLoadGraph) {
       const origLoad = a.loadGraphData.bind(a);
       a.__kitWrappedLoadGraph = true;
       a.loadGraphData = async function (...args) {
+        // Consume `nextLoadContext` synchronously on entry so concurrent manual Pro loads
+        // never inherit an earlier awaiting internal load's epoch.
+        const ctx = nextLoadContext;
+        nextLoadContext = null;
+        const epochBefore = canvasEpoch;
         const wfArg = args[3];
         const rawName = typeof wfArg === "string"
           ? wfArg
@@ -1362,6 +1431,13 @@
         // Wait for native widgets to be installed before the parent reads them.
         const installedId = args[0]?.extra?.kit_hy15 || "";
         const result = await origLoad(...args);
+        const stale = ctx ? !ctx.isCurrent() : epochBefore !== canvasEpoch;
+        if (stale) {
+          if ((ctx ? ctx.epoch !== canvasEpoch : epochBefore !== canvasEpoch) && !activeWorkflowId) {
+            wipeGraphOnly(a);
+          }
+          return result;
+        }
         activeHy15Id = installedId;
         trackH3Graph(a, args[0]);
         if (rawName.trim()) {
@@ -1374,6 +1450,80 @@
         return result;
       };
     }
+  }
+
+  async function openDefault() {
+    if (defaultOpened) return;
+    const a = comfy();
+    if (!a?.loadGraphData || !a?.graph || !a?.canvas) {
+      setTimeout(openDefault, 400);
+      return;
+    }
+    bindApiEvents();
+    ensureWrappedLoadGraph(a);
+    defaultOpened = true;
+    const bootEpoch = canvasEpoch;
+    try {
+      // A reload may have missed the native socket's first progress_state.
+      const sid = comfyApi()?.clientId || window.name;
+      const headers = /^kit-ws-[a-f0-9]{32}$/.test(sid) ? { "X-Kit-Progress": sid } : {};
+      const info = await (await fetch("/kit/info", { cache: "no-store", headers })).json();
+      if (bootEpoch === canvasEpoch && info?.default_workflow) {
+        const wfId = String(info.default_workflow).replace(/\.json$/i, "");
+        let wf = await fetchWorkflowJson(info.default_workflow);
+        if (!wf && bootEpoch === canvasEpoch) {
+          for (const fallbackUrl of ["/kit/workflow", "/default_workflow"]) {
+            try {
+              const r = await fetch(fallbackUrl, { cache: "no-store" });
+              if (r.ok) {
+                wf = await r.json();
+                break;
+              }
+            } catch (_) { /* ignore */ }
+          }
+        }
+        if (wf && bootEpoch === canvasEpoch) {
+          await waitForFrontendNodesReady(a, wf);
+          if (bootEpoch === canvasEpoch) wf = sanitizeWorkflowJson(wf);
+        }
+        if (bootEpoch === canvasEpoch && wf) {
+          const install = graphInstall.then(async () => {
+            if (bootEpoch !== canvasEpoch || activeWorkflowId) return false;
+            const alreadyLoadedByKitJs =
+              window.__kitLoadedWf === info.default_workflow &&
+              hasCleanLoadedGraph(a.graph, wf);
+            if (!alreadyLoadedByKitJs) {
+              nextLoadContext = { epoch: bootEpoch, isCurrent: () => bootEpoch === canvasEpoch && !activeWorkflowId };
+              try {
+                await a.loadGraphData(wf, true, true, info.default_workflow);
+              } finally {
+                nextLoadContext = null;
+              }
+              if (bootEpoch !== canvasEpoch) {
+                if (!activeWorkflowId) wipeGraphOnly(a);
+                return false;
+              }
+              window.__kitLoadedWf = info.default_workflow;
+              try {
+                sessionStorage.setItem("kit.loaded_wf", info.default_workflow);
+              } catch (_) { /* ignore */ }
+            } else {
+              window.__kitLoadedWf = info.default_workflow;
+            }
+            activeWorkflowId = wfId;
+            activeHy15Id = wf?.extra?.kit_hy15 || "";
+            trackH3Graph(a, wf);
+            return true;
+          });
+          graphInstall = install.catch(() => {});
+          await install;
+        }
+      }
+    } catch (e) {
+      console.warn("[kit] default workflow", e);
+    }
+    workflowReady = true;
+    ensureWrappedLoadGraph(a);
     notifyParent("bridge_ready", { workflowId: activeWorkflowId });
   }
 

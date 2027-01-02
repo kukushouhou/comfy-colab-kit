@@ -449,13 +449,21 @@ def test_decorate_app_nodes_preserves_primitive_boolean_and_int_types(monkeypatc
     assert slot_43["type"] == "STRING"
     assert slot_43["label"] == "提示词"
 
-    # Node 56 (ResizeImageMaskNode) resize_type.megapixels MUST stay FLOAT (not INT even though default is 4)
-    slot_56 = next(s for s in by_id[56]["inputs"] if s.get("name") == "resize_type.megapixels")
+    # Node 115 (KitH3Resolution) aspect_ratio -> COMBO, megapixels MUST stay FLOAT (not INT even though default is 4)
+    assert next(s for s in by_id[115]["inputs"] if s.get("name") == "aspect_ratio")["type"] == "COMBO"
+    assert next(s for s in by_id[115]["inputs"] if s.get("name") == "megapixels")["type"] == "FLOAT"
+
+    # Legacy custom h3-edit still exposing Node 56 (ResizeImageMaskNode): resize_type.megapixels MUST stay FLOAT
+    legacy_edit = {**wf_edit, "app_inputs": [[45, "image", "参考图"], [56, "resize_type.megapixels", "画面清晰度"]]}
+    g_legacy = setup.prepare_workflow(legacy_edit, wf_edit["inline"].encode(), "app")
+    legacy_by_id = {n["id"]: n for n in g_legacy["nodes"]}
+    slot_56 = next(s for s in legacy_by_id[56]["inputs"] if s.get("name") == "resize_type.megapixels")
     assert slot_56["type"] == "FLOAT"
 
-    # Node 45 (LoadImage) image filename picker slot MUST be COMBO (not STRING or IMAGE tensor link)
-    slot_45 = next(s for s in by_id[45]["inputs"] if s.get("name") == "image")
-    assert slot_45["type"] == "COMBO"
+    # Nodes 45, 63..66 (LoadImage) image filename picker slots MUST be COMBO (not STRING or IMAGE tensor link)
+    for ref_nid in (45, 63, 64, 65, 66):
+        slot_ref = next(s for s in by_id[ref_nid]["inputs"] if s.get("name") == "image")
+        assert slot_ref["type"] == "COMBO"
 
     # h3-t2i Node 14 (ResolutionSelector): aspect_ratio -> COMBO, megapixels -> FLOAT
     wf_t2i = next(w for w in h3_plan["workflows"] if w["id"] == "h3-t2i")
@@ -2262,6 +2270,369 @@ def test_easy_audio_segment_spec_and_writeback():
     res = subprocess.run([node_bin, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", check=False)
     assert res.returncode == 0, res.stderr
     assert "AUDIO_SEGMENT_OK" in res.stdout
+
+
+def test_running_vm_reuse_checks_profile_and_installed_workflows(tmp_path, monkeypatch):
+    comfy = tmp_path / "ComfyUI"
+    wf_dir = comfy / "user" / "default" / "workflows"
+    model_dir = comfy / "models" / "diffusion_models"
+    wf_dir.mkdir(parents=True)
+    model_dir.mkdir(parents=True)
+    monkeypatch.setattr(setup, "COMFY", str(comfy))
+
+    qwen_plan = {
+        "profile": "qwen-image-bf16",
+        "fast_start": True,
+        "workflows": [
+            {"id": "qwen21-turbo-t2i", "title": "极速文生图", "default": True},
+            {"id": "qwen21-turbo-edit", "title": "极速图像编辑", "default": False},
+        ],
+        "models": [
+            {"id": "qwen_core", "dest": "diffusion_models/qwen_bf16.safetensors", "core": True},
+            {"id": "qwen_opt", "dest": "diffusion_models/qwen_opt.safetensors", "core": False},
+        ],
+    }
+
+    # 1) Old preset running on VM (e.g. after failed switch upload + kept-GPU retry): must NOT match!
+    (wf_dir / "flux-t2i.json").write_text("{}", encoding="utf-8")
+    (comfy / "user" / "default" / "kit.json").write_text(
+        json.dumps({"profile": "flux-klein", "default_workflow": "flux-t2i.json",
+                    "workflows": [{"id": "flux-t2i", "file": "flux-t2i.json"}]}),
+        encoding="utf-8",
+    )
+    assert setup._running_vm_matches_plan(qwen_plan) is False
+
+    # 2) Legacy kit.json without `profile` field and mismatched workflows: must NOT match!
+    (comfy / "user" / "default" / "kit.json").write_text(
+        json.dumps({"default_workflow": "flux-t2i.json",
+                    "workflows": [{"id": "flux-t2i", "file": "flux-t2i.json"}]}),
+        encoding="utf-8",
+    )
+    assert setup._running_vm_matches_plan(qwen_plan) is False
+
+    # 3) Matching profile in kit.json, but missing workflow JSON or core model file: must NOT match!
+    (comfy / "user" / "default" / "kit.json").write_text(
+        json.dumps({
+            "profile": "qwen-image-bf16",
+            "default_workflow": "qwen21-turbo-t2i.json",
+            "workflows": [
+                {"id": "qwen21-turbo-t2i", "file": "qwen21-turbo-t2i.json"},
+                {"id": "qwen21-turbo-edit", "file": "qwen21-turbo-edit.json"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    (wf_dir / "qwen21-turbo-t2i.json").write_text('{"nodes":[]}', encoding="utf-8")
+    assert setup._running_vm_matches_plan(qwen_plan) is False
+    (wf_dir / "qwen21-turbo-edit.json").write_text('{"nodes":[]}', encoding="utf-8")
+    assert setup._running_vm_matches_plan(qwen_plan) is False
+
+    # 4) Once core model & all planned workflow JSONs exist (optional non-core model not required when fast_start=True): matches!
+    (model_dir / "qwen_bf16.safetensors").write_bytes(b"weights")
+    assert setup._running_vm_matches_plan(qwen_plan) is True
+
+    # 5) fast_start=False requires non-core models too; custom_nodes, loras, and default_workflow mismatch reject reuse
+    assert setup._running_vm_matches_plan({**qwen_plan, "fast_start": False}) is False
+    assert setup._running_vm_matches_plan({**qwen_plan, "custom_nodes": [{"id": "moss-image-edit"}]}) is False
+    (comfy / "custom_nodes" / "moss-image-edit").mkdir(parents=True)
+    assert setup._running_vm_matches_plan({**qwen_plan, "custom_nodes": [{"id": "moss-image-edit"}]}) is True
+    lora_plan = {
+        **qwen_plan,
+        "workflows": [
+            {**qwen_plan["workflows"][0], "loras": ["https://huggingface.co/x/y/resolve/main/style.safetensors"]},
+            qwen_plan["workflows"][1],
+        ],
+    }
+    assert setup._running_vm_matches_plan(lora_plan) is False
+    (comfy / "models" / "loras").mkdir(parents=True)
+    (comfy / "models" / "loras" / "style.safetensors").write_bytes(b"lora")
+    assert setup._running_vm_matches_plan(lora_plan) is True
+
+    # Same profile ID with changed default_workflow in kit.json must NOT falsely match
+    (comfy / "user" / "default" / "kit.json").write_text(
+        json.dumps({
+            "profile": "qwen-image-bf16",
+            "default_workflow": "qwen21-turbo-edit.json",
+            "workflows": [
+                {"id": "qwen21-turbo-t2i", "file": "qwen21-turbo-t2i.json"},
+                {"id": "qwen21-turbo-edit", "file": "qwen21-turbo-edit.json"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    assert setup._running_vm_matches_plan(qwen_plan) is False
+
+    # Legacy kit.json without `profile` field: positive reuse match AND same-profile retry detection
+    (comfy / "user" / "default" / "kit.json").write_text(
+        json.dumps({
+            "default_workflow": "qwen21-turbo-t2i.json",
+            "workflows": [
+                {"id": "qwen21-turbo-t2i", "file": "qwen21-turbo-t2i.json"},
+                {"id": "qwen21-turbo-edit", "file": "qwen21-turbo-edit.json"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    assert setup._running_vm_matches_plan(qwen_plan) is True
+    assert setup._is_same_profile_retry(qwen_plan) is True
+    assert setup._is_same_profile_retry({**qwen_plan, "profile": "other", "workflows": [{"id": "other-wf", "default": True}]}) is False
+
+
+def test_download_fallback_resets_child_bytes_and_same_profile_retry_keeps_staging(tmp_path, monkeypatch):
+    comfy = tmp_path / "ComfyUI"
+    hf_tmp = tmp_path / "hf"
+    (comfy / "models" / "diffusion_models").mkdir(parents=True)
+    hf_tmp.mkdir(parents=True)
+    monkeypatch.setattr(setup, "COMFY", str(comfy))
+    monkeypatch.setattr(setup, "DISK_HF_TMP", str(hf_tmp))
+    monkeypatch.setattr(setup, "HF_TMP", str(hf_tmp))
+    monkeypatch.setattr(setup, "STORE_ROOT", None)
+
+    # Simulate Attempt 1 reporting 500 MB then failing with 503, followed by Attempt 2 starting
+    # silent for 1.6s (exceeding stall_s=1 if stale 500 MB watermark were inherited or DL_ALIVE ignored)
+    # while emitting DL_ALIVE, then reporting 10 MB -> 20 MB and landing the file.
+    attempt_marker = tmp_path / "attempt.txt"
+    mock_dl_script = f"""
+import os, sys, time
+repo, fname, rev, tmp = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+os.makedirs(tmp, exist_ok=True)
+marker = {repr(str(attempt_marker))}
+n = int(open(marker).read()) + 1 if os.path.exists(marker) else 1
+open(marker, "w").write(str(n))
+if n == 1:
+    print("DL_PROGRESS 500000000 1000000000", flush=True)
+    time.sleep(0.2)
+    sys.stderr.write("403 Client Error: Forbidden for url: https://huggingface.co/x/y\\n")
+    sys.exit(1)
+for _ in range(3):
+    print("DL_ALIVE", flush=True)
+    time.sleep(0.5)
+out = os.path.join(tmp, os.path.basename(fname))
+print("DL_PROGRESS 10000000 1000000000", flush=True)
+open(out, "wb").write(b"ok-weights")
+print("DL_PROGRESS 20000000 1000000000", flush=True)
+print(out, flush=True)
+"""
+    monkeypatch.setattr(setup, "HF_DL_SCRIPT", mock_dl_script)
+    models = [{
+        "id": "flux2-klein-base-9b-bf16",
+        "dest": "diffusion_models/flux-2-klein-base-9b.safetensors",
+        "url": "https://huggingface.co/unsloth/FLUX.2-klein-base-9B/resolve/main/flux-2-klein-base-9b.safetensors",
+        "size_gb": 1.0,
+        "core": True,
+    }]
+    dl = setup.Downloads(models, 1, busy=lambda: False, stall_s=1)
+    watermarks_on_spawn = []
+    orig_popen = setup.subprocess.Popen
+
+    def _spy_popen(*args, **kwargs):
+        proc = orig_popen(*args, **kwargs)
+        watermarks_on_spawn.append(dl.child_bytes.get("flux2-klein-base-9b-bf16"))
+        return proc
+
+    monkeypatch.setattr(setup.subprocess, "Popen", _spy_popen)
+    orig_wait = dl._stopped.wait
+    monkeypatch.setattr(dl._stopped, "wait", lambda timeout=None: orig_wait(0.15 if timeout and timeout >= 2 else timeout))
+    try:
+        dl.start()
+        dl.wait(["flux2-klein-base-9b-bf16"])
+    finally:
+        dl.stop()
+    assert watermarks_on_spawn == [None, None]
+    assert dl.restarts == 0
+    landed = comfy / "models" / "diffusion_models" / "flux-2-klein-base-9b.safetensors"
+    assert landed.is_file() and landed.read_bytes() == b"ok-weights"
+
+    # Verify _prune_unused_models preserves target profile's /content/hf staging chunks on same-profile retry
+    keep_stage = hf_tmp / "flux2-klein-base-9b-bf16"
+    other_stage = hf_tmp / "stale-other-model"
+    node_stage = hf_tmp / "node_moss-image-edit"
+    for d in (keep_stage, other_stage, node_stage):
+        d.mkdir(parents=True)
+        (d / "part.chunks").write_text("0\n", encoding="utf-8")
+    setup._prune_unused_models(
+        {"diffusion_models/flux-2-klein-base-9b.safetensors"},
+        preserve_staging_ids={"flux2-klein-base-9b-bf16"},
+    )
+    assert keep_stage.is_dir() and (keep_stage / "part.chunks").is_file()
+    assert node_stage.is_dir()
+    assert not other_stage.exists()
+
+
+def test_fetch_only_restarts_idle_comfyui_when_new_custom_nodes_installed(tmp_path, monkeypatch, capsys):
+    comfy = tmp_path / "ComfyUI"
+    wf_dir = comfy / "user" / "default" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (comfy / "models" / "model_patches").mkdir(parents=True)
+    (comfy / "models" / "model_patches" / "moss_image_edit.safetensors").write_bytes(b"patch")
+    (wf_dir / "chinoll-edit-single.json").write_text(
+        json.dumps({"nodes": [{"id": 5, "type": "ApplyMossImageEdit", "mode": 0}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(setup, "COMFY", str(comfy))
+    lock_path = tmp_path / ".switch_lock"
+    monkeypatch.setattr(setup, "SWITCH_LOCK_FILE", str(lock_path))
+    monkeypatch.setattr(setup.time, "sleep", lambda _s: None)
+
+    restarts = []
+    registered = {"LoadImage": {}}
+    monkeypatch.setattr(setup, "install_custom_nodes", lambda: ["moss-image-edit"])
+    monkeypatch.setattr(setup, "install_workflows", lambda update_default=False: None)
+    monkeypatch.setattr(setup, "setup_model_store", lambda plan: None)
+    monkeypatch.setattr(setup, "up", lambda path="/system_stats": True)
+    monkeypatch.setattr(setup, "_is_comfy_busy", lambda: False)
+    monkeypatch.setattr(setup, "fetch", lambda url, timeout=10: json.dumps(registered).encode("utf-8"))
+    monkeypatch.setattr(setup, "_stop_comfyui_for_switch", lambda: restarts.append("stop"))
+
+    def _start_and_register(append_log=False):
+        restarts.append(("start", append_log))
+        registered["ApplyMossImageEdit"] = {}
+
+    monkeypatch.setattr(setup, "_launch_comfy_background", _start_and_register)
+    base_plan = {
+        "fetch_only": True,
+        "workflows": [{"id": "chinoll-edit-single", "title": "单图指令编辑"}],
+        "custom_nodes": [{"id": "moss-image-edit", "url": "https://github.com/Chenkin-x/ComfyUI-Moss-Image-Edit"}],
+        "models": [{"id": "chinoll-edit-patch", "dest": "model_patches/moss_image_edit.safetensors",
+                    "url": "https://huggingface.co/chinoll/Moss-Image-Edit/resolve/main/adapter_model.safetensors",
+                    "size_gb": 0.3, "core": False}],
+    }
+    monkeypatch.setattr(setup, "PLAN", base_plan)
+    setup.fetch_only()
+    out = capsys.readouterr().out
+    assert restarts == ["stop", ("start", True)]
+    assert 'KIT_FETCHED {"workflows": ["chinoll-edit-single"]}' in out
+
+    # Retry after earlier partial fetch where custom_nodes folder already exists (`install_custom_nodes` -> [])
+    # but running ComfyUI still has not registered `ApplyMossImageEdit` in `/object_info`: MUST still restart!
+    restarts.clear()
+    registered.pop("ApplyMossImageEdit", None)
+    monkeypatch.setattr(setup, "install_custom_nodes", lambda: [])
+    setup.fetch_only()
+    out_retry = capsys.readouterr().out
+    assert restarts == ["stop", ("start", True)]
+    assert 'KIT_FETCHED {"workflows": ["chinoll-edit-single"]}' in out_retry
+
+    # When `_is_comfy_busy()` returns True or None (probe timeout), NEVER kill ComfyUI and report KIT_FETCH_FAILED
+    for busy_val in (True, None):
+        restarts.clear()
+        registered.pop("ApplyMossImageEdit", None)
+        monkeypatch.setattr(setup, "_is_comfy_busy", lambda b=busy_val: b)
+        setup.fetch_only()
+        out_busy = capsys.readouterr().out
+        assert restarts == []
+        assert "KIT_FETCH_FAILED" in out_busy
+        assert "KIT_FETCHED" not in out_busy
+
+    # If ComfyUI restarts but the plugin failed to import (`ApplyMossImageEdit` still absent), fail instead of KIT_FETCHED
+    restarts.clear()
+    registered.pop("ApplyMossImageEdit", None)
+    monkeypatch.setattr(setup, "_is_comfy_busy", lambda: False)
+    monkeypatch.setattr(setup, "_launch_comfy_background", lambda append_log=False: restarts.append(("start", append_log)))
+    setup.fetch_only()
+    out_missing_cls = capsys.readouterr().out
+    assert restarts == ["stop", ("start", True)]
+    assert "KIT_FETCH_FAILED" in out_missing_cls and "ApplyMossImageEdit" in out_missing_cls
+
+    # Live `/object_info` check on `_running_vm_matches_plan(..., check_live=True)` rejects unloaded nodes
+    (comfy / "user" / "default" / "kit.json").write_text(
+        json.dumps({
+            "profile": "moss-image",
+            "default_workflow": "chinoll-edit-single.json",
+            "workflows": [{"id": "chinoll-edit-single", "file": "chinoll-edit-single.json"}],
+        }),
+        encoding="utf-8",
+    )
+    (comfy / "custom_nodes" / "moss-image-edit").mkdir(parents=True, exist_ok=True)
+    live_plan = {
+        "profile": "moss-image",
+        "fast_start": True,
+        "custom_nodes": [{"id": "moss-image-edit"}],
+        "workflows": [{"id": "chinoll-edit-single", "title": "单图指令编辑", "default": True}],
+        "models": [{"id": "chinoll-edit-patch", "dest": "model_patches/moss_image_edit.safetensors", "core": True}],
+    }
+    assert setup._running_vm_matches_plan(live_plan, check_live=True) is False
+    registered["ApplyMossImageEdit"] = {}
+    assert setup._running_vm_matches_plan(live_plan, check_live=True) is True
+
+
+def test_real_dl_script_anonymous_fallback_on_403_and_gated_fast_fail(tmp_path):
+    import http.server
+    import socketserver
+    import subprocess
+    import sys
+    import threading
+
+    payload = b"real-model-weights-" * 64
+    auth_headers = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization") or ""
+            auth_headers.append((self.path, auth))
+            if "/gated/" in self.path:
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b"Gated repo: accept license")
+                return
+            if auth:
+                # Simulate expired/invalid HF_TOKEN rejected with 403 on a public repo
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b"Invalid token")
+                return
+            rng = self.headers.get("Range") or ""
+            if rng.startswith("bytes="):
+                s_str, e_str = rng[len("bytes="):].split("-", 1)
+                s_i, e_i = int(s_str), int(e_str)
+                chunk = payload[s_i : e_i + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {s_i}-{s_i + len(chunk) - 1}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with socketserver.TCPServer(("127.0.0.1", 0), _Handler) as httpd:
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            env = {**setup.os.environ, "HF_TOKEN": "hf_" + ("b" * 24), "KIT_DL_CONNS": "2"}
+            script_local = setup.DL_SCRIPT.replace("https://huggingface.co", f"http://127.0.0.1:{port}")
+            pub_tmp = tmp_path / "pub"
+            res_pub = subprocess.run(
+                [sys.executable, "-c", script_local, "public/repo", "weights.safetensors", "main", str(pub_tmp), ""],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert res_pub.returncode == 0, res_pub.stdout + res_pub.stderr
+            landed = Path(res_pub.stdout.strip().splitlines()[-1])
+            assert landed.read_bytes() == payload
+
+            gated_tmp = tmp_path / "gated"
+            res_gated = subprocess.run(
+                [sys.executable, "-c", script_local, "gated/repo", "weights.safetensors", "main", str(gated_tmp), "", "1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert res_gated.returncode == 2
+            assert "Fatal: HTTP 403" in (res_gated.stdout + res_gated.stderr)
+        finally:
+            httpd.shutdown()
+
 
 def _compile_vendored_workflow_for_test(wf_path: Path) -> dict:
     """Compile a vendored ComfyUI UI workflow JSON (including 1-level subgraphs) into API prompt_dict.
