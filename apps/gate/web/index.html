@@ -986,6 +986,7 @@ html.page-enlarged :is(.lb-stage,.easy-hero-viewport.has-zoom-img,.easy-fs-body)
 <!-- Easy Mode Responsive Studio (Desktop 2-col & Mobile single-screen + drawer) -->
 <section id="easy-studio" class="easy-studio" hidden>
   <div class="easy-controls-col" id="easy-controls-col">
+    <div class="easy-model-strip" id="easy-model-strip" hidden></div>
     <div class="easy-wf-tabs" id="easy-wf-tabs" role="tablist"></div>
     <div class="easy-fetch-card" id="easy-fetch-card" hidden></div>
     <div class="easy-form-scroll" id="easy-form-scroll"></div>
@@ -5603,7 +5604,7 @@ setInterval(()=>{
  if((archiveModal?.open&&getSelectedArchiveProject()?.mode!=="open")||(viewed&&viewed.mode!=="open"))refreshProjects(false);
 },10000);
 </script>
-<script src="/_gate/static/h3.js?v=0.10.15"></script>
+<script src="/_gate/static/h3.js?v=0.10.20"></script>
 <script src="/_gate/static/studio.js?v=0.10.21"></script>
 </body>
 </html>

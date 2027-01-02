@@ -21,6 +21,15 @@ def uses_prompt_node(wid: str, inputs: list | tuple) -> bool:
     )
 
 
+def uses_multi_ref_edit(wid: str, inputs: list | tuple) -> bool:
+    """Detect H3 image-edit graphs adapted to 5 reference slots and KitH3Resolution(115)."""
+    # Tradeoff note: restrict 5-slot graph rewriting to the canonical "h3-edit" template ID (matching
+    # VIDEO_WORKFLOWS and catalog) so unrelated custom graphs with a node 115 are left untouched.
+    return wid == "h3-edit" and any(
+        len(item) >= 2 and str(item[0]) == "115" and item[1] == "aspect_ratio" for item in inputs
+    )
+
+
 def _describe(model: Model) -> dict:
     filename = model.dest.rsplit("/", 1)[-1]
     label = {

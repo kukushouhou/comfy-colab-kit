@@ -134,15 +134,91 @@ def test_real_video_templates_expose_the_same_live_inputs_in_both_views(monkeypa
 def test_image_enhancement_uses_native_loaders_and_the_paired_file(monkeypatch):
     for profile in expand_profile_variants(IMAGE):
         plan = build_plan(profile, SETTINGS, list(profile.workflows), "A100")
+        assert plan["h3_image_adapter"] is True
         monkeypatch.setattr(setup, "PLAN", plan)
         for wf in plan["workflows"]:
             g = setup.prepare_workflow(wf, wf["inline"].encode(), "app")
             assert g["extra"]["kit_h3"] == {"id": wf["id"], "enhancer": plan["h3_enhancer"]}
             nodes = [n for graph in [g, *g.get("definitions", {}).get("subgraphs", [])] for n in graph["nodes"]]
-            assert all(not n["type"].startswith("KitH3") for n in nodes)
+            if wf["id"] == "h3-t2i":
+                assert all(not n["type"].startswith("KitH3") for n in nodes)
+            else:
+                assert [n["type"] for n in nodes if n["type"].startswith("KitH3")] == ["KitH3Resolution"]
+            assert all(n["type"] != "KitH3Prompt" for n in nodes)
             pe = next(n for n in nodes if n["type"] == "CLIPLoader" and n["id"] in (16, 35))
             assert pe["widgets_values"][0] == pe["widgets_values_named"]["clip_name"] == plan["h3_enhancer"]["filename"]
             assert any(n["type"] == "TextGenerateV2" for n in nodes)
+
+
+def test_h3_image_edit_wires_five_references_and_resolution_while_preserving_legacy_copy(monkeypatch):
+    plan = build_plan(IMAGE, SETTINGS, ["h3-edit"], "A100")
+    monkeypatch.setattr(setup, "PLAN", plan)
+    wf = next(w for w in plan["workflows"] if w["id"] == "h3-edit")
+    app_graph = setup.prepare_workflow(wf, wf["inline"].encode(), "app")
+    pro_graph = setup.prepare_workflow(wf, wf["inline"].encode(), "graph")
+    assert pro_graph["extra"].pop("linearMode") is False
+    assert app_graph["extra"].pop("linearMode") is True
+    assert pro_graph == app_graph
+    assert app_graph["extra"]["linearData"] == {
+        "inputs": [x[:2] for x in wf["app_inputs"]],
+        "outputs": wf["app_outputs"],
+    }
+    nodes = {n["id"]: n for n in app_graph["nodes"]}
+    source = _check_links(app_graph, nodes)
+    assert 50 not in nodes and {48, 56, 67, 68, 69, 70, 71, 72, 73, 74} <= nodes.keys()
+    assert nodes[115]["type"] == "KitH3Resolution"
+    assert nodes[115]["widgets_values"] == ["original", 4]
+    assert source(32, "width") == [115, 0] and source(32, "height") == [115, 1]
+    assert source(56, "input") == [45, 0] and source(48, "input") == [56, 0]
+    assert source(32, "images.image_1") == [48, 0]
+    assert source(34, "images.image1") == [48, 0]
+    assert source(62, "image_a") == [48, 0]
+    assert source(115, "image_1") == [45, 0]
+    assert nodes[45]["type"] == "LoadImage" and nodes[45]["widgets_values"][0] == ""
+    for offset, nid in enumerate([63, 64, 65, 66], 1):
+        i = offset + 1
+        up_id, al_id = 65 + 2 * offset, 66 + 2 * offset
+        assert nodes[nid]["type"] == "LoadImage"
+        assert nodes[nid]["widgets_values"][0] == ""
+        assert nodes[up_id]["type"] == nodes[al_id]["type"] == "ResizeImageMaskNode"
+        assert nodes[up_id]["widgets_values"] == ["scale total pixels", 4, "area"]
+        assert nodes[al_id]["widgets_values"] == ["scale to multiple", 32, "area"]
+        assert source(up_id, "input") == [nid, 0]
+        assert source(al_id, "input") == [up_id, 0]
+        assert source(32, f"images.image_{i}") == [al_id, 0]
+        assert source(34, f"images.image{i}") == [al_id, 0]
+        assert source(115, f"image_{i}") == [nid, 0]
+    assert source(34, "system_prompt") == [36, 0]
+    assert source(34, "prompt") == [40, 0]
+    for nid, name, label in wf["app_inputs"]:
+        slot = next(s for s in nodes[nid]["inputs"] if s["name"] == name)
+        assert slot["widget"] == {"name": name} and slot["label"] == label and slot["link"] is None
+    for n in app_graph["nodes"]:
+        assert "widgets" not in n
+        if n.get("widgets_values_named"):
+            assert list(n["widgets_values_named"].values()) == n["widgets_values"]
+
+    # Missing required official template nodes fail loudly instead of writing broken linearData.
+    broken_raw = json.loads(wf["inline"])
+    broken_raw["nodes"] = [n for n in broken_raw["nodes"] if n["id"] != 48]
+    with pytest.raises(RuntimeError, match="missing required H3 image edit template nodes"):
+        setup.prepare_workflow(wf, json.dumps(broken_raw).encode(), "app")
+
+    # Numeric string app IDs produce the exact same decorated graph.
+    str_wf = {
+        **wf,
+        "app_inputs": [[str(nid), *rest] for nid, *rest in wf["app_inputs"]],
+        "app_outputs": [str(nid) for nid in wf["app_outputs"]],
+    }
+    str_graph = setup.prepare_workflow(str_wf, wf["inline"].encode(), "app")
+    str_graph["extra"].pop("linearMode")
+    assert str_graph == app_graph
+
+    # Custom copies still referencing legacy node 56 and single node 45 stay untouched.
+    legacy_wf = {**wf, "app_inputs": [[45, "image", "参考图"], [56, "resize_type.megapixels", "画面清晰度"]]}
+    legacy_graph = setup.prepare_workflow(legacy_wf, wf["inline"].encode(), "app")
+    legacy_nodes = {n["id"]: n for n in legacy_graph["nodes"]}
+    assert 56 in legacy_nodes and 115 not in legacy_nodes and 63 not in legacy_nodes
 
 
 def test_original_aspect_ratio_never_guesses_between_different_sources():
@@ -150,15 +226,34 @@ def test_original_aspect_ratio_never_guesses_between_different_sources():
     portrait = SimpleNamespace(shape=(1, 1500, 1200, 3))
     same = SimpleNamespace(shape=(1, 1000, 800, 3))
     wide = SimpleNamespace(shape=(1, 720, 1280, 3))
+    square = SimpleNamespace(shape=(1, 1024, 1024, 3))
+    ultra = SimpleNamespace(shape=(1, 900, 2100, 3))
+    assert res.INPUT_TYPES()["required"]["aspect_ratio"] == (
+        ["original", "original_1", "original_2", "original_3", "original_4", "original_5", *res.RATIOS],
+    )
+    assert res.INPUT_TYPES()["required"]["megapixels"] == (
+        "FLOAT", {"default": 0.8, "min": 0.1, "max": 16.0, "step": 0.01},
+    )
+    assert list(res.INPUT_TYPES()["optional"]) == ["image_1", "image_2", "image_3", "image_4", "image_5"]
+    assert res.resolve("1:1 (Square)", 0.1) == (320, 320)
+    assert res.resolve("1:1 (Square)", 16.0) == (4096, 4096)
     assert res.resolve("original", 0.8, portrait) == (832, 1024)
-    assert res.resolve("original", 0.8, portrait, same) == (832, 1024)
+    assert res.resolve("original", 0.8, portrait, same, None, same) == (832, 1024)
     assert res.resolve("original", 0.8, None, wide) == (1216, 672)
     assert res.resolve("original_1", 0.8, portrait, wide) == (832, 1024)
     assert res.resolve("original_2", 0.8, portrait, wide) == (1216, 672)
+    assert res.resolve("original_4", 4, portrait, wide, None, square, ultra) == (2048, 2048)
+    assert res.resolve("original_5", 4, portrait, wide, None, square, ultra) == (3136, 1344)
     with pytest.raises(ValueError, match="比例不同"):
         res.resolve("original", 0.8, portrait, wide)
+    with pytest.raises(ValueError, match="比例不同"):
+        res.resolve("original", 4, portrait, same, same, same, wide)
+    with pytest.raises(ValueError, match="参考图"):
+        res.resolve("original_3", 4, portrait, wide, None, square)
     with pytest.raises(ValueError, match="参考图"):
         res.resolve("original_2", 0.8, portrait)
+    with pytest.raises(ValueError, match="参考图"):
+        res.resolve("original_01", 0.8, portrait)
     with pytest.raises(ValueError, match="参考图"):
         res.resolve("original", 0.8)
     assert len(res.RATIOS) == 8
@@ -663,6 +758,63 @@ def test_live_registration_check_only_follows_active_subgraphs_and_execution_nod
         setup._check_legacy_h3_plugins(wf, graph, registry)
     registry.update({n["type"]: {} for n in graph["definitions"]["subgraphs"][0]["nodes"]})
     assert setup._check_legacy_h3_plugins(wf, graph, registry) is registry
+
+
+@pytest.mark.parametrize("old_schema", [False, True])
+def test_h3_image_edit_live_fetch_requires_five_slot_resolution_node(tmp_path, monkeypatch, capsys, old_schema):
+    plan = build_fetch_plan(IMAGE, SETTINGS, ["h3-edit"], "A100")
+    _local_fetch(tmp_path, monkeypatch, plan)
+    monkeypatch.setattr(setup, "_ensure_input_assets", lambda _: None)
+
+    def info(url, timeout):
+        assert url.endswith("/object_info/KitH3Resolution")
+        optional = {"image_1": ["IMAGE"], "image_2": ["IMAGE"]}
+        if not old_schema:
+            for idx in range(3, 6):
+                optional[f"image_{idx}"] = ["IMAGE"]
+        return json.dumps({"KitH3Resolution": {"input": {"optional": optional}}}).encode()
+
+    monkeypatch.setattr(setup, "fetch", info)
+    setup.fetch_only()
+    out = capsys.readouterr().out.strip()
+    if old_schema:
+        assert out.startswith("KIT_FETCH_FAILED ")
+        payload = json.loads(out.split(" ", 1)[1])
+        assert payload["workflows"] == ["h3-edit"] and "重新启动" in payload["error"]
+    else:
+        assert out.endswith("KIT_FETCHED " + json.dumps({"workflows": ["h3-edit"]}))
+        installed = json.loads((tmp_path / "user/default/workflows/h3-edit.json").read_text(encoding="utf-8"))
+        assert any(n["id"] == 115 and n["type"] == "KitH3Resolution" for n in installed["nodes"])
+
+        # P1-7: Adapted h3-edit declaring custom_nodes must still verify active node registration on live fetch
+        plan_with_plugin = {
+            **plan,
+            "workflows": [{**w, "custom_nodes": ["missing-edit-plugin"]} for w in plan["workflows"]],
+        }
+        _local_fetch(tmp_path, monkeypatch, plan_with_plugin)
+
+        def plugin_info(url, timeout):
+            if url.endswith("/object_info/KitH3Resolution"):
+                return info(url, timeout)
+            assert url.endswith("/object_info")
+            return json.dumps({"LoadImage": {}, "KitH3Resolution": {}}).encode()
+
+        monkeypatch.setattr(setup, "fetch", plugin_info)
+        setup.fetch_only()
+        out_missing = capsys.readouterr().out.strip()
+        assert out_missing.startswith("KIT_FETCH_FAILED ")
+        payload_missing = json.loads(out_missing.split(" ", 1)[1])
+        assert "重新启动" in payload_missing["error"]
+
+    if old_schema:
+        def mixed_info(url, timeout):
+            if url.endswith("/object_info/KitH3Prompt"):
+                return json.dumps({"KitH3Prompt": {}}).encode()
+            return info(url, timeout)
+
+        monkeypatch.setattr(setup, "fetch", mixed_info)
+        with pytest.raises(RuntimeError, match="多图编辑节点"):
+            setup._check_running_h3_nodes({"h3-r2v"}, {"h3-edit"})
 
 
 def test_switch_keeps_only_the_matching_optional_enhancer(tmp_path, monkeypatch):

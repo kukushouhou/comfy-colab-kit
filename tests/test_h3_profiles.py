@@ -386,3 +386,128 @@ async def test_standby_has_independent_workflow_and_weight_readiness(tmp_path, r
     assert (FETCH in session.on_demand) == reused
     assert ("h3-continue" in session.on_demand) == reused
     await session.stop("test")
+
+
+async def test_h3_image_adapter_boot_fetch_and_quant_by_gpu(tmp_path, monkeypatch):
+    assert VIDEO.summary()["quant_by_gpu"] == {"L4": "W6A8"}
+    assert PROFILES["minimax-h3-video-heretic"].summary()["quant_by_gpu"] == {"L4": "W6A8"}
+    assert "quant_by_gpu" not in IMAGE.summary()
+
+    # String node IDs in custom h3-edit app.inputs / app.outputs normalize to integers in summary() & build_plan()
+    str_id_wfs = [
+        (
+            {
+                **w,
+                "app": {
+                    "inputs": [[str(nid), *rest] for nid, *rest in w["app"]["inputs"]],
+                    "outputs": [str(nid) for nid in w["app"].get("outputs") or [9]],
+                },
+            }
+            if w["id"] == "h3-edit"
+            else dict(w)
+        )
+        for w in IMAGE.raw["workflows"]
+    ]
+    str_id_prof = parse_profile({**IMAGE.raw, "workflows": str_id_wfs, "variants": []}, IMAGE.path)
+    sum_edit = next(w for w in str_id_prof.summary()["workflows"] if w["id"] == "h3-edit")
+    assert all(isinstance(it[0], int) for it in sum_edit["app_inputs"])
+    assert all(isinstance(oid, int) for oid in sum_edit["app_outputs"])
+
+    # effective_quant ignores auxiliary/optional workflow aliases and directory substrings, and recognizes QTIP
+    aux_first = parse_profile(
+        {
+            **VIDEO.raw,
+            "variants": [],
+            "models": [
+                *VIDEO.raw["models"],
+                {
+                    "id": "dit-from-fp8-to-qtip2",
+                    "dest": "diffusion_models/from_fp8/minimax_h3_qtip2.safetensors",
+                    "url": "hf://example/repo/minimax_h3_qtip2.safetensors",
+                    "license": "MIT",
+                    "sha256": "a" * 64,
+                    "size_gb": 10.0,
+                },
+            ],
+            "model_aliases_by_gpu": {
+                "L4": {
+                    # Auxiliary pose/detector models listed before backbone must not override backbone quant
+                    "sdpose_wholebody_fp16.safetensors": "sdpose-wholebody",
+                    "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors": "dit-triprism-w6a8",
+                    "minimax_h3_ref2va_pruned_int8_convrot.safetensors": "dit-triprism-w6a8",
+                },
+                "G4": {
+                    # Optional-only relayvsr alias must not alter default workflow quant (INT8)
+                    "relayvsr_x2_int8_convrot.safetensors": "sdpose-wholebody",
+                },
+                "H100": {
+                    # Directory "from_fp8/" must not shadow actual filename "minimax_h3_qtip2.safetensors"
+                    "Sulphur3_10ErosMax_SingularityV2_TriPRISM_TurboFusion_realism_int8_convrot.safetensors": "dit-from-fp8-to-qtip2",
+                    "minimax_h3_ref2va_pruned_int8_convrot.safetensors": "dit-from-fp8-to-qtip2",
+                },
+            },
+        },
+        VIDEO.path,
+    )
+    assert aux_first.summary()["quant_by_gpu"] == {"H100": "QTIP-2", "L4": "W6A8"}
+
+    raw_wfs = [dict(w) for w in IMAGE.raw["workflows"]]
+    for w in raw_wfs:
+        if w["id"] == "h3-edit":
+            w["optional"] = True
+            w["custom_nodes"] = ["edit-helper"]
+    custom_with_nodes = parse_profile(
+        {
+            **IMAGE.raw,
+            "custom_nodes": [{"id": "edit-helper", "url": "https://example.com/edit-helper"}],
+            "workflows": raw_wfs,
+        },
+        IMAGE.path,
+    )
+    boot_t2i = build_plan(custom_with_nodes, SETTINGS, ["h3-t2i"], "A100")
+    assert boot_t2i["h3_image_adapter"] is True
+    assert [n["id"] for n in boot_t2i["custom_nodes"]] == ["edit-helper"]
+    assert build_fetch_plan(custom_with_nodes, SETTINGS, ["h3-t2i"], "A100")["custom_nodes"] == []
+    assert [n["id"] for n in build_fetch_plan(custom_with_nodes, SETTINGS, ["h3-edit"], "A100")["custom_nodes"]] == [
+        "edit-helper"
+    ]
+
+    no_pe_models = [m for m in IMAGE.raw["models"] if not str(m["id"]).startswith("pe-")]
+    no_pe_wfs = [
+        {**w, "models": [mid for mid in w["models"] if not str(mid).startswith("pe-")], "optional": w["id"] == "h3-edit"}
+        for w in IMAGE.raw["workflows"]
+    ]
+    no_pe_aliases = {k: v for k, v in (IMAGE.raw.get("model_aliases") or {}).items() if not str(v).startswith("pe-")}
+    no_pe = parse_profile(
+        {**IMAGE.raw, "models": no_pe_models, "workflows": no_pe_wfs, "model_aliases": no_pe_aliases, "variants": []},
+        IMAGE.path,
+    )
+    colab = FakeColab(new_delay=0, lines=['KIT_FETCHED {"workflows":["h3-edit"]}'])
+    session = Session(settings_for(tmp_path), {no_pe.id: no_pe}, colab)
+    session.state_file.write_text(
+        json.dumps({"state": "ready", "profile": no_pe.id, "workflows": ["h3-t2i"], "active_accelerator": "A100"})
+    )
+    session.restore()
+    assert "h3-edit" in session.on_demand
+    assert await session.fetch(["h3-edit"]) == ""
+    await session._fetch_task
+    assert "/content/kit/colab/fetch-h3.py" in colab.exec_code
+    assert "h3-edit" not in session.on_demand and not session.fetch_error
+
+    captured_fds = []
+    real_ntf = __import__("tempfile").NamedTemporaryFile
+
+    def spy_ntf(*args, **kwargs):
+        f = real_ntf(*args, **kwargs)
+        captured_fds.append(f)
+        return f
+
+    def fail_dump(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("gate.session.tempfile.NamedTemporaryFile", spy_ntf)
+    monkeypatch.setattr("gate.session.json.dump", fail_dump)
+    await session._fetch({"workflows": []})
+    assert session.fetch_error == "disk full"
+    assert len(captured_fds) == 1 and captured_fds[0].closed is True
+    assert not Path(captured_fds[0].name).exists()

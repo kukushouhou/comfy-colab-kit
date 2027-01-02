@@ -12,6 +12,7 @@ from pathlib import Path
 class KitH3Resolution:
     """Keep the pinned ResolutionSelector's fixed choices and add source aspect ratios."""
 
+    MAX_IMAGES = 5
     RATIOS = (
         "1:1 (Square)", "2:3 (Portrait Photo)", "3:2 (Photo)", "3:4 (Portrait Standard)",
         "4:3 (Standard)", "9:16 (Portrait Widescreen)", "16:9 (Widescreen)", "21:9 (Ultrawide)",
@@ -23,27 +24,38 @@ class KitH3Resolution:
 
     @classmethod
     def INPUT_TYPES(cls):
+        originals = ["original", *(f"original_{i}" for i in range(1, cls.MAX_IMAGES + 1))]
+        optional = {f"image_{i}": ("IMAGE",) for i in range(1, cls.MAX_IMAGES + 1)}
         return {
             "required": {
-                "aspect_ratio": (["original", "original_1", "original_2", *cls.RATIOS],),
+                "aspect_ratio": ([*originals, *cls.RATIOS],),
                 "megapixels": ("FLOAT", {"default": 0.8, "min": 0.1, "max": 16.0, "step": 0.01}),
             },
-            "optional": {"image_1": ("IMAGE",), "image_2": ("IMAGE",)},
+            "optional": optional,
         }
 
-    def resolve(self, aspect_ratio, megapixels, image_1=None, image_2=None):
+    def resolve(self, aspect_ratio, megapixels, image_1=None, image_2=None,
+                image_3=None, image_4=None, image_5=None):
+        images = (image_1, image_2, image_3, image_4, image_5)
         if aspect_ratio in self.RATIOS:
             w, h = map(int, aspect_ratio.split()[0].split(":"))
         else:
             if aspect_ratio == "original":
-                if image_1 is not None and image_2 is not None:
-                    h1, w1 = image_1.shape[1:3]
-                    h2, w2 = image_2.shape[1:3]
-                    if w1 * h2 != w2 * h1:
-                        raise ValueError("两张参考图的比例不同，请指定跟随哪张图。")
-                source = image_1 if image_1 is not None else image_2
+                present = [img for img in images if img is not None]
+                if len(present) > 1:
+                    h1, w1 = present[0].shape[1:3]
+                    for img in present[1:]:
+                        hi, wi = img.shape[1:3]
+                        if w1 * hi != wi * h1:
+                            raise ValueError("参考图的比例不同，请指定跟随哪张图。")
+                source = present[0] if present else None
+            elif aspect_ratio in {f"original_{i}" for i in range(1, self.MAX_IMAGES + 1)}:
+                idx = int(aspect_ratio[9:]) - 1
+                source = images[idx] if 0 <= idx < len(images) else None
             else:
-                source = image_1 if aspect_ratio == "original_1" else image_2
+                # Tradeoff note: ComfyUI validates COMBO inputs against INPUT_TYPES before calling resolve();
+                # non-enum strings only arrive from direct internal/API bypass calls and intentionally fail below.
+                source = None
             if source is None:
                 raise ValueError("请先选择对应的参考图，或改用固定比例。")
             h, w = source.shape[1:3]  # ComfyUI IMAGE is [batch, height, width, channels].

@@ -244,15 +244,30 @@ workflows:
     inputs:
     - - 45
       - image
-      - "参考图"
+      - "参考图 1"
+    - - 63
+      - image
+      - "参考图 2"
+    - - 64
+      - image
+      - "参考图 3"
+    - - 65
+      - image
+      - "参考图 4"
+    - - 66
+      - image
+      - "参考图 5"
     - - 43
       - value
       - "提示词"
     - - 61
       - value
       - "自动润色提示词"
-    - - 56
-      - resize_type.megapixels
+    - - 115
+      - aspect_ratio
+      - "画面比例"
+    - - 115
+      - megapixels
       - "画面清晰度"
     - - 38
       - seed

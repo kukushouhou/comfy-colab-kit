@@ -25,7 +25,7 @@ HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriza
 #: never forward the user's Access credentials to the backend
 STRIP_REQ = {"cf-access-jwt-assertion", "cf-access-authenticated-user-email", "cookie", "authorization",
              "cf-connecting-ip", "x-forwarded-for", "cf-ray", "cf-ipcountry", "cf-visitor"}
-OVERLAY_TAG = f'<script src="/_gate/static/overlay.js?v={__version__}-progress" defer></script>'
+OVERLAY_TAG = f'<script src="/_gate/static/overlay.js?v={__version__}-multiref" defer></script>'
 KIT_INIT_PATH = "/extensions/kit_heartbeat/kit.js"
 
 
